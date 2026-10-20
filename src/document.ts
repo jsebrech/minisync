@@ -1,8 +1,8 @@
-import * as base64 from "./base64";
-import {Syncable} from "./syncable";
-import {ChangesObject, ClientID, ClientState, DocumentState,
-        LatestUpdate, ObjectDataType, Peer, Version} from "./types";
-import * as uid from "./uid";
+import * as base64 from "./base64.ts";
+import {Syncable} from "./syncable.ts";
+import {type ChangesObject, type ClientID, type ClientState, type DocumentState,
+        type LatestUpdate, ObjectDataType, type Peer, type Version} from "./types.ts";
+import * as uid from "./uid.ts";
 
 /**
  * Represents a single syncable document (top-level JSON object or array).
@@ -68,7 +68,7 @@ export class Document extends Syncable {
      * Returns the synchronization state of this document
      */
     public getState(): DocumentState {
-        return super.getState() as DocumentState;
+        return super.getState();
     }
 
     /**
@@ -108,9 +108,9 @@ export class Document extends Syncable {
                 // we can ignore older remote versions than this
                 lastReceived: undefined
             }
-            states.push(clientData!);
+            states.push(clientData);
         };
-        return clientData!;
+        return clientData;
     }
 
     /**
@@ -191,7 +191,7 @@ export class Document extends Syncable {
      * @param data Change data
      */
     public applyChanges(data: ChangesObject): void {
-        if (data as ChangesObject && data._minisync) {
+        if (data && data._minisync) {
             if (data.documentID !== this.getID()) {
                 throw new Error("unable to merge changes from a different document");
             }

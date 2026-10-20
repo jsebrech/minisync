@@ -1,9 +1,9 @@
-import * as minisync from "./minisync";
-import { dateToString } from "./types";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { typeOf } from "./test-utils.ts";
+import * as minisync from "./minisync.ts";
+import { dateToString } from "./types.ts";
 
-import * as chai from "chai";
-
-const expect = chai.expect;
 
 // don't log debug output
 minisync.defaultLogger().level = 'warn';
@@ -15,22 +15,22 @@ describe("core", () => {
         it("should initialize properly", () => {
             const data = { foo: "bar" };
             const o = minisync.from(data);
-            expect(o).to.be.an("object");
-            expect(o.getData).not.to.be.an("undefined");
+            assert.equal(typeOf(o), "object");
+            assert.equal(typeof o.getData, "function");
             const oData = o.getData();
-            expect(oData).to.be.an("object");
-            expect(oData.foo).to.equal("bar");
-            expect(o.getID()).not.to.be.a("null");
-            expect(o.getTimeStamp()).to.be.a("string");
-            expect(o.getTimeStamp().length).to.equal(14);
+            assert.equal(typeOf(oData), "object");
+            assert.equal(oData.foo, "bar");
+            assert.notEqual(typeOf(o.getID()), "null");
+            assert.equal(typeOf(o.getTimeStamp()), "string");
+            assert.equal(o.getTimeStamp().length, 14);
         });
 
         it("should return properties", () => {
             const data = { foo: "bar", baz: { foo: "quu" } };
             const o = minisync.from(data);
-            expect(o.get("foo")).to.equal("bar");
-            expect(o.get("baz").get).not.to.be.a("null");
-            expect(o.get("baz").get("foo")).to.equal("quu");
+            assert.equal(o.get("foo"), "bar");
+            assert.notEqual(typeOf(o.get("baz").get), "null");
+            assert.equal(o.get("baz").get("foo"), "quu");
         });
 
         it("should update properties", () => {
@@ -38,14 +38,14 @@ describe("core", () => {
             const o = minisync.from(data);
             let oldVersion = o.getDocVersion();
             o.set("foo", "baz");
-            expect(data.foo).to.equal("baz");
-            expect(data._s).not.to.be.a("null");
-            expect(data._s.u).not.to.be.a("null");
-            expect(o.getDocVersion()).not.to.equal(oldVersion);
+            assert.equal(data.foo, "baz");
+            assert.notEqual(typeOf(data._s), "null");
+            assert.notEqual(typeOf(data._s.u), "null");
+            assert.notEqual(o.getDocVersion(), oldVersion);
             oldVersion = o.getDocVersion();
             o.set("quu", "qux");
-            expect(data.quu).to.equal("qux");
-            expect(o.getDocVersion()).not.to.equal(oldVersion);
+            assert.equal(data.quu, "qux");
+            assert.notEqual(o.getDocVersion(), oldVersion);
         });
 
         it("should return a raw data object", () => {
@@ -53,22 +53,22 @@ describe("core", () => {
             o.set("bar", "baz");
             o.set("baz", { foo: "bar" });
             const data: any = o.getData();
-            expect(data).to.be.an("object");
-            expect(data._s).to.be.an("undefined");
-            expect(data.foo).to.equal("bar");
-            expect(data.bar).to.equal("baz");
-            expect(data.baz).to.be.an("object");
-            expect(data.baz._s).to.be.an("undefined");
-            expect(data.baz.foo).to.equal("bar");
+            assert.equal(typeOf(data), "object");
+            assert.equal(typeOf(data._s), "undefined");
+            assert.equal(data.foo, "bar");
+            assert.equal(data.bar, "baz");
+            assert.equal(typeOf(data.baz), "object");
+            assert.equal(typeOf(data.baz._s), "undefined");
+            assert.equal(data.baz.foo, "bar");
         });
 
         it("should have smart get and set syntax", () => {
             const data: any = { foo: "bar", baz: { foo: "quu" } };
             const o = minisync.from(data);
-            expect(o.get("baz.foo")).to.equal("quu");
+            assert.equal(o.get("baz.foo"), "quu");
             o.set("baz.foo", {test: "bingo"});
-            expect(data.baz.foo.test).to.equal("bingo");
-            expect(o.get("baz.foo.test")).to.equal("bingo");
+            assert.equal(data.baz.foo.test, "bingo");
+            assert.equal(o.get("baz.foo.test"), "bingo");
         });
 
         it("should update properties in child objects", () => {
@@ -78,19 +78,19 @@ describe("core", () => {
             const oldDocVersion = o.getDocVersion(); // version for document
             const oldChildVersion = o.get("child").getVersion(); // version for child object
             o.get("child").set("foo", "baz");
-            expect(data.child.foo).to.equal("baz");
-            expect(o.getVersion()).to.equal(oldVersion);
-            expect(o.getDocVersion()).not.to.equal(oldDocVersion);
-            expect(o.get("child").getVersion()).not.to.equal(oldChildVersion);
+            assert.equal(data.child.foo, "baz");
+            assert.equal(o.getVersion(), oldVersion);
+            assert.notEqual(o.getDocVersion(), oldDocVersion);
+            assert.notEqual(o.get("child").getVersion(), oldChildVersion);
         });
 
         it("should handle removed objects", () => {
             const o = minisync.from({foo: { bar: { baz: "quu" } }});
             o.get("foo").get("bar").remove();
             const d = o.getData();
-            expect(d).to.be.an("object");
-            expect(d.foo).to.be.an("object");
-            expect(d.foo.bar).to.be.an("undefined");
+            assert.equal(typeOf(d), "object");
+            assert.equal(typeOf(d.foo), "object");
+            assert.equal(typeOf(d.foo.bar), "undefined");
         });
 
         it("should know what changed", () => {
@@ -110,19 +110,19 @@ describe("core", () => {
             const o = minisync.from(data);
             const initialVersion = o.getDocVersion();
             let changes = o.getChangesSince(initialVersion);
-            expect(changes).to.be.a("null");
+            assert.equal(typeOf(changes), "null");
             o.set("key2.key4.key5", "changed");
             changes = o.getChangesSince(o.getDocVersion());
-            expect(changes).to.be.a("null");
+            assert.equal(typeOf(changes), "null");
             changes = o.getChangesSince(initialVersion);
-            expect(changes).not.to.be.a("null");
-            expect(changes!.key1).to.be.an("undefined");
-            expect(changes!.key2).not.to.be.an("undefined");
-            expect(changes!.key2.key3).to.be.an("undefined");
-            expect(changes!.key2.key4).not.to.be.an("undefined");
-            expect(changes!.key2.key4.key5).to.equal("changed");
-            expect(changes!.key2.key4.key6).to.be.an("undefined");
-            expect(changes!.key2.key4.key7).to.equal("bar");
+            assert.notEqual(typeOf(changes), "null");
+            assert.equal(typeOf(changes!.key1), "undefined");
+            assert.notEqual(typeOf(changes!.key2), "undefined");
+            assert.equal(typeOf(changes!.key2.key3), "undefined");
+            assert.notEqual(typeOf(changes!.key2.key4), "undefined");
+            assert.equal(changes!.key2.key4.key5, "changed");
+            assert.equal(typeOf(changes!.key2.key4.key6), "undefined");
+            assert.equal(changes!.key2.key4.key7, "bar");
         });
     });
 
@@ -133,65 +133,65 @@ describe("core", () => {
             a.set(0, "foo");
             a.set(2, "bar");
             const data = a.getData();
-            expect(data).to.be.an("array");
-            expect(data.length).to.equal(3);
-            expect(data[0]).to.equal("foo");
-            expect(data[2]).to.equal("bar");
-            expect(a.get(0)).to.equal("foo");
-            expect(a.get("0")).to.equal("foo");
-            expect(a.get("2")).to.equal("bar");
+            assert.equal(typeOf(data), "array");
+            assert.equal(data.length, 3);
+            assert.equal(data[0], "foo");
+            assert.equal(data[2], "bar");
+            assert.equal(a.get(0), "foo");
+            assert.equal(a.get("0"), "foo");
+            assert.equal(a.get("2"), "bar");
         });
 
         it("should support nested get() and set()", () => {
             const o = minisync.from({foo: [null, "bar"]});
-            expect(o.get("foo[1]")).to.equal("bar");
+            assert.equal(o.get("foo[1]"), "bar");
             o.set("foo[1]", "baz");
-            expect(o.get("foo").getData()).to.be.an("array");
-            expect(o.get("foo").get(1)).to.equal("baz");
-            expect(o.get("foo[1]")).to.equal("baz");
+            assert.equal(typeOf(o.get("foo").getData()), "array");
+            assert.equal(o.get("foo").get(1), "baz");
+            assert.equal(o.get("foo[1]"), "baz");
             o.set("foo[1]", ["test"]);
             o.set("foo[1][2]", "bar");
-            expect(o.get("foo[1][2]")).to.equal("bar");
+            assert.equal(o.get("foo[1][2]"), "bar");
             const data = o.get("foo[1]").getData();
-            expect(data).to.be.an("array");
-            expect(data.length).to.equal(3);
-            expect(data[2]).to.equal("bar");
+            assert.equal(typeOf(data), "array");
+            assert.equal(data.length, 3);
+            assert.equal(data[2], "bar");
             o.get("foo").set("[1][2]", "baz");
-            expect(o.get("foo[1][2]")).to.equal("baz");
+            assert.equal(o.get("foo[1][2]"), "baz");
         });
 
         it("should return raw data", () => {
             const o = minisync.from({ test: ["bar", {foo: "bar"}]});
             const data = o.getData().test;
-            expect(data).to.be.an("array");
-            expect(data.length).to.equal(2);
-            expect(data._s).to.be.an("undefined");
-            expect(data[0]).to.equal("bar");
-            expect(data[1]).to.be.an("object");
-            expect(data[1].foo).to.equal("bar");
-            expect(data[1]._s).to.be.an("undefined");
+            assert.equal(typeOf(data), "array");
+            assert.equal(data.length, 2);
+            assert.equal(typeOf(data._s), "undefined");
+            assert.equal(data[0], "bar");
+            assert.equal(typeOf(data[1]), "object");
+            assert.equal(data[1].foo, "bar");
+            assert.equal(typeOf(data[1]._s), "undefined");
         });
 
         it("should keep track of removed items", () => {
             const data = minisync.from({ v: [{foo: "bar"}, {bar: "baz"}]}).get("v");
-            expect(data.getData().length).to.equal(2);
+            assert.equal(data.getData().length, 2);
             const itemID = data.get(0).getID();
             const updatedAt = data.getState().u;
             data.removeAt(0);
-            expect(data.getData().length).to.equal(1);
-            expect(data.getState().u).not.to.equal(updatedAt);
-            expect(data.getRemoved()).to.be.an("array");
-            expect(data.getRemoved().length).to.equal(1);
-            expect(data.getRemoved()[0].id).to.equal(itemID);
+            assert.equal(data.getData().length, 1);
+            assert.notEqual(data.getState().u, updatedAt);
+            assert.equal(typeOf(data.getRemoved()), "array");
+            assert.equal(data.getRemoved().length, 1);
+            assert.equal(data.getRemoved()[0].id, itemID);
         });
 
         it("should implement concat", () => {
             const v = minisync.from({v: ["one", "two"]}).get("v");
-            expect(v.concat).not.to.be.an("undefined");
+            assert.notEqual(typeOf(v.concat), "undefined");
             const a = v.concat(["three"]);
-            expect(a).to.be.an("array");
-            expect(a.length).to.equal(3);
-            expect(a[2]).to.equal("three");
+            assert.equal(typeOf(a), "array");
+            assert.equal(a.length, 3);
+            assert.equal(a[2], "three");
         });
 
         it("should implement forEach", () => {
@@ -200,88 +200,88 @@ describe("core", () => {
             a.forEach((value: any, index: number, arr: any[]) => {
                 count++;
                 switch (index) {
-                    case 0: expect(value).to.equal("foo"); break;
-                    case 1: expect(value).to.equal("bar"); break;
+                    case 0: assert.equal(value, "foo"); break;
+                    case 1: assert.equal(value, "bar"); break;
                     case 2:
-                        expect(value).to.be.an("object");
-                        expect(value.get("foo")).to.equal("bar");
+                        assert.equal(typeOf(value), "object");
+                        assert.equal(value.get("foo"), "bar");
                         break;
                     default:
                         break;
                 }
-                expect(arr).not.to.be.a("null");
-                expect(arr.length).to.equal(3);
+                assert.notEqual(typeOf(arr), "null");
+                assert.equal(arr.length, 3);
             });
-            expect(count).to.equal(3);
+            assert.equal(count, 3);
         });
 
         it("should implement indexOf", () => {
             const orig = ["one", "two", { key: "three"}, "four"];
             const a = minisync.from({test: orig}).get("test");
-            expect(a.indexOf).not.to.be.an("undefined");
+            assert.notEqual(typeOf(a.indexOf), "undefined");
             for (let i = 0; i < orig.length; i++) {
-                expect(a.indexOf(orig[i])).to.equal(i);
+                assert.equal(a.indexOf(orig[i]), i);
             }
             const obj = a.get(2);
-            expect(a.indexOf(obj)).to.equal(2);
+            assert.equal(a.indexOf(obj), 2);
         });
 
         it("should implement pop", () => {
             const a = minisync.from({v: ["one", {foo: "bar"}, {foo: "baz"}]}).get("v");
             const item = a.pop();
-            expect(a.getData().length).to.equal(2);
-            expect(item).not.to.be.a("null");
-            expect(item.foo).to.equal("baz");
+            assert.equal(a.getData().length, 2);
+            assert.notEqual(typeOf(item), "null");
+            assert.equal(item.foo, "baz");
         });
 
         it("should implement push", () => {
             const a = minisync.from({v: []}).get("v");
             a.push("foo", "bar");
-            expect(a.getData().length).to.equal(2);
-            expect(a.get(0)).to.equal("foo");
-            expect(a.get(1)).to.equal("bar");
+            assert.equal(a.getData().length, 2);
+            assert.equal(a.get(0), "foo");
+            assert.equal(a.get(1), "bar");
         });
 
         it("should implement reverse", () => {
             const a = minisync.from({v: [1, 2, 3]}).get("v");
-            expect(a.reverse().join("")).to.equal("321");
+            assert.equal(a.reverse().join(""), "321");
         });
 
         it("should implement shift", () => {
             const a = minisync.from({v: [{ foo: "bar"}, 2, 3]}).get("v");
-            expect(a.getData().length).to.equal(3);
+            assert.equal(a.getData().length, 3);
             const v = a.shift();
-            expect(a.getData().length).to.equal(2);
-            expect(a.join("")).to.equal("23");
-            expect(v).to.be.an("object");
-            expect(v.foo).to.equal("bar");
+            assert.equal(a.getData().length, 2);
+            assert.equal(a.join(""), "23");
+            assert.equal(typeOf(v), "object");
+            assert.equal(v.foo, "bar");
         });
 
         it("should implement splice", () => {
             const a = minisync.from({v: [1, 2, {foo: 3}, 4, 5]}).get("v");
             const res = a.splice(2, 2, 3, {bar: 4});
-            expect(res).to.be.an("array");
-            expect(res.length).to.equal(2);
-            expect(res[0]).to.be.an("object");
-            expect(res[0].foo).to.equal(3);
-            expect(res[1]).to.equal(4);
-            expect(a.get(2)).to.equal(3);
-            expect(a.get(3)).to.be.an("object");
-            expect(a.get("[3].bar")).to.equal(4);
+            assert.equal(typeOf(res), "array");
+            assert.equal(res.length, 2);
+            assert.equal(typeOf(res[0]), "object");
+            assert.equal(res[0].foo, 3);
+            assert.equal(res[1], 4);
+            assert.equal(a.get(2), 3);
+            assert.equal(typeOf(a.get(3)), "object");
+            assert.equal(a.get("[3].bar"), 4);
         });
 
         it("should implement unshift", () => {
             const a = minisync.from({v: [2]}).get("v");
-            expect(a.unshift(1)).to.equal(2);
-            expect(a.join(",")).to.equal("1,2");
+            assert.equal(a.unshift(1), 2);
+            assert.equal(a.join(","), "1,2");
         });
 
         it("should implement sort", () => {
             const a = minisync.from({v: [1, {v: 2}, -1]}).get("v");
             let sorted = a.sort();
-            expect(sorted[0]).to.equal(-1);
-            expect(sorted[1]).to.equal(1);
-            expect(sorted[2]).to.be.an("object");
+            assert.equal(sorted[0], -1);
+            assert.equal(sorted[1], 1);
+            assert.equal(typeOf(sorted[2]), "object");
             sorted = a.sort((first: any, second: any) => {
                 first = first.v || first;
                 second = second.v || second;
@@ -289,9 +289,9 @@ describe("core", () => {
                 if (String(first) > String(second)) return -1;
                 return 0;
             });
-            expect(sorted[0]).to.be.an("object");
-            expect(sorted[1]).to.equal(1);
-            expect(sorted[2]).to.equal(-1);
+            assert.equal(typeOf(sorted[0]), "object");
+            assert.equal(sorted[1], 1);
+            assert.equal(sorted[2], -1);
         });
     });
 
@@ -305,7 +305,7 @@ describe("core", () => {
             date.setUTCMinutes(15);
             date.setUTCSeconds(0);
             const dateStr = dateToString(date);
-            expect(dateStr).to.equal("20111219221500");
+            assert.equal(dateStr, "20111219221500");
         });
     });
 

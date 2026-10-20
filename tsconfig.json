@@ -1,24 +1,22 @@
 {
     "compilerOptions": {
+        "target": "ES2022",
+        "lib": ["ES2022", "DOM"],
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
         "strict": true,
+        "verbatimModuleSyntax": true,
+        "isolatedModules": true,
+        "erasableSyntaxOnly": true,
+        "allowImportingTsExtensions": true,
+        "rewriteRelativeImportExtensions": true,
         "forceConsistentCasingInFileNames": true,
-        "module": "commonjs",
-        "moduleResolution": "node",
-        "noImplicitAny": true,
-        "preserveConstEnums": true,
-        "outDir": "dist/lib/",
-        "sourceMap": true,
         "declaration": true,
-        "newLine": "LF",
-        "target": "es5",
-        "lib": ["dom", "es5", "scripthost", "es2015.core", "es2015.proxy", "es2015.promise", "es2017.object"]
+        "declarationMap": true,
+        "sourceMap": true,
+        "newLine": "lf",
+        "noEmit": true,
+        "types": ["node"]
     },
-    "include": [
-        "src/**/*.ts"
-    ],
-    "exclude": [
-        "node", 
-        "node_modules",
-        "src/**/*.spec.ts"
-    ]
+    "include": ["src/**/*.ts"]
 }

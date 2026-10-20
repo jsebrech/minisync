@@ -1,10 +1,10 @@
-export * from "./types";
+export * from "./types.ts";
 // syncing to device-local stores
-export * from "./local";
+export * from "./local.ts";
 // syncing to remote stores
-export * from "./remote";
+export * from "./remote.ts";
 // stores
-export * from "./stores/localstorage";
-export * from "./stores/indexeddb";
-export * from "./stores/dropbox";
-export * from "./stores/memorystore";
+export * from "./stores/localstorage.ts";
+export * from "./stores/indexeddb.ts";
+export * from "./stores/dropbox.ts";
+export * from "./stores/memorystore.ts";

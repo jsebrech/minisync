@@ -1,9 +1,0 @@
-.idea/
-.vscode/
-src/
-*.sqlite
-.env
-out/
-.DS_Store
-coverage/
-.nyc_output/

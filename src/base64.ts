@@ -1,4 +1,4 @@
-import {Version} from "./types";
+import type { Version } from "./types.ts";
 
 /**
  * Base 64 encode/decode (6 bits per character)
@@ -47,7 +47,7 @@ function nextVersion(v: Version = "", minLength: number = 1): Version {
         let pos: number = base64chars.indexOf(v[i]) + 1;
         carry = (pos >= base64chars.length);
         if (carry) pos -= base64chars.length;
-        v = v.substr(0, i) + base64chars[pos] + v.substr(i + 1);
+        v = v.slice(0, i) + base64chars[pos] + v.slice(i + 1);
         if (!carry) break;
     }
     if (carry) v = base64chars[1] + v;

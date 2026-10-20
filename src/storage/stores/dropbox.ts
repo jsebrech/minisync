@@ -1,97 +1,112 @@
-import { Dropbox, DropboxResponse, files, sharing } from "dropbox";
-import { FileData, FileHandle, RemoteFileHandle, RemoteStore } from "../types";
+import type { FileData, FileHandle, RemoteFileHandle, RemoteStore } from "../types.ts";
+
+/** A downloaded file: in node the SDK returns a fileBinary, in the browser a fileBlob */
+interface DropboxFileResult {
+    fileBinary?: Uint8Array | string;
+    fileBlob?: { text(): Promise<string> };
+}
+
+interface DropboxListFolderResult {
+    entries: Array<{ ".tag": string, name: string }>;
+    cursor: string;
+    has_more: boolean;
+}
+
+/**
+ * The subset of the Dropbox SDK's `Dropbox` class that DropboxStore uses.
+ * Pass an instance of the SDK's `Dropbox` class (https://github.com/dropbox/dropbox-sdk-js).
+ */
+export interface DropboxClient {
+    filesUpload(arg: { path: string, contents: string, mode: { ".tag": "overwrite" } }): Promise<unknown>;
+    filesDownload(arg: { path: string }): Promise<{ result: DropboxFileResult }>;
+    filesListFolder(arg: { path: string }): Promise<{ result: DropboxListFolderResult }>;
+    filesListFolderContinue(arg: { cursor: string }): Promise<{ result: DropboxListFolderResult }>;
+    sharingCreateSharedLink(arg: { path: string }): Promise<{ result: { url: string } }>;
+    sharingGetSharedLinkMetadata(arg: { url: string }): Promise<{ result: unknown }>;
+    sharingGetSharedLinkFile(arg: { url: string }): Promise<{ result: DropboxFileResult }>;
+}
 
 export class DropboxStore implements RemoteStore {
+
+    readonly dropbox: DropboxClient;
+    readonly rootFolder: string;
 
     /**
      * Instantiate a dropbox-backed store
      * @param dropbox An instance of the Dropbox Javascript SDK's Dropbox class
      * @param rootFolder The root folder inside of which all paths for store operations are located.
-     * @param response A handle to the Response class (for nodejs environments)
      */
     constructor(
-        readonly dropbox: Dropbox,
-        readonly rootFolder: string = "minisync",
-        readonly response?: typeof Response) { }
+        dropbox: DropboxClient, rootFolder: string = "minisync") {
+        this.dropbox = dropbox;
+        this.rootFolder = rootFolder;
+    }
 
-    public putFile(file: FileData): Promise<RemoteFileHandle> {
-        return this.dropbox.filesUpload({
+    public async putFile(file: FileData): Promise<RemoteFileHandle> {
+        await this.dropbox.filesUpload({
             path: this.pathToString(file.path) + file.fileName,
             contents: file.contents,
             mode: { ".tag": "overwrite" }
-        }).then(async () => {
-            return {
-                path: file.path,
-                fileName: file.fileName,
-                url: await this.publishFile(file)
-            };
         });
-    }
-
-    public getFile(file: FileHandle): Promise<FileData|null> {
-        return this.dropbox.filesDownload({
-            path: this.pathToString(file.path) + file.fileName
-        }).then((f: DropboxResponse<files.FileMetadata>) => {
-            return this.dataFromFileMeta(f.result);
-        }).then((t: string) => {
-            return {
-                path: file.path,
-                fileName: file.fileName,
-                contents: t
-            };
-        }).catch((err) => {
-            // not found
-            if (err && err.status === 409) {
-                return null;
-            } else throw err;
-        });
-    }
-
-    public listFiles(path: string[]): Promise<FileHandle[]> {
-        const handle = (
-            response: DropboxResponse<files.ListFolderResult>,
-            list?: files.FileMetadataReference[]
-        ): Promise<files.FileMetadataReference[]> => {
-            const { result } = response;
-            if (result.has_more) {
-                return this.dropbox.filesListFolderContinue({ cursor: result.cursor }).then(handle);
-            } else {
-                return Promise.resolve(
-                    result.entries.filter((f) => f[".tag"] === "file").concat(list || [])
-                );
-            }
+        return {
+            path: file.path,
+            fileName: file.fileName,
+            url: await this.publishFile(file)
         };
-        return this.dropbox.filesListFolder({ path: this.pathToString(path) })
-            .then(handle)
-            .then((files: files.FileMetadataReference[]) => {
-                return files.map((f) => ({ path, fileName: f.name }));
+    }
+
+    public async getFile(file: FileHandle): Promise<FileData|null> {
+        try {
+            const response = await this.dropbox.filesDownload({
+                path: this.pathToString(file.path) + file.fileName
             });
+            return {
+                path: file.path,
+                fileName: file.fileName,
+                contents: await this.dataFromFileMeta(response.result)
+            };
+        } catch (err: any) {
+            // not found
+            if (err?.status === 409) return null;
+            throw err;
+        }
+    }
+
+    public async listFiles(path: string[]): Promise<FileHandle[]> {
+        let { result } = await this.dropbox.filesListFolder({ path: this.pathToString(path) });
+        const entries = [...result.entries];
+        while (result.has_more) {
+            ({ result } = await this.dropbox.filesListFolderContinue({ cursor: result.cursor }));
+            entries.push(...result.entries);
+        }
+        return entries
+            .filter((f) => f[".tag"] === "file")
+            .map((f) => ({ path, fileName: f.name }));
     }
 
     /** Detects whether the given URL can be downloaded by this store */
-    public canDownloadUrl(url: string): Promise<boolean> {
-        if (/^https:\/\/www\.dropbox\.com/.test(url)) {
-            return this.dropbox.sharingGetSharedLinkMetadata({ url }).then(
-                (response: DropboxResponse<sharing.SharedLinkMetadataReference>) => {
-                    return !!response.result;
-                }
-            ).catch((e) => false);
-        } else return Promise.resolve(false);
+    public async canDownloadUrl(url: string): Promise<boolean> {
+        if (!url.startsWith("https://www.dropbox.com")) return false;
+        try {
+            const response = await this.dropbox.sharingGetSharedLinkMetadata({ url });
+            return !!response.result;
+        } catch {
+            return false;
+        }
     }
 
     /** Downloads the given URL and returns the enclosed data */
-    public downloadUrl(url: string): Promise<string> {
-        return this.dropbox.sharingGetSharedLinkFile({ url }).then(
-            (response: DropboxResponse<sharing.SharedLinkMetadataReference>) => {
-                return this.dataFromFileMeta(response.result);
-            });
+    public async downloadUrl(url: string): Promise<string> {
+        const response = await this.dropbox.sharingGetSharedLinkFile({ url });
+        return this.dataFromFileMeta(response.result);
     }
 
     /** Create a public URL for a file */
-    private publishFile(file: FileHandle): Promise<string> {
-        return this.dropbox.sharingCreateSharedLink({
+    private async publishFile(file: FileHandle): Promise<string> {
+        const response = await this.dropbox.sharingCreateSharedLink({
             path: this.pathToString(file.path) + file.fileName
-        }).then((response) => response.result.url);
+        });
+        return response.result.url;
     }
 
     /**
@@ -106,18 +121,15 @@ export class DropboxStore implements RemoteStore {
      * Extract the file contents from a dropbox API response
      * @param file The file's metadata
      */
-    private dataFromFileMeta(
-        file: files.FileMetadata | sharing.SharedFileMetadata | any
-    ): Promise<string> {
-        // in node it returns a fileBinary
+    private async dataFromFileMeta(file: DropboxFileResult): Promise<string> {
+        // in node it returns a fileBinary (a Buffer)
         if (file.fileBinary) {
-            return Promise.resolve(file.fileBinary);
+            return typeof file.fileBinary === "string" ? file.fileBinary : new TextDecoder().decode(file.fileBinary);
         // in browser it returns a fileBlob
         } else if (file.fileBlob) {
-            const responseImpl = this.response || Response;
-            return (new responseImpl((file as any).fileBlob as Blob)).text();
+            return file.fileBlob.text();
         } else {
-            return Promise.reject(new Error("no fileBinary or fileBlob in response"));
+            throw new Error("no fileBinary or fileBlob in response");
         }
     }
 

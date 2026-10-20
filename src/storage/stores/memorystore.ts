@@ -1,77 +1,67 @@
-import { FileData, FileHandle, RemoteFileHandle, RemoteStore } from "../types";
+import type { FileData, FileHandle, RemoteFileHandle, RemoteStore } from "../types.ts";
 
 const DATA_URI_PREFIX = "data:text/plain;base64,";
+
+/** A folder in a MemoryStore: file names map to contents, folder names to nested folders */
+export interface MemoryFolder {
+    [name: string]: string | MemoryFolder;
+}
 
 /**
  * Memory-based store mostly useful for testing.
  */
 export class MemoryStore implements RemoteStore {
-    constructor(readonly files: any = {}) { }
+    readonly files: MemoryFolder;
 
-    public getFile(file: FileHandle): Promise<FileData|null> {
-        return new Promise((resolve, reject) => {
-            const stored = this.valueAtPath([...file.path, file.fileName]);
-            if ((stored === null) || (stored === undefined)) {
-                // not found
-                resolve(null);
-            } else {
-                resolve({
-                    path: file.path,
-                    fileName: file.fileName,
-                    contents: stored
-                } as FileData);
-            }
-        });
+    constructor(files: MemoryFolder = {}) {
+        this.files = files;
     }
 
-    public putFile(file: FileData): Promise<RemoteFileHandle> {
-        return new Promise((resolve, reject) => {
-            let folder = this.files;
-            for (const part of file.path) {
-                if (!folder[part]) folder[part] = {};
-                folder = folder[part];
-            }
-            folder[file.fileName] = file.contents;
-            resolve({
-                path: file.path,
-                fileName: file.fileName,
-                url: DATA_URI_PREFIX + btoa(file.contents)
-            });
-        });
+    public async getFile(file: FileHandle): Promise<FileData|null> {
+        const stored = this.valueAtPath([...file.path, file.fileName]);
+        if (typeof stored !== "string") return null; // not found
+        return {
+            path: file.path,
+            fileName: file.fileName,
+            contents: stored
+        };
     }
 
-    public listFiles(path: string[]): Promise<FileHandle[]> {
-        const result = [];
-        const folder = this.valueAtPath(path);
-        if (folder) {
-            for (const key in folder) {
-                if (typeof folder[key] !== "object") {
-                    result.push({
-                        path,
-                        fileName: key
-                    });
-                }
-            }
+    public async putFile(file: FileData): Promise<RemoteFileHandle> {
+        let folder = this.files;
+        for (const part of file.path) {
+            if (typeof folder[part] !== "object") folder[part] = {};
+            folder = folder[part];
         }
-        return Promise.resolve(result);
+        folder[file.fileName] = file.contents;
+        return {
+            path: file.path,
+            fileName: file.fileName,
+            url: DATA_URI_PREFIX + btoa(file.contents)
+        };
     }
 
-    public canDownloadUrl(url: string): Promise<boolean> {
-        if (/^data\:text/.test(url)) {
-            return this.downloadUrl(url).then((res) => !!res);
-        } else return Promise.resolve(false);
+    public async listFiles(path: string[]): Promise<FileHandle[]> {
+        const folder = this.valueAtPath(path);
+        if (typeof folder !== "object") return [];
+        return Object.keys(folder)
+            .filter((key) => typeof folder[key] === "string")
+            .map((fileName) => ({ path, fileName }));
     }
 
-    public downloadUrl(url: string): Promise<string> {
-        return Promise.resolve(atob(url.substring(DATA_URI_PREFIX.length)));
+    public async canDownloadUrl(url: string): Promise<boolean> {
+        return url.startsWith("data:text") && !!(await this.downloadUrl(url));
     }
 
-    private valueAtPath(path: string[]): any {
-        let result = this.files;
+    public async downloadUrl(url: string): Promise<string> {
+        return atob(url.substring(DATA_URI_PREFIX.length));
+    }
+
+    private valueAtPath(path: string[]): string | MemoryFolder | undefined {
+        let result: string | MemoryFolder | undefined = this.files;
         for (const part of path) {
-            if (result) {
-                result = result[part];
-            } else return null;
+            if (typeof result !== "object") return undefined;
+            result = result[part];
         }
         return result;
     }

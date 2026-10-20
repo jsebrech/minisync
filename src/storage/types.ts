@@ -1,4 +1,4 @@
-import { ChangesObjectVersion, ClientID, Peer, Timestamp, Version } from "../types";
+import type { ChangesObjectVersion, ClientID, Peer, Timestamp, Version } from "../types.ts";
 
 /**
  * A descriptor for a file in a store

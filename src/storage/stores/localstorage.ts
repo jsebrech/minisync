@@ -1,61 +1,47 @@
-import { FileData, FileHandle, Store } from "../types";
+import type { FileData, FileHandle, Store } from "../types.ts";
 
 export class LocalStorageStore implements Store {
-    constructor(readonly prefix: string = "minisync") { }
+    readonly prefix: string;
 
-    public getFile(file: FileHandle): Promise<FileData|null> {
-        return new Promise((resolve, reject) => {
-            const stored = window.localStorage.getItem(this.prefix + "//" + this.encode(file));
-            if (stored === null) {
-                resolve(null);
-            } else {
-                resolve({
-                    path: file.path,
-                    fileName: file.fileName,
-                    contents: stored
-                } as FileData);
-            }
-        });
+    constructor(prefix: string = "minisync") {
+        this.prefix = prefix;
     }
 
-    public putFile(file: FileData): Promise<FileHandle> {
-        return new Promise((resolve, reject) => {
-            window.localStorage.setItem(this.prefix + "//" + this.encode(file), file.contents);
-            resolve({
-                path: file.path,
-                fileName: file.fileName
-            });
-        });
+    public async getFile(file: FileHandle): Promise<FileData|null> {
+        const stored = window.localStorage.getItem(this.prefix + "//" + this.encode(file));
+        if (stored === null) return null;
+        return {
+            path: file.path,
+            fileName: file.fileName,
+            contents: stored
+        };
     }
 
-    public listFiles(path: string[]): Promise<FileHandle[]> {
+    public async putFile(file: FileData): Promise<FileHandle> {
+        window.localStorage.setItem(this.prefix + "//" + this.encode(file), file.contents);
+        return {
+            path: file.path,
+            fileName: file.fileName
+        };
+    }
+
+    public async listFiles(path: string[]): Promise<FileHandle[]> {
         const internalPath = this.prefix + "//" + path.join("/") + "/";
-        return Promise.resolve(
-            this.allKeys().filter((key) => {
-                return key.indexOf(internalPath) === 0;
-            }).map((key: string): FileHandle => {
-                return {
-                    path,
-                    fileName: key.substr(internalPath.length)
-                } as FileHandle;
-            })
-        );
+        return this.allKeys()
+            .filter((key) => key.startsWith(internalPath))
+            .map((key) => ({ path, fileName: key.slice(internalPath.length) }));
     }
 
     private allKeys(): string[] {
         const result: string[] = [];
-        for ( let i = 0, len = localStorage.length; i < len; ++i ) {
-            const name = localStorage.key(i)
+        for (let i = 0, len = localStorage.length; i < len; ++i) {
+            const name = localStorage.key(i);
             if (name !== null) result.push(name);
         }
         return result;
     }
 
-    private encode(what: FileHandle|string): string {
-        if (typeof what === "object") {
-            return this.encode(
-                (what as FileHandle).path.join("/") + "/" + (what as FileHandle).fileName
-            );
-        } else return what;
+    private encode(what: FileHandle): string {
+        return what.path.join("/") + "/" + what.fileName;
     }
 }

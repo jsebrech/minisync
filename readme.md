@@ -11,30 +11,30 @@ Version
 - 0.2.0 - migrated to typescript, changed minisync() to minisync.from()
 - 0.3.0 - local and remote (dropbox) storage / sync API
 - 0.4.0 - add UMD builds, publish to npm
+- 0.5.0 - ESM-only single-file build, async/await storage API
 
 Usage
 -----
 
-Including in node:
+minisync is an ES module, built as a single file without dependencies.
+
+Including in node, or with a bundler:
 
 `npm install @jsebrech/minisync`
 
 ```js
-  // ES module syntax:
   import * as minisync from '@jsebrech/minisync';
-  // CommonJS syntax:
-  const minisync = require('@jsebrech/minisync');
 ```
 
-Including in browser:
+Including in the browser, without a build step:
+
 ```html
-  <script src="https://unpkg.com/@jsebrech/minisync/dist/umd/minisync.js"></script>
-  <script>
-    const minisync = window.MiniSync;
+  <script type="module">
+    import * as minisync from 'https://cdn.jsdelivr.net/npm/@jsebrech/minisync@1/dist/minisync.min.js';
   </script>
 ```
 
-> Drop the file in your scripts folder
+> Or drop `dist/minisync.min.js` (or the unminified `dist/minisync.js`) in your scripts folder and import it from there.
 
 An example of peers Alice and Bob exchanging a document:
 
@@ -109,14 +109,19 @@ Only properties set through these methods are synchronized.
 Storage
 -------
 
-`minisync.storage.LocalSync` can be used for storing a document locally (LocalStorage).
+`minisync.storage.LocalSync` can be used for storing a document locally,
+in `minisync.storage.LocalStorageStore` or `minisync.storage.IndexedDBStore`.
 
 `minisync.storage.RemoteSync` can be used to store a document remotely, to sync between clients from the same user, and to sync between different users (peers).
+`minisync.storage.DropboxStore` stores documents in Dropbox, using an instance of the
+[Dropbox SDK](https://github.com/dropbox/dropbox-sdk-js)'s `Dropbox` class that you provide.
 
 See the respective code files for how to use.
 
 Changing
 --------
+
+Development requires Node 22.6 or later.
 
 To build a new version:
 
@@ -125,7 +130,10 @@ To build a new version:
     npm run build
 ```
 
-Run `npm test` to test changes.
+- `npm test` runs the tests, `npm run test:coverage` adds a coverage report.
+- `npm run test:dropbox` runs the Dropbox store tests against a real Dropbox account,
+  using the `DROPBOX_ACCESS_TOKEN` from a `.env` file (see `.env.example`).
+- `npm run typecheck` checks types (including the tests).
 
 Capabilities
 ------------

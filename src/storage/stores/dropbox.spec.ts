@@ -1,38 +1,35 @@
-import * as chai from "chai";
-import { fetch, Response } from "cross-fetch";
-import { Dropbox, DropboxResponse, files } from "dropbox";
+import assert from "node:assert/strict";
+import { describe, it, before } from "node:test";
+import { Dropbox, type DropboxResponse, type files } from "dropbox";
 
-import * as minisync from "../../minisync";
-import { compareObjects, getData } from "../../test-utils";
-import * as storage from "../index";
-import { DropboxStore } from "../index";
-
-import * as dotenv from "dotenv";
-dotenv.config();
-
-const expect = chai.expect;
+import * as minisync from "../../minisync.ts";
+import { compareObjects, getData, typeOf } from "../../test-utils.ts";
+import * as storage from "../index.ts";
+import { DropboxStore } from "../index.ts";
 
 // to test, obtain an access token from dropbox
 // see https://www.dropbox.com/developers/reference/oauth-guide
 // then put it in a .env file in the project's root (see .env.example)
-// and remove ".skip" from the test below
+// and run `npm run test:dropbox`
 const accessToken = process.env.DROPBOX_ACCESS_TOKEN;
 
-describe.skip("storage - Dropbox", () => {
+describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not set" }, () => {
 
     let store: DropboxStore;
     let dbx: Dropbox;
 
     const testRoot = "minisync_test_dbx";
 
-    before(function() {
-        this.timeout(10000);
-        dbx = new Dropbox({ accessToken, fetch });
-        store = new DropboxStore(dbx, testRoot, Response);
-        return dbx.filesGetMetadata({ path: "/" + testRoot }).then(() => {
-            return dbx.filesDeleteV2({ path: "/" + testRoot });
-        }).catch(() => true);
-    });
+    before(async () => {
+        dbx = new Dropbox({ accessToken });
+        store = new DropboxStore(dbx, testRoot);
+        try {
+            await dbx.filesGetMetadata({ path: "/" + testRoot });
+            await dbx.filesDeleteV2({ path: "/" + testRoot });
+        } catch {
+            // test folder does not exist yet
+        }
+    }, { timeout: 10000 });
 
     function putFile(path: string, file: string, contents: any) {
         return dbx.filesUpload({
@@ -42,80 +39,63 @@ describe.skip("storage - Dropbox", () => {
         });
     }
 
-    it("should load a file", function(done) {
-        this.timeout(5000);
-        putFile("path", "file", "foo").then(() => {
-            store.getFile({ path: ["path"], fileName: "file"}).then((result) => {
-                expect(typeof result).to.equal("object");
-                expect(typeof result?.path).to.equal("object");
-                expect(result?.path[0]).to.equal("path");
-                expect(result?.fileName).to.equal("file");
-                expect(result?.contents).to.equal("foo");
-                done();
-            }).catch((e) => done(new Error(e)));
-        }).catch((e) => done(new Error(e)));
+    it("should load a file", { timeout: 5000 }, async () => {
+        await putFile("path", "file", "foo");
+        const result = await store.getFile({ path: ["path"], fileName: "file"});
+        assert.equal(typeof result, "object");
+        assert.equal(typeof result?.path, "object");
+        assert.equal(result?.path[0], "path");
+        assert.equal(result?.fileName, "file");
+        assert.equal(result?.contents, "foo");
     });
 
-    it("should provide an error when loading an non-existent file", (done) => {
-        store.getFile({ path: ["no-such-path"], fileName: "no-such-file"}).then((result) => {
-            expect(result).to.be.a("null");
-            done();
-        }).catch((e) => done(e instanceof Error ? e : new Error(JSON.stringify(e))));
+    it("should provide an error when loading an non-existent file", async () => {
+        const result = await store.getFile({ path: ["no-such-path"], fileName: "no-such-file"});
+        assert.equal(typeOf(result), "null");
     });
 
-    it("should save a file", function(done) {
-        this.timeout(5000);
-        store.putFile({
+    it("should save a file", { timeout: 5000 }, async () => {
+        const result = await store.putFile({
             path: ["path"],
             fileName: "file2",
             contents: "bar"
-        }).then((result) => {
-            expect(result).to.be.an("object");
-            // download file and check contents
-            dbx.filesDownload({
-                path: "/" + testRoot + "/path/file2"
-            }).then((response: DropboxResponse<files.FileMetadata>) => {
-                expect(response.result).to.be.an("object");
-                const f: any = response.result;
-                // in node it returns a fileBinary
-                if (f.fileBinary) {
-                    return f.fileBinary;
-                // in browser it returns a fileBlob
-                } else if (f.fileBlob) {
-                    return (new Response((f as any).fileBlob as Blob)).text();
-                } else {
-                    throw new Error("no fileBinary or fileBlob in response");
-                }
-            }).then((t: string) => {
-                expect(t).to.equal("bar");
-                done();
-            });
-        }).catch((e) => done(new Error(e)));
+        });
+        assert.equal(typeOf(result), "object");
+        // download file and check contents
+        const response: DropboxResponse<files.FileMetadata> = await dbx.filesDownload({
+            path: "/" + testRoot + "/path/file2"
+        });
+        assert.equal(typeOf(response.result), "object");
+        const f: any = response.result;
+        let t: string;
+        // in node it returns a fileBinary
+        if (f.fileBinary) {
+            t = f.fileBinary.toString();
+        // in browser it returns a fileBlob
+        } else if (f.fileBlob) {
+            t = await (new Response(f.fileBlob as Blob)).text();
+        } else {
+            throw new Error("no fileBinary or fileBlob in response");
+        }
+        assert.equal(t, "bar");
     });
 
-    it("should save and restore a document", function(done) {
-        this.timeout(5000);
+    it("should save and restore a document", { timeout: 5000 }, async () => {
         const original = minisync.from({v: [1, 2, {foo: "bar"}, 4, 5]});
         const sync = new storage.LocalSync(store);
-        sync.saveLocal(original).then((documentID) => {
-            return sync.restoreLocal(documentID);
-        }).then((restored) => {
-            compareObjects(getData(original), getData(restored));
-            expect(original.getClientID()).to.equal(restored.getClientID());
-            done();
-        }).catch((reason) => {
-            done(new Error(reason));
-        });
+        const documentID = await sync.saveLocal(original);
+        const restored = await sync.restoreLocal(documentID);
+        compareObjects(getData(original), getData(restored));
+        assert.equal(original.getClientID(), restored.getClientID());
     });
 
-    it("should publish and download public files", async function() {
-        this.timeout(7000);
+    it("should publish and download public files", { timeout: 7000 }, async () => {
         const file = await store.putFile({ path: ["path"], fileName: "file", contents: "foo"});
         const url = file.url;
-        expect(typeof url).to.equal("string");
-        expect(await store.canDownloadUrl(url)).to.equal(true);
+        assert.equal(typeof url, "string");
+        assert.equal(await store.canDownloadUrl(url), true);
         const data = await store.downloadUrl(url);
-        expect(data).to.equal("foo");
+        assert.equal(data, "foo");
     });
 
 });

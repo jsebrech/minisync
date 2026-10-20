@@ -1,11 +1,9 @@
-import * as minisync from "./minisync";
-import { compareObjects, getData } from "./test-utils";
+import assert from "node:assert/strict";
+import { describe, it, mock } from "node:test";
+import * as minisync from "./minisync.ts";
+import { compareObjects, getData, typeOf } from "./test-utils.ts";
 
-import * as chai from "chai";
-import * as sinon from "sinon";
-import { SyncableArray } from "./syncable";
-
-const expect = chai.expect;
+import { SyncableArray } from "./syncable.ts";
 
 describe("peer to peer", () => {
 
@@ -15,28 +13,28 @@ describe("peer to peer", () => {
             const c1 = minisync.from({foo: "bar"});
             const c2 = minisync.from({foo: "bar"});
             const id1 = c1.getClientID();
-            expect(id1).not.to.be.a("null");
-            expect(id1).to.be.a("string");
-            expect(id1.length).to.equal(16);
-            expect(id1).to.equal(c1.getClientID());
-            expect(c1).not.to.equal(c2.getClientID());
+            assert.notEqual(typeOf(id1), "null");
+            assert.equal(typeOf(id1), "string");
+            assert.equal(id1.length, 16);
+            assert.equal(id1, c1.getClientID());
+            assert.notEqual(c1, c2.getClientID());
         });
 
         it("should obtain changes", () => {
             const o = minisync.from({foo: "bar"});
             let changes = o.getChangesForClient("client1");
-            expect(changes).not.to.be.a("null");
-            expect(changes.sentBy).to.equal(o.getClientID());
-            expect(changes.fromVersion).to.equal(o.getDocVersion());
-            expect(changes.changes).not.to.be.a("null");
-            expect(changes.changes!.foo).to.equal("bar");
+            assert.notEqual(typeOf(changes), "null");
+            assert.equal(changes.sentBy, o.getClientID());
+            assert.equal(changes.fromVersion, o.getDocVersion());
+            assert.notEqual(typeOf(changes.changes), "null");
+            assert.equal(changes.changes!.foo, "bar");
             o.set("foo", "baz");
             changes = o.getChangesForClient("client1");
-            expect(changes).not.to.be.a("null");
-            expect(changes.sentBy).to.equal(o.getClientID());
-            expect(changes.fromVersion).to.equal(o.getDocVersion());
-            expect(changes.changes).not.to.be.a("null");
-            expect(changes.changes!.foo).to.equal("baz");
+            assert.notEqual(typeOf(changes), "null");
+            assert.equal(changes.sentBy, o.getClientID());
+            assert.equal(changes.fromVersion, o.getDocVersion());
+            assert.notEqual(typeOf(changes.changes), "null");
+            assert.equal(changes.changes!.foo, "baz");
         });
 
         it("should initialize from a changes object", () => {
@@ -44,7 +42,7 @@ describe("peer to peer", () => {
             const changes = c1.getChanges();
             const c2 = minisync.from(changes);
             compareObjects(getData(c1), getData(c2));
-            expect(c1.getID()).to.equal(c2.getID());
+            assert.equal(c1.getID(), c2.getID());
         });
 
         it("should merge changes for objects", () => {
@@ -63,8 +61,8 @@ describe("peer to peer", () => {
             // one more sync to make client2 realize client1 got all the updates
             client2.applyChanges(client1.getChangesForClient(client2.getClientID()));
             compareObjects(getData(client1), getData(client2));
-            expect(client1.getChangesForClient(client2.getClientID()).changes).to.be.a("null");
-            expect(client2.getChangesForClient(client1.getClientID()).changes).to.be.a("null");
+            assert.equal(typeOf(client1.getChangesForClient(client2.getClientID()).changes), "null");
+            assert.equal(typeOf(client2.getChangesForClient(client1.getClientID()).changes), "null");
         });
 
         it("should merge changes without knowing client id", () => {
@@ -84,8 +82,8 @@ describe("peer to peer", () => {
             client2.applyChanges(client1.getChanges());
             compareObjects(getData(client1), getData(client2));
             // are they really synchronized?
-            expect(client1.getChanges(client2.getClientID()).changes).to.be.a("null");
-            expect(client2.getChanges(client1.getClientID()).changes).to.be.a("null");
+            assert.equal(typeOf(client1.getChanges(client2.getClientID()).changes), "null");
+            assert.equal(typeOf(client2.getChanges(client1.getClientID()).changes), "null");
         });
 
         it("should merge client states across 3 clients", () => {
@@ -93,7 +91,7 @@ describe("peer to peer", () => {
             const client2 = minisync.from(client1.getChanges());
             const client3 = minisync.from(client2.getChanges());
             compareObjects(getData(client1), getData(client3));
-            expect(client3.getChangesForClient(client1.getClientID()).changes).to.be.a("null");
+            assert.equal(typeOf(client3.getChangesForClient(client1.getClientID()).changes), "null");
 
             client3.set("foo", 2);
             client1.applyChanges(client3.getChangesForClient(client1.getClientID()));
@@ -106,7 +104,7 @@ describe("peer to peer", () => {
             compareObjects(getData(client1), getData(client2));
             client1.get("bar").remove();
             client2.applyChanges(client1.getChanges());
-            expect(client2.get("bar")).to.be.a("null");
+            assert.equal(typeOf(client2.get("bar")), "null");
         });
 
         it("should implement the example from the readme", () => {
@@ -159,9 +157,9 @@ describe("peer to peer", () => {
                 const id1 = a.get(0).getID();
                 const id2 = a.get(2).getID();
                 a.mergeInterval({after: id1, before: id2, values: ["test2", "test3"]});
-                expect(a.length()).to.equal(4);
-                expect(a.get(1)).to.equal("test2");
-                expect(a.get(2)).to.equal("test3");
+                assert.equal(a.length(), 4);
+                assert.equal(a.get(1), "test2");
+                assert.equal(a.get(2), "test3");
             });
 
             it("should extract intervals", () => {
@@ -179,17 +177,17 @@ describe("peer to peer", () => {
                     {after: c2.get("a[2]").getID(), before: null, values: [5]}
                 ];
                 let expectedIntervalIndex = 0;
+                const mergeInterval = mock.method(SyncableArray.prototype as any, "mergeInterval",
+                    (interval: any) => {
+                        const expectedInterval = expectedIntervals[expectedIntervalIndex++];
+                        compareObjects(interval, expectedInterval);
+                    }
+                );
                 try {
-                    sinon.replace(SyncableArray.prototype, "mergeInterval",
-                        (interval: any) => {
-                            const expectedInterval = expectedIntervals[expectedIntervalIndex++];
-                            compareObjects(interval, expectedInterval);
-                        }
-                    );
                     c2.applyChanges(c1.getChanges());
-                    expect(expectedIntervalIndex).to.equal(3);
+                    assert.equal(expectedIntervalIndex, 3);
                 } finally {
-                    sinon.restore();
+                    mergeInterval.mock.restore();
                 }
             });
 
@@ -199,7 +197,7 @@ describe("peer to peer", () => {
                 compareObjects(getData(c1), getData(c2));
                 c2.set("a[1]", 321);
                 c2.applyChanges(c1.getChanges());
-                expect(c2.get("a[1]")).to.equal(321);
+                assert.equal(c2.get("a[1]"), 321);
                 c2.get("a").pop();
                 c1.applyChanges(c2.getChanges());
                 compareObjects(getData(c1), getData(c2));
@@ -224,11 +222,11 @@ describe("peer to peer", () => {
                 c1.get("a").splice(1, 0, 5);
                 c2.get("a").splice(1, 0, {l: 1});
                 c2.applyChanges(c1.getChanges());
-                expect(c2.get("a").length()).to.equal(4);
-                expect(c2.get("a[0].o")).to.equal(1);
-                expect(c2.get("a[1]")).to.equal(5);
-                expect(c2.get("a[2].l")).to.equal(1);
-                expect(c2.get("a[3].o")).to.equal(3);
+                assert.equal(c2.get("a").length(), 4);
+                assert.equal(c2.get("a[0].o"), 1);
+                assert.equal(c2.get("a[1]"), 5);
+                assert.equal(c2.get("a[2].l"), 1);
+                assert.equal(c2.get("a[3].o"), 3);
             });
 
             it("should synchronize in both directions", () => {
@@ -242,13 +240,13 @@ describe("peer to peer", () => {
                 a2.unshift({l: 2});
                 c2.applyChanges(c1.getChanges());
                 // c2.a = [{l:2},{o:1},{r:1},{l:1},{o:2},{r:2}]
-                expect(c2.get("a").length()).to.equal(6);
-                expect(c2.get("a[0].l")).to.equal(2);
-                expect(c2.get("a[1].o")).to.equal(1);
-                expect(c2.get("a[2].r")).to.equal(1);
-                expect(c2.get("a[3].l")).to.equal(1);
-                expect(c2.get("a[4].o")).to.equal(2);
-                expect(c2.get("a[5].r")).to.equal(2);
+                assert.equal(c2.get("a").length(), 6);
+                assert.equal(c2.get("a[0].l"), 2);
+                assert.equal(c2.get("a[1].o"), 1);
+                assert.equal(c2.get("a[2].r"), 1);
+                assert.equal(c2.get("a[3].l"), 1);
+                assert.equal(c2.get("a[4].o"), 2);
+                assert.equal(c2.get("a[5].r"), 2);
                 c1.applyChanges(c2.getChanges());
                 compareObjects(c1.getData(), c2.getData());
             });
@@ -258,9 +256,9 @@ describe("peer to peer", () => {
                 const c2 = minisync.from(c1.getChanges());
                 c1.get("a").splice(1, 1);
                 c2.applyChanges(c1.getChanges());
-                expect(c2.get("a").length()).to.equal(2);
-                expect(c2.get("a[0].o")).to.equal(1);
-                expect(c2.get("a[1].o")).to.equal(3);
+                assert.equal(c2.get("a").length(), 2);
+                assert.equal(c2.get("a[0].o"), 1);
+                assert.equal(c2.get("a[1].o"), 3);
             });
         });
     });
@@ -279,8 +277,8 @@ describe("peer to peer", () => {
             const s = JSON.parse(JSON.stringify(o1.getChanges()));
             const o2 = minisync.restore(s);
             // o1 and o2 should be identical
-            expect(o2.getClientID()).to.equal(o1.getClientID());
-            expect(o2.getDocVersion()).to.equal(o1.getDocVersion());
+            assert.equal(o2.getClientID(), o1.getClientID());
+            assert.equal(o2.getDocVersion(), o1.getDocVersion());
             compareObjects(getData(o1), getData(o2), true);
         });
     });
@@ -295,12 +293,12 @@ describe("peer to peer", () => {
             });
             // does it look right?
             const p = o1.getProxy();
-            expect(p.foo).to.equal("bar");
-            expect(p.bar).to.be.an("array");
-            expect(p.bar.length).to.equal(2);
-            expect(p.bar[0]).to.equal("quu");
-            expect(p.bar[1]).to.be.an("object");
-            expect(p.bar[1].baz).to.equal("qux");
+            assert.equal(p.foo, "bar");
+            assert.equal(typeOf(p.bar), "array");
+            assert.equal(p.bar.length, 2);
+            assert.equal(p.bar[0], "quu");
+            assert.equal(typeOf(p.bar[1]), "object");
+            assert.equal(p.bar[1].baz, "qux");
             // change it, sync it, and check it looks fine
             p.foo = "a";
             p.bar[0] = "b";
@@ -316,7 +314,7 @@ describe("peer to peer", () => {
             });
             delete p.quu;
             c2.applyChanges(o1.getChanges());
-            expect(c2.getData().quu).to.be.an("undefined");
+            assert.equal(typeOf(c2.getData().quu), "undefined");
         });
 
         it("should support array methods", () => {
@@ -326,18 +324,18 @@ describe("peer to peer", () => {
             const originalVersion = o.getDocVersion();
             const p = o.getProxy();
 
-            expect(p.foo.slice(0, 1)).to.eql(["bar"]);
-            expect(o.getDocVersion()).to.equal(originalVersion);
+            assert.deepEqual(p.foo.slice(0, 1), ["bar"]);
+            assert.equal(o.getDocVersion(), originalVersion);
+            const push = mock.method(SyncableArray.prototype, "push");
             try {
-                sinon.spy(SyncableArray.prototype, "push");
                 // inject data through a method, should have incremented the document version
                 p.foo.push("xyzzy");
-                expect(p.foo).to.eql(["bar", "baz", "xyzzy"]);
-                expect(o.getDocVersion()).not.to.equal(originalVersion);
+                assert.deepEqual(p.foo, ["bar", "baz", "xyzzy"]);
+                assert.notEqual(o.getDocVersion(), originalVersion);
                 // and should have called our own push method
-                expect((SyncableArray.prototype.push as any).callCount).to.equal(1);
+                assert.equal(push.mock.callCount(), 1);
             } finally {
-                (SyncableArray.prototype.push as any).restore();
+                push.mock.restore();
             }
         });
     });

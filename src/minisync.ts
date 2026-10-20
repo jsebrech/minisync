@@ -1,8 +1,8 @@
-import {Document} from "./document";
-import { defaultLogger } from "./logging";
-import * as storage from "./storage";
-import {ChangesObject, ClientID} from "./types";
-import * as uid from "./uid";
+import {Document} from "./document.ts";
+import { defaultLogger } from "./logging.ts";
+import * as storage from "./storage/index.ts";
+import type { ChangesObject, ClientID } from "./types.ts";
+import * as uid from "./uid.ts";
 
 // Public API
 

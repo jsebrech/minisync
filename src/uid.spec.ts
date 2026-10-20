@@ -1,9 +1,7 @@
-import * as uid from "./uid";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import * as uid from "./uid.ts";
 
-import * as chai from "chai";
-import * as mocha from "mocha";
-
-const expect = chai.expect;
 
 describe("uid", () => {
 
@@ -12,19 +10,19 @@ describe("uid", () => {
         let id: string;
         for (let i = 0; i < 1000; i++) {
             id = uid.next();
-            expect(ids.indexOf(id)).to.equal(-1);
+            assert.equal(ids.indexOf(id), -1);
             ids.push(id);
         }
     });
 
     it("should be an 8 char string", () => {
         const id = uid.next();
-        expect(id.length).to.equal(8);
+        assert.equal(id.length, 8);
     });
 
     it("should also generate a 16 char string", () => {
         const id = uid.nextLong();
-        expect(id.length).to.equal(16);
+        assert.equal(id.length, 16);
     });
 
 });

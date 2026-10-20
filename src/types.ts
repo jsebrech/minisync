@@ -113,14 +113,15 @@ export interface ChangesObject {
     changes: AnyWithState|null;
 }
 
-export const enum ObjectDataType {
+export const ObjectDataType = {
     // a changes object
-    Changes = "CHANGES",
+    Changes: "CHANGES",
     // a master index in a remote store (index of all clients)
-    MasterIndex = "MASTER-INDEX",
+    MasterIndex: "MASTER-INDEX",
     // a client index in a remote store (index of file parts for one client)
-    ClientIndex = "CLIENT-INDEX"
-}
+    ClientIndex: "CLIENT-INDEX"
+} as const;
+export type ObjectDataType = typeof ObjectDataType[keyof typeof ObjectDataType];
 
 export interface ChangesObjectVersion {
     dataType: ObjectDataType;

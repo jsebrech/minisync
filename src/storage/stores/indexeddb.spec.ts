@@ -1,19 +1,19 @@
-import * as chai from "chai";
-
-import * as minisync from "../../minisync";
-import { compareObjects, getData } from "../../test-utils";
-import * as storage from "../index";
-import { IndexedDBStore } from "../index";
-
-const expect = chai.expect;
-
+import assert from "node:assert/strict";
+import { describe, it, before, beforeEach } from "node:test";
 // load indexeddb in node environment
-// https://github.com/axemclion/IndexedDBShim
-const setGlobalVars = require("indexeddbshim");
-(global as any).window = global;
-setGlobalVars(null, {
-    checkOrigin: false
-});
+import "fake-indexeddb/auto";
+
+import * as minisync from "../../minisync.ts";
+import { compareObjects, getData, typeOf } from "../../test-utils.ts";
+import * as storage from "../index.ts";
+import { IndexedDBStore } from "../index.ts";
+
+function requestResult<T>(req: IDBRequest<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+    });
+}
 
 describe("storage - IndexedDB", () => {
 
@@ -23,90 +23,70 @@ describe("storage - IndexedDB", () => {
         store = new IndexedDBStore("test");
     });
 
-    beforeEach((done) => {
+    beforeEach(async () => {
         // clear database
-        store.openDB().then((db) => {
-            db.transaction("files", "readwrite").objectStore("files").clear().onsuccess = () => {
-                done();
-            };
-        }).catch((e) => done(new Error(e)));
+        const db = await store.openDB();
+        await requestResult(db.transaction("files", "readwrite").objectStore("files").clear());
     });
 
-    function putFile(path: string, file: string, contents: any) {
-        return store.openDB().then((db) =>
-            db.transaction("files", "readwrite").objectStore("files").put({
-                name: file,
-                path,
-                file: { path: [path], fileName: file, contents }
-            }, path + "/" + file)
-        );
+    async function putFile(path: string, file: string, contents: any) {
+        const db = await store.openDB();
+        return requestResult(db.transaction("files", "readwrite").objectStore("files").put({
+            name: file,
+            path,
+            file: { path: [path], fileName: file, contents }
+        }, path + "/" + file));
     }
 
-    it("should load a file", (done) => {
-        putFile("path", "file", "foo").then((req) => {
-            req.onsuccess = () => {
-                store.getFile({ path: ["path"], fileName: "file"}).then((result) => {
-                    expect(typeof result).to.equal("object");
-                    expect(typeof result?.path).to.equal("object");
-                    expect(result?.path[0]).to.equal("path");
-                    expect(result?.fileName).to.equal("file");
-                    expect(result?.contents).to.equal("foo");
-                    done();
-                }).catch((e) => done(new Error(e)));
-            };
-        }).catch((e) => done(new Error(e)));
+    it("should load a file", async () => {
+        await putFile("path", "file", "foo");
+        const result = await store.getFile({ path: ["path"], fileName: "file"});
+        assert.equal(typeof result, "object");
+        assert.equal(typeof result?.path, "object");
+        assert.equal(result?.path[0], "path");
+        assert.equal(result?.fileName, "file");
+        assert.equal(result?.contents, "foo");
     });
 
-    it("should provide an error when loading an non-existent file", (done) => {
-        store.getFile({ path: ["no-such-path"], fileName: "no-such-file"}).then((result) => {
-            expect(result).to.be.a("null");
-            done();
-        }).catch((e) => done(e instanceof Error ? e : new Error(JSON.stringify(e))));
+    it("should provide an error when loading an non-existent file", async () => {
+        const result = await store.getFile({ path: ["no-such-path"], fileName: "no-such-file"});
+        assert.equal(typeOf(result), "null");
     });
 
-    it("should save a file", (done) => {
-        store.putFile({
+    it("should save a file", async () => {
+        const result = await store.putFile({
             path: ["path"],
             fileName: "file2",
             contents: "bar"
-        }).then((result) => {
-            expect(result).to.be.an("object");
-            store.openDB().then((db) => {
-                const req = db.transaction("files").objectStore("files").get("path/file2");
-                req.onerror = done;
-                req.onsuccess = (e) => {
-                    try {
-                        expect(typeof e).to.equal("object");
-                        expect(typeof e.target).to.equal("object");
-                        const res = (e.target as any).result;
-                        expect(typeof res).to.equal("object");
-                        expect(res.file).to.be.an("object");
-                        expect(res.path).to.equal("path");
-                        expect(res.name).to.equal("file2");
-                        expect(res.file.path[0]).to.equal("path");
-                        expect(res.file.fileName).to.equal("file2");
-                        expect(res.file.contents).to.equal("bar");
-                        done();
-                    } catch (err) {
-                        done(err);
-                    }
-                };
-            });
-        }).catch((e) => done(new Error(e)));
+        });
+        assert.equal(typeOf(result), "object");
+        const db = await store.openDB();
+        const res = await requestResult(db.transaction("files").objectStore("files").get("path/file2"));
+        assert.equal(typeof res, "object");
+        assert.equal(typeOf(res.file), "object");
+        assert.equal(res.path, "path");
+        assert.equal(res.name, "file2");
+        assert.equal(res.file.path[0], "path");
+        assert.equal(res.file.fileName, "file2");
+        assert.equal(res.file.contents, "bar");
     });
 
-    it("should save and restore a document", (done) => {
+    it("should list files in a folder", async () => {
+        await putFile("path1", "file1", "foo");
+        await putFile("path1", "file2", "bar");
+        await putFile("path2", "file3", "baz");
+        const result = await store.listFiles(["path1"]);
+        assert.deepEqual(result.map((f) => f.fileName).sort(), ["file1", "file2"]);
+        assert.deepEqual(result[0].path, ["path1"]);
+    });
+
+    it("should save and restore a document", async () => {
         const original = minisync.from({v: [1, 2, {foo: "bar"}, 4, 5]});
         const sync = new storage.LocalSync(store);
-        sync.saveLocal(original).then((documentID) => {
-            return sync.restoreLocal(documentID);
-        }).then((restored) => {
-            compareObjects(getData(original), getData(restored));
-            expect(original.getClientID()).to.equal(restored.getClientID());
-            done();
-        }).catch((reason) => {
-            done(new Error(reason));
-        });
+        const documentID = await sync.saveLocal(original);
+        const restored = await sync.restoreLocal(documentID);
+        compareObjects(getData(original), getData(restored));
+        assert.equal(original.getClientID(), restored.getClientID());
     });
 
 });

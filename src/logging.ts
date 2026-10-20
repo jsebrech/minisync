@@ -20,21 +20,21 @@ export interface Logger {
 };
 
 class ConsoleLogger implements Logger {
-    level: LogLevelString = 'debug';
+    level: LogLevelString = 'warn';
     error: LogMethod = (...args) => { 
-        (this.level !== "none") && console.error(...args);
+        if (this.level !== "none") console.error(...args);
         return this;
     }
     warn: LogMethod = (...args) => { 
-        (['warn', 'info', 'debug'].indexOf(this.level) >= 0) && console.warn(...args);
+        if (['warn', 'info', 'debug'].includes(this.level)) console.warn(...args);
         return this; 
     }
     info: LogMethod = (...args) => { 
-        (this.level === 'debug' || this.level === 'info') && console.info(...args);
+        if (this.level === 'debug' || this.level === 'info') console.info(...args);
         return this;
     }
     debug: LogMethod = (...args) => { 
-        (this.level === 'debug') && console.debug(...args);
+        if (this.level === 'debug') console.debug(...args);
         return this; 
     }
 }

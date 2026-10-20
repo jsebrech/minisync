@@ -1,41 +1,44 @@
 {
   "name": "@jsebrech/minisync",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "P2P JSON synchronization library",
-  "main": "dist/lib/minisync.js",
-  "module": "dist/lib-esm/minisync.js",
-  "types": "dist/lib-esm/minisync.d.ts",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/minisync.d.ts",
+      "default": "./dist/minisync.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
   "devDependencies": {
-    "@types/chai": "^5.2.0",
-    "@types/dotenv": "^6.1.1",
-    "@types/mocha": "^10.0.0",
-    "@types/node": "^10.14.19",
-    "@types/sinon": "^17.0.0",
-    "chai": "^5.2.0",
-    "cross-fetch": "^3.1.4",
-    "dotenv": "^6.2.0",
-    "dropbox": "^10.0.0",
-    "indexeddbshim": "^8.0.0",
-    "localstorage-polyfill": "^1.0.1",
-    "mocha": "^11.1.0",
-    "nyc": "^17.0.0",
-    "rimraf": "^3.0.2",
-    "sinon": "^17.0.0",
-    "source-map-support": "^0.5.21",
-    "ts-loader": "^9.2.6",
-    "ts-node": "^10.9.0",
-    "typescript": "^5.0.0",
-    "webpack": "^5.64.0",
-    "webpack-cli": "^4.9.1"
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.5",
+    "dropbox": "^10.47.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.13.0",
+    "fake-indexeddb": "^6.2.6",
+    "typescript": "~5.9",
+    "typescript-eslint": "^8.71.2"
   },
   "scripts": {
-    "clean": "rimraf dist",
-    "build": "npm run test && npm run clean && npm run build:ts",
-    "build:ts": "tsc && tsc -m es6 --outDir dist/lib-esm && webpack",
-    "test": "mocha \"src/**/*.spec.ts\"",
-    "test:coverage": "nyc npm run test",
-    "test:watch": "mocha --watch --watch-extensions ts \"src/**/*.spec.ts\"",
-    "prepublish": "npm run build"
+    "clean": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && npm run build:js && npm run build:min && npm run build:types",
+    "build:js": "esbuild src/minisync.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --outfile=dist/minisync.js",
+    "build:min": "esbuild src/minisync.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --minify --outfile=dist/minisync.min.js",
+    "build:types": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"src/**/*.spec.ts\"",
+    "test:coverage": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-coverage --test-coverage-exclude=\"src/**/*.spec.ts\" --test-coverage-exclude=src/test-utils.ts \"src/**/*.spec.ts\"",
+    "test:watch": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --watch \"src/**/*.spec.ts\"",
+    "test:dropbox": "node --env-file-if-exists=.env --experimental-strip-types --disable-warning=ExperimentalWarning --test src/storage/stores/dropbox.spec.ts",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
+    "lint": "eslint ."
   },
   "repository": {
     "type": "git",
@@ -46,18 +49,5 @@
   "bugs": {
     "url": "https://github.com/jsebrech/minisync/issues"
   },
-  "homepage": "https://github.com/jsebrech/minisync#readme",
-  "nyc": {
-    "extension": [
-      ".ts"
-    ],
-    "exclude": [
-      "**/*.d.ts",
-      "**/*.js"
-    ],
-    "reporter": [
-      "html"
-    ],
-    "all": true
-  }
+  "homepage": "https://github.com/jsebrech/minisync#readme"
 }

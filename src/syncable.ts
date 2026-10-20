@@ -1,10 +1,10 @@
-import { isNewerVersion } from "./base64";
-import {Document} from "./document";
+import { isNewerVersion } from "./base64.ts";
+import {Document} from "./document.ts";
 import {
-    AnyValue, AnyWithState, ArrayRemovedObject, ArrayWithState,
-    ClientState, dateToString, ObjectID, State, Version
-} from "./types";
-import * as uid from "./uid";
+    type AnyValue, type AnyWithState, type ArrayRemovedObject, type ArrayWithState,
+    type ClientState, dateToString, type ObjectID, type State, type Version
+} from "./types.ts";
+import * as uid from "./uid.ts";
 
 /**
  * JSON object wrapper which tracks changes inside the JSON object
@@ -40,7 +40,7 @@ export class Syncable {
         if (typeof this.data === "object") {
             result = {};
             for (const i in this.data) {
-                if (this.data.hasOwnProperty(i) && (i !== "_s")) {
+                if (Object.hasOwn(this.data, i) && (i !== "_s")) {
                     const v = makeSyncable(this.document, this.data[i]);
                     if (v instanceof Syncable) {
                         if (v.isRemoved()) continue;
@@ -131,28 +131,27 @@ export class Syncable {
      * @returns {any}
      */
     public getProxy(): any {
-        const self = this;
         return new Proxy(this.data, {
             get: (target: any, property: string) => {
                 if (property === "_s") return undefined;
                 // if we're trying to call a method
-                if (typeof self.data[property] === "function") {
-                    const method = (self as any)[property];
+                if (typeof this.data[property] === "function") {
+                    const method = (this as any)[property];
                     // do we have a Syncable variation of that method? call that instead
                     if (typeof method === "function") {
-                        return ((...args: any[]) => method.apply(this, args)).bind(self);
+                        return (...args: any[]) => method.apply(this, args);
                     // otherwise, pretend it doesn't exist
                     } else {
                         return undefined;
                     }
                 } else {
-                    let prop = self.get(property);
+                    let prop = this.get(property);
                     if (prop instanceof Syncable) prop = prop.getProxy();
                     return prop;
                 }
             },
             set: (target: any, property: string, value: any) => {
-                return self.set(property, value);
+                return this.set(property, value);
             },
             ownKeys: (target: any) => {
                 const keys: string[] = Object.getOwnPropertyNames(target);
@@ -210,9 +209,10 @@ export class Syncable {
     public get(key: string|number, ifRemoved?: boolean): Syncable | SyncableArray | any {
         const keyParts = String(key).split(".");
         key = keyParts.shift() || '';
+        // eslint-disable-next-line @typescript-eslint/no-this-alias -- walks down the path, starting here
         let value: Syncable|null = this;
         // [1], foo[1], foo[1][2]
-        if (key.indexOf("[") >= 0) {
+        if (key.includes("[")) {
             // foo[1], foo[1][2]
             if (key.indexOf("[") > 0) {
                 // strip off "foo", keep [1], [1][2]
@@ -283,7 +283,7 @@ export class Syncable {
     ): AnyWithState|null {
         let result = null;
         for (const key in this.data) {
-            if (this.data.hasOwnProperty(key) && (key !== "_s")) {
+            if (Object.hasOwn(this.data, key) && (key !== "_s")) {
                 let value = this.get(key, true);
                 if (value.getChangesSince) {
                     value = value.getChangesSince(version);
@@ -375,7 +375,7 @@ export class Syncable {
         if (otherIsNewer) {
             // remove local-only keys (they were removed locally)
             Object.keys(this.getInternalData()).forEach((key: string) => {
-                if (remoteKeys.indexOf(key) < 0) {
+                if (!remoteKeys.includes(key)) {
                     this.remove(key);
                 }
             });
@@ -406,7 +406,7 @@ export class Syncable {
             this.getState();
             if (restore) {
                 for (const key in this.data) {
-                    if (this.data.hasOwnProperty(key) && (key !== "_s")) {
+                    if (Object.hasOwn(this.data, key) && (key !== "_s")) {
                         const value = makeSyncable(this.document, this.data[key], true);
                         if (value instanceof Syncable) {
                             this.data[key] = value.data;
@@ -441,7 +441,7 @@ function makeRaw(data: any): any {
  */
 export class SyncableArray extends Syncable {
 
-    protected data!: ArrayWithState;
+    declare protected data: ArrayWithState;
 
     /**
      * Syncable Array class constructor, wraps one synchronizing array in a document
@@ -471,15 +471,12 @@ export class SyncableArray extends Syncable {
         if (Array.isArray(this.data)) {
             // make a copy, and recurse
             result = this.data.slice();
-            for (const i in result) {
-                if (result.hasOwnProperty(i)) {
-                    const v: any = makeSyncable(this.document, result[i]);
-                    if (v instanceof Syncable) {
-                        if (v.isRemoved()) continue;
-                        result[i] = v.getData();
-                    }
+            result.forEach((value, i) => {
+                const v: any = makeSyncable(this.document, value);
+                if (v instanceof Syncable && !v.isRemoved()) {
+                    result[i] = v.getData();
                 }
-            }
+            });
         }
         return result;
     }
@@ -639,7 +636,7 @@ export class SyncableArray extends Syncable {
         data.forEach((localValue: AnyValue): void => {
             // if the current value is a shared value, start a new chunk
             if (localValue && localValue._s &&
-                (sharedIDs.indexOf(localValue._s.id) >= 0)) {
+                (sharedIDs.includes(localValue._s.id))) {
                 chunks.push(chunk);
                 chunk = [localValue];
             } else {
@@ -658,7 +655,7 @@ export class SyncableArray extends Syncable {
             return aPos < bPos ? -1 : 1;
         });
         // concatenate chunks
-        return Array.prototype.concat.apply([], chunks);
+        return chunks.flat();
     }
 
     /**
@@ -782,7 +779,7 @@ export class SyncableArray extends Syncable {
 
     public push(...items: any[]): any {
         this.getState().u = this.document.nextDocVersion();
-        return this.data.push.apply(this.data, items);
+        return this.data.push(...items);
     }
 
     public reverse(): any {
@@ -828,7 +825,7 @@ export class SyncableArray extends Syncable {
 
     public unshift(element: any): any {
         this.getState().u = this.document.nextDocVersion();
-        return this.data.unshift.apply(this.data, [element]);
+        return this.data.unshift(element);
     }
 
     /**
@@ -840,7 +837,7 @@ export class SyncableArray extends Syncable {
      *        If thisArg is omitted, undefined is used as the this value.
      */
     public some(callbackfn: any, thisArg?: any): boolean {
-        return Array.prototype.some.apply(this.getData(), [callbackfn, thisArg]);
+        return this.getData().some(callbackfn, thisArg);
     }
 
     /**
@@ -853,7 +850,7 @@ export class SyncableArray extends Syncable {
      * The first call to the callbackfn function provides this value as an argument instead of an array value.
      */
     public reduceRight(callbackfn: any, initialValue?: any): any {
-        return Array.prototype.reduceRight.apply(this.getData(), [callbackfn, initialValue]);
+        return this.getData().reduceRight(callbackfn, initialValue);
     }
 
     /**
@@ -866,7 +863,7 @@ export class SyncableArray extends Syncable {
      * The first call to the callbackfn function provides this value as an argument instead of an array value.
      */
     public reduce(callbackfn: any, initialValue?: any): any {
-        return Array.prototype.reduce.apply(this.getData(), [callbackfn, initialValue]);
+        return this.getData().reduce(callbackfn, initialValue);
     }
 
     /**
@@ -878,7 +875,7 @@ export class SyncableArray extends Syncable {
      * If thisArg is omitted, undefined is used as the this value.
      */
     public map<U>(callbackfn: (value: any, index: number, array: any[]) => U, thisArg?: any): U[] {
-        return Array.prototype.map.apply(this.getData(), [callbackfn, thisArg]) as U[];
+        return this.getData().map(callbackfn, thisArg);
     }
 
     /**
@@ -887,7 +884,7 @@ export class SyncableArray extends Syncable {
      * If omitted, the array elements are separated with a comma.
      */
     public join(separator?: string): string {
-        return Array.prototype.join.apply(this.getData(), [separator]);
+        return this.getData().join(separator);
     }
 
     /**
@@ -899,7 +896,7 @@ export class SyncableArray extends Syncable {
      * If thisArg is omitted, undefined is used as the this value.
      */
     public every(callbackfn: any, thisArg?: any): boolean {
-        return Array.prototype.every.apply(this.getData(), [callbackfn, thisArg]);
+        return this.getData().every(callbackfn, thisArg);
     }
 
     /**
@@ -907,7 +904,7 @@ export class SyncableArray extends Syncable {
      * @param items The strings to append to the end of the string.
      */
     public concat(...items: any[]): any[] {
-        return Array.prototype.concat.apply(this.getData(), [...items]);
+        return this.getData().concat(...items);
     }
 
     /**
@@ -942,10 +939,6 @@ interface ValueInterval {
     after: ObjectID|null;
     before: ObjectID|null;
     values: AnyValue[];
-}
-
-interface SyncableData {
-    data: AnyWithState;
 }
 
 /**

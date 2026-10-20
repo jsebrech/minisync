@@ -1,6 +1,4 @@
-import { FileData, FileHandle, Store } from "../types";
-
-declare var openDatabase: any;
+import type { FileData, FileHandle, Store } from "../types.ts";
 
 const objectStore1 = "files";
 
@@ -10,19 +8,18 @@ interface IndexedDBFileWrapper {
     file: FileData;
 }
 
-function request2promise<T>(req: IDBRequest, tr?: IDBTransaction): Promise<T> {
-    let result: T;
+/** Resolves with the request's result, or when a transaction is given, once that transaction completes */
+function request2promise<T>(req: IDBRequest<T>, tr?: IDBTransaction): Promise<T> {
     return new Promise((resolve, reject) => {
-        req.onerror = (e: any) => {
+        req.onerror = (e: Event) => {
             // prevent global error throw https://bugzilla.mozilla.org/show_bug.cgi?id=872873
-            if (typeof e.preventDefault === "function") e.preventDefault();
-            reject(e.target.error);
+            e.preventDefault();
+            reject(req.error ?? new Error("IndexedDB request failed"));
         };
-        req.onsuccess = (e: any) => {
-            result = e.target.result;
-            if (!tr) resolve(result);
+        req.onsuccess = () => {
+            if (!tr) resolve(req.result);
         };
-        if (tr) tr.oncomplete = () => resolve(result);
+        if (tr) tr.oncomplete = () => resolve(req.result);
     });
 }
 
@@ -34,95 +31,56 @@ export class IndexedDBStore implements Store {
     private static getIDB(): IDBFactory|undefined {
         try {
             if (typeof indexedDB !== "undefined") return indexedDB;
-        } catch (e) { /* ignore */ }
+        } catch { /* ignore */ }
         return undefined;
-    }
-
-    /**
-     * Return true if indexeddb can be used on this machine
-     * @see https://github.com/localForage/localForage/blob/master/src/utils/isIndexedDBValid.js
-     */
-    private static canUseIDB(): boolean {
-        if (!this.getIDB()) return false;
-
-        // mobile IE advertises itself as safari, test for openDatabase to check for real safari
-        const isSafari = typeof openDatabase !== "undefined" &&
-            /(Safari|iPhone|iPad|iPod)/.test(navigator.userAgent) &&
-            !/Chrome/.test(navigator.userAgent) &&
-            !/BlackBerry/.test(navigator.platform);
-
-        const hasFetch = typeof fetch === "function" &&
-            fetch.toString().indexOf("[native code") !== -1;
-
-        // Safari <10.1 has many IDB issues
-        // 10.1 shipped with fetch, use to detect it
-        return (!isSafari || hasFetch) &&
-            // some outdated implementations of IDB that appear on Samsung
-            // and HTC Android devices <4.4 are missing IDBKeyRange
-            typeof IDBKeyRange !== "undefined";
     }
 
     private db?: IDBDatabase;
 
     /** database with name prefix will be used */
-    constructor(readonly prefix: string = "minisync") {
-        if (!IndexedDBStore.canUseIDB()) throw new Error("IndexedDB not supported here");
+    readonly prefix: string;
+
+    constructor(prefix: string = "minisync") {
+        this.prefix = prefix;
+        if (!IndexedDBStore.getIDB()) throw new Error("IndexedDB not supported here");
     }
 
-    public getFile(file: FileHandle): Promise<FileData|null> {
-        return this.openDB().then((db) => {
-            return request2promise<IndexedDBFileWrapper>(db.transaction(objectStore1)
-                .objectStore(objectStore1)
-                .get(this.handleToKey(file))
-            ).then((s: IndexedDBFileWrapper) => s ? s.file : null /* not found */);
-        });
+    public async getFile(file: FileHandle): Promise<FileData|null> {
+        const db = await this.openDB();
+        const s = await request2promise<IndexedDBFileWrapper|undefined>(
+            db.transaction(objectStore1).objectStore(objectStore1).get(this.handleToKey(file))
+        );
+        return s ? s.file : null; /* not found */
     }
 
-    public putFile(file: FileData): Promise<FileHandle> {
-        return this.openDB().then((db) => {
-            return request2promise(db.transaction(objectStore1, "readwrite")
-                .objectStore(objectStore1)
-                .put({
-                    name: file.fileName,
-                    path: file.path.join("/"),
-                    file
-                }, this.handleToKey(file))
-            ).then((s: any) => ({
-                path: file.path,
-                fileName: file.fileName
-            }));
-        });
+    public async putFile(file: FileData): Promise<FileHandle> {
+        const db = await this.openDB();
+        await request2promise(db.transaction(objectStore1, "readwrite")
+            .objectStore(objectStore1)
+            .put({
+                name: file.fileName,
+                path: file.path.join("/"),
+                file
+            }, this.handleToKey(file))
+        );
+        return {
+            path: file.path,
+            fileName: file.fileName
+        };
     }
 
-    public listFiles(path: string[]): Promise<FileHandle[]> {
-        return this.openDB().then((db) => {
-            return db.transaction(objectStore1)
-                .objectStore(objectStore1)
-                .index("path");
-        }).then((index: IDBIndex) => {
-            return new Promise<FileHandle[]>((resolve, reject) => {
-                const pathStr = path.join("/");
-                const results: FileHandle[] = [];
-                const req = index.openKeyCursor(IDBKeyRange.only(pathStr));
-                req.onsuccess = (e: any) => {
-                    const cursor: any = e.target.result;
-                    if (cursor) {
-                        results.push({
-                            path,
-                            fileName: cursor.key.substr(pathStr.length + 1)
-                        });
-                        // will fire onsuccess again for next match
-                        cursor.continue();
-                    } else {
-                        // no more entries, search is done
-                        resolve(results);
-                    }
-                };
-                req.onerror = (e: any) => {
-                    resolve(results);
-                };
-            });
-        });
+    public async listFiles(path: string[]): Promise<FileHandle[]> {
+        const db = await this.openDB();
+        const pathStr = path.join("/");
+        const keys = await request2promise(db.transaction(objectStore1)
+            .objectStore(objectStore1)
+            .index("path")
+            .getAllKeys(IDBKeyRange.only(pathStr))
+        );
+        return keys.map((key) => ({
+            path,
+            fileName: (key as string).slice(pathStr.length + 1)
+        }));
     }
 
     public openDB(): Promise<IDBDatabase> {
@@ -141,12 +99,12 @@ export class IndexedDBStore implements Store {
                         store.createIndex("path", "path", { unique: false });
                     }
                 };
-                req.onsuccess = (e: any) => {
-                    this.db = e.target.result as IDBDatabase;
+                req.onsuccess = () => {
+                    this.db = req.result;
                     resolve(this.db);
                 };
-                req.onerror = (e: any) => {
-                    reject(e);
+                req.onerror = () => {
+                    reject(req.error ?? new Error(`unable to open IndexedDB database ${this.prefix}`));
                 };
             }
         });

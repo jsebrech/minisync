@@ -1,15 +1,14 @@
-import * as chai from "chai";
-import * as mocha from "mocha";
+import assert from "node:assert/strict";
+import { describe, it, before, beforeEach } from "node:test";
 
-import * as minisync from "../../minisync";
-import { compareObjects, getData } from "../../test-utils";
-import * as storage from "../index";
-import { Store } from "../types";
+import * as minisync from "../../minisync.ts";
+import { compareObjects, getData, MemoryStorage, typeOf } from "../../test-utils.ts";
+import * as storage from "../index.ts";
+import type { Store } from "../types.ts";
 
 // load localstorage shim
-require("localstorage-polyfill");
-
-const expect = chai.expect;
+(globalThis as any).window ??= globalThis;
+Object.defineProperty(globalThis, "localStorage", { value: new MemoryStorage(), configurable: true });
 
 describe("storage - LocalStorage", () => {
 
@@ -23,46 +22,37 @@ describe("storage - LocalStorage", () => {
         window.localStorage.clear();
     });
 
-    it("should load a file", (done) => {
+    it("should load a file", async () => {
         window.localStorage.setItem("test//path/file", "foo");
-        store.getFile({ path: ["path"], fileName: "file"}).then((result) => {
-            expect(typeof result).to.equal("object");
-            expect(typeof result?.path).to.equal("object");
-            expect(result?.path[0]).to.equal("path");
-            expect(result?.fileName).to.equal("file");
-            expect(result?.contents).to.equal("foo");
-            done();
-        }).catch((e) => done(new Error(e)));
+        const result = await store.getFile({ path: ["path"], fileName: "file"});
+        assert.equal(typeof result, "object");
+        assert.equal(typeof result?.path, "object");
+        assert.equal(result?.path[0], "path");
+        assert.equal(result?.fileName, "file");
+        assert.equal(result?.contents, "foo");
     });
 
-    it("should provide an error when loading an non-existent file", (done) => {
-        store.getFile({ path: ["no-such-path"], fileName: "no-such-file"}).then((result) => {
-            expect(result).to.be.a("null");
-            done();
-        }).catch((e) => done(e instanceof Error ? e : new Error(JSON.stringify(e))));
+    it("should provide an error when loading an non-existent file", async () => {
+        const result = await store.getFile({ path: ["no-such-path"], fileName: "no-such-file"});
+        assert.equal(typeOf(result), "null");
     });
 
-    it("should save a file", (done) => {
-        store.putFile({
+    it("should save a file", async () => {
+        const result = await store.putFile({
             path: ["path"],
             fileName: "file2",
             contents: "bar"
-        }).then((result) => {
-            expect(result).to.be.an("object");
-            expect(window.localStorage.getItem("test//path/file2")).to.equal("bar");
-            done();
-        }).catch((e) => done(new Error(e)));
+        });
+        assert.equal(typeOf(result), "object");
+        assert.equal(window.localStorage.getItem("test//path/file2"), "bar");
     });
 
-    it("should save and restore a document", (done) => {
+    it("should save and restore a document", async () => {
         const original = minisync.from({v: [1, 2, {foo: "bar"}, 4, 5]});
         const sync = new storage.LocalSync(store);
-        sync.saveLocal(original).then((documentID) => {
-            return sync.restoreLocal(documentID);
-        }).then((restored) => {
-            compareObjects(getData(original), getData(restored));
-            expect(original.getClientID()).to.equal(restored.getClientID());
-            done();
-        }).catch((e) => done(new Error(e)));
+        const documentID = await sync.saveLocal(original);
+        const restored = await sync.restoreLocal(documentID);
+        compareObjects(getData(original), getData(restored));
+        assert.equal(original.getClientID(), restored.getClientID());
     });
 });
