@@ -677,8 +677,12 @@ export class SyncableArray extends Syncable {
         const end: number = interval.before ? this.indexOf(interval.before, 0, true) : this.length();
         // take the local range of values corresponding to the interval
         const local: AnyValue[] = this.slice(start, end);
-        // take the entire remote range of values
-        const values: AnyValue[] = interval.values.slice();
+        // take the entire remote range of values, converted from the wire format
+        // (arrays are sent as {_s, v: [...]}, and must be converted to [...])
+        const values: AnyValue[] = interval.values.map((value) => {
+            const syncable = makeSyncable(this.document, value, true);
+            return (syncable instanceof Syncable) ? syncable.getInternalData() : syncable;
+        });
         // add all local value objecs and arrays, but not primitives
         local.forEach((value: AnyValue): void => {
             if (value && value._s) values.push(value);

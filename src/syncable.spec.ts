@@ -287,6 +287,13 @@ describe("peer to peer", () => {
                 assert.equal(c2.get("a[0].o"), 1);
                 assert.equal(c2.get("a[1].o"), 3);
             });
+
+            it("should synchronize nested arrays", () => {
+                const data = {a: [[1, 2], {list: [3, [4]]}]};
+                const c1 = minisync.from(structuredClone(data));
+                const c2 = minisync.from(JSON.parse(JSON.stringify(c1.getChanges())));
+                assert.deepEqual(c2.getData(), data);
+            });
         });
     });
 
