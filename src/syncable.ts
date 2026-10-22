@@ -635,7 +635,7 @@ export class SyncableArray extends Syncable {
         const sharedIDs: string[] = [];
         remote.forEach((remoteValue: AnyValue): void => {
             if (!remoteValue || !remoteValue._s) return;
-            if (!localIDs[remoteValue._s.id]) return;
+            if (localIDs[remoteValue._s.id] === undefined) return;
             sharedIDs.push(remoteValue._s.id);
         }, this);
         // split local array into chunks
@@ -652,18 +652,13 @@ export class SyncableArray extends Syncable {
             }
         }, this);
         if (chunk.length) chunks.push(chunk);
-        // sort chunks by remote order
-        chunks.sort((a: AnyValue[], b: AnyValue[]): number => {
-            // only the first chunk can be empty, so it always sorts first
-            if (!a.length) return -1;
-            if (!b.length) return 1;
-            const aPos = sharedIDs.indexOf(a[0]._s.id);
-            const bPos = sharedIDs.indexOf(b[0]._s.id);
-            if (aPos === bPos) return 0;
-            return aPos < bPos ? -1 : 1;
-        });
+        // the values before the first shared object stay in front,
+        // the chunks starting with a shared object are sorted by remote order
+        const [first = [], ...rest] = chunks;
+        rest.sort((a: AnyValue[], b: AnyValue[]): number =>
+            sharedIDs.indexOf(a[0]._s.id) - sharedIDs.indexOf(b[0]._s.id));
         // concatenate chunks
-        return chunks.flat();
+        return [first, ...rest].flat();
     }
 
     /**

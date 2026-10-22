@@ -288,6 +288,22 @@ describe("peer to peer", () => {
                 assert.equal(c2.get("a[1].o"), 3);
             });
 
+            it("should merge arrays that start with a primitive value", () => {
+                const c1 = minisync.from({a: [1, {o: 0}]});
+                const c2 = minisync.from(c1.getChanges());
+                c1.get("a").push(2);
+                c2.applyChanges(c1.getChanges());
+                assert.deepEqual(c2.getData(), {a: [1, {o: 0}, 2]});
+            });
+
+            it("should merge a new order of objects", () => {
+                const c1 = minisync.from({a: [{o: 1}, {o: 2}, {o: 3}]});
+                const c2 = minisync.from(c1.getChanges());
+                c1.get("a").reverse();
+                c2.applyChanges(c1.getChanges());
+                assert.deepEqual(c2.getData(), {a: [{o: 3}, {o: 2}, {o: 1}]});
+            });
+
             it("should synchronize nested arrays", () => {
                 const data = {a: [[1, 2], {list: [3, [4]]}]};
                 const c1 = minisync.from(structuredClone(data));
