@@ -285,7 +285,7 @@ export class Syncable {
         for (const key in this.data) {
             if (Object.hasOwn(this.data, key) && (key !== "_s")) {
                 let value = this.get(key, true);
-                if (value.getChangesSince) {
+                if (value instanceof Syncable) {
                     value = value.getChangesSince(version);
                     if (value !== null) {
                         if (!result) result = this.getChangesResultObject();
@@ -355,7 +355,7 @@ export class Syncable {
             const remoteValue: any = changes[key];
             // if primitive value
             // copy remote non-object properties to local object
-            if (!remoteValue._s) {
+            if (!remoteValue || !remoteValue._s) {
                 // if the remote version of the object is newer than the last received
                 if ( otherIsNewer &&
                         // and the property value is different from the local value
@@ -364,12 +364,18 @@ export class Syncable {
                 }
             // synchronize child objects
             } else {
+                let localValue = this.get(key, true);
+                // removing is final: ignore remote changes to an object that was removed locally
+                if ((localValue instanceof Syncable) && localValue.isRemoved()) return;
                 const expectType: any = (remoteValue._s.a) ? [] : {};
-                if (!sameType(this.get(key), expectType)) {
+                if (!sameType(localValue, expectType)) {
                     this.set(key, expectType);
-                    this.get(key).getState().u = null;
+                    localValue = this.get(key, true);
+                    // fails if this object itself was removed
+                    // (version null = never changed locally)
+                    if (localValue instanceof Syncable) (localValue.getState() as any).u = null;
                 }
-                this.get(key).mergeChanges(remoteValue, clientState);
+                if (localValue instanceof Syncable) localValue.mergeChanges(remoteValue, clientState);
             }
         }, this);
         if (otherIsNewer) {
@@ -426,7 +432,7 @@ function makeSyncable(document: Document, data: any, restore?: boolean): Syncabl
     const restoringArray = restore && data && data._s && data._s.a;
     if (Array.isArray(data) || restoringArray) {
         return new SyncableArray(document, data, restore);
-    } else if ((typeof data === "object") && !(data instanceof Syncable)) {
+    } else if (data && (typeof data === "object") && !(data instanceof Syncable)) {
         return new Syncable(document, data as object, restore);
     } else return data;
 }
@@ -949,5 +955,7 @@ interface ValueInterval {
 const sameType = (one: any, two: any): boolean => {
     if (one instanceof Syncable) one = one.getInternalData();
     if (two instanceof Syncable) two = two.getInternalData();
-    return typeof one === typeof two;
+    // arrays, objects and null are all typeof "object"
+    const typeOf = (v: any) => (v === null) ? "null" : Array.isArray(v) ? "array" : typeof v;
+    return typeOf(one) === typeOf(two);
 };

@@ -145,6 +145,33 @@ describe("peer to peer", () => {
             compareObjects(getData(alice), getData(bob));
         });
 
+        describe("unusual values", () => {
+            const json = (o: any) => JSON.parse(JSON.stringify(o));
+
+            it("should synchronize null values", () => {
+                const c1 = minisync.from({n: null, o: {m: null}});
+                const c2 = minisync.from(json(c1.getChanges()));
+                assert.deepEqual(c2.getData(), {n: null, o: {m: null}});
+            });
+
+            it("should ignore changes to an object that was removed locally", () => {
+                const c1 = minisync.from({o: {x: 1}});
+                const c2 = minisync.from(json(c1.getChanges()));
+                c1.get("o").remove();
+                c2.set("o.x", 2);
+                c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
+                assert.deepEqual(c1.getData(), {});
+            });
+
+            it("should change an array into an object", () => {
+                const c1 = minisync.from({a: [1]});
+                const c2 = minisync.from(json(c1.getChanges()));
+                c1.set("a", {x: 1});
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {a: {x: 1}});
+            });
+        });
+
         describe("array synchronization", () => {
             it("should initialize from a changes object", () => {
                 const c1 = minisync.from({a: [{o: 1}, {o: 2}, {o: 3}]});
