@@ -579,40 +579,22 @@ export class SyncableArray extends Syncable {
                         (changes._s.t >= this.getTimeStamp())
                     ));
 
-                const intervals: ValueInterval[] = (() => {
-                    let localValue: AnyValue;
-                    // remote values in between objects that exist on both sides
-                    const currentIntervals: ValueInterval[] = [];
-                    let interval: AnyValue[] = [];
-                    let lastID: string|null = null;
-                    const v: any[] = changes.v || [];
-                    // synchronize the objects that exist on both sides
-                    for (const remoteValue of v) {
-                        if (remoteValue && remoteValue._s) {
-                            if (localIDs[remoteValue._s.id] !== undefined) {
-                                localValue = this.get(localIDs[remoteValue._s.id]);
-                                if (interval.length) {
-                                    currentIntervals.push({
-                                        after: lastID,
-                                        before: localValue.getID(),
-                                        values: interval
-                                    });
-                                    interval = [];
-                                }
-                                lastID = localValue.getID();
-                                continue;
-                            }
-                        }
+                // the remote values in between the objects that exist on both sides,
+                // including empty intervals, so values removed remotely are also removed locally
+                const intervals: ValueInterval[] = [];
+                let interval: AnyValue[] = [];
+                let lastID: string|null = null;
+                for (const remoteValue of changes.v) {
+                    if (remoteValue && remoteValue._s && (localIDs[remoteValue._s.id] !== undefined)) {
+                        intervals.push({ after: lastID, before: remoteValue._s.id, values: interval });
+                        interval = [];
+                        lastID = remoteValue._s.id;
+                    } else {
                         // primitive value or object not occurring in both, remember for next step
                         interval.push(remoteValue);
                     }
-                    if (interval.length) currentIntervals.push({
-                        after: lastID,
-                        before: null,
-                        values: interval
-                    });
-                    return currentIntervals;
-                })();
+                }
+                intervals.push({ after: lastID, before: null, values: interval });
 
                 // synchronize the intervals between the objects that exist on both sides
                 if (otherIsNewer) {

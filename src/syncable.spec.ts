@@ -196,9 +196,9 @@ describe("peer to peer", () => {
                 c1.get("a").splice(1, 0, 1, 2);
                 c1.get("a").push(5);
                 // c1 = {a: [{o:1},1,2,{o:2},3,4,{o:3},5]}
-                // note that empty intervals are not merged,
-                // so there is no interval before the first object
+                // empty intervals are also merged (to remove values that were removed remotely)
                 const expectedIntervals = [
+                    {after: null, before: c2.get("a[0]").getID(), values: []},
                     {after: c2.get("a[0]").getID(), before: c2.get("a[1]").getID(), values: [1, 2]},
                     {after: c2.get("a[1]").getID(), before: c2.get("a[2]").getID(), values: [3, 4]},
                     {after: c2.get("a[2]").getID(), before: null, values: [5]}
@@ -212,7 +212,7 @@ describe("peer to peer", () => {
                 );
                 try {
                     c2.applyChanges(c1.getChanges());
-                    assert.equal(expectedIntervalIndex, 3);
+                    assert.equal(expectedIntervalIndex, 4);
                 } finally {
                     mergeInterval.mock.restore();
                 }
@@ -302,6 +302,18 @@ describe("peer to peer", () => {
                 c1.get("a").reverse();
                 c2.applyChanges(c1.getChanges());
                 assert.deepEqual(c2.getData(), {a: [{o: 3}, {o: 2}, {o: 1}]});
+            });
+
+            it("should remove the primitive values around objects that were removed remotely", () => {
+                const c1 = minisync.from({a: [1, {o: 1}, 2, {o: 2}, 3]});
+                const c2 = minisync.from(c1.getChanges());
+                c1.applyChanges(c2.getChanges());
+                c1.get("a").splice(0, 1);
+                c1.get("a").splice(1, 1);
+                c1.get("a").pop();
+                // c1.a = [{o: 1}, {o: 2}]
+                c2.applyChanges(JSON.parse(JSON.stringify(c1.getChangesForClient(c2.getClientID()))));
+                assert.deepEqual(c2.getData(), c1.getData());
             });
 
             it("should keep unchanged objects in place when primitive values change", () => {

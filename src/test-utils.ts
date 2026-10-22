@@ -2,6 +2,16 @@ import assert from "node:assert/strict";
 import type { Syncable } from "./syncable.ts";
 
 export function compareObjects(obj1: any, obj2: any, includeS?: boolean, path?: string) {
+    if (obj1 === null || obj2 === null) {
+        assert.equal(obj1, obj2, `different values at ${path || "root"}`);
+        return;
+    }
+    // both sides must have the same keys, except inside state objects,
+    // which differ after a round trip through JSON (markers like a: true are added, undefined values dropped)
+    if (!path?.includes("[_s]")) {
+        const keys = (obj: any) => Object.keys(obj).filter((key) => includeS || key !== "_s").sort();
+        assert.deepEqual(keys(obj1), keys(obj2), `different keys at ${path || "root"}`);
+    }
     for (const key in obj1) {
         if (!includeS && (key === "_s")) continue;
         if (Object.hasOwn(obj1, key)) {
