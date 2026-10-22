@@ -145,6 +145,46 @@ describe("peer to peer", () => {
             compareObjects(getData(alice), getData(bob));
         });
 
+        describe("delta synchronization", () => {
+            const json = (o: any) => JSON.parse(JSON.stringify(o));
+            function synced(data: any) {
+                const c1 = minisync.from(structuredClone(data));
+                const c2 = minisync.from(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                return [c1, c2];
+            }
+
+            it("should pass on the removal of an object", () => {
+                const [c1, c2] = synced({o: {x: 1}, p: {y: 1}});
+                c1.get("o").remove();
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {p: {y: 1}});
+            });
+
+            it("should pass on the removal of the last value of an object", () => {
+                const [c1, c2] = synced({o: {x: 1}});
+                c1.get("o").remove("x");
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {o: {}});
+            });
+
+            it("should keep unchanged objects when another value changes", () => {
+                const [c1, c2] = synced({a: 1, o: {x: 1}, l: [1]});
+                c1.set("a", 2);
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {a: 2, o: {x: 1}, l: [1]});
+            });
+
+            it("should keep values of an object when only something inside of it changed", () => {
+                // c2 never sent anything to c1 before, but knows what c1 has
+                const c1 = minisync.from({o: {x: 1}, c: 1});
+                const c2 = minisync.from(json(c1.getChanges()));
+                c2.set("o.x", 2);
+                c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
+                assert.deepEqual(c1.getData(), {o: {x: 2}, c: 1});
+            });
+        });
+
         describe("unusual values", () => {
             const json = (o: any) => JSON.parse(JSON.stringify(o));
 

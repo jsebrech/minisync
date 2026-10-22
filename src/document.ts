@@ -211,7 +211,7 @@ export class Document extends Syncable {
             // had they already seen all our changes?
             const allWasSent: boolean = clientState.lastAcknowledged === this.getDocVersion();
             // merge their actual changed data
-            if (data.changes) this.mergeChanges(data.changes, clientState);
+            if (data.changes) this.mergeChanges(data.changes, data.changesSince, clientState);
             clientState.lastReceived = data.fromVersion;
 
             // for all the clients the remote client knew that aren't us, update our copy of their state

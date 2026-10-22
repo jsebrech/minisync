@@ -283,7 +283,10 @@ export class Syncable {
     ): AnyWithState|null {
         // without a version this is a full snapshot, which includes everything,
         // also empty objects and objects that were never changed locally (version null after merging)
-        let result = version ? null : this.getChangesResultObject();
+        // if this object changed or was removed since that version, it must be passed on,
+        // even if it has no values left (they were all removed)
+        let result = (!version || isNewerVersion(this.getVersion(), version) || isNewerVersion(this.isRemoved(), version))
+            ? this.getChangesResultObject() : null;
         for (const key in this.data) {
             if (Object.hasOwn(this.data, key) && (key !== "_s")) {
                 let value = this.get(key, true);
@@ -335,12 +338,16 @@ export class Syncable {
      * Merge the changes of the remote value object with the local value object
      * @protected
      * @param changes Object containing all the key/value pairs to update
+     * @param changesSince The version the remote client sent changes since (null for all data)
      * @param clientState Client state for the client we're synchronizing from
      */
-    protected mergeChanges(changes: AnyWithState, clientState: ClientState): void {
+    protected mergeChanges(changes: AnyWithState, changesSince: Version|null, clientState: ClientState): void {
         if (!changes) return;
+        // the remote only sends the values of an object if it changed since changesSince,
+        // otherwise the object is only there because something nested inside of it changed
+        const complete: boolean = !changesSince || isNewerVersion(changes._s?.u, changesSince);
         // if the remote version of the object is newer than the last received
-        const otherIsNewer: boolean = ( changes._s &&
+        const otherIsNewer: boolean = complete && ( changes._s &&
             ( isNewerVersion(changes._s.u, clientState.lastReceived) &&
                 // and the local data version is older the last local document version
                 // that was acknowledged by the remote (no conflict)
@@ -377,13 +384,14 @@ export class Syncable {
                     // (version null = never changed locally)
                     if (localValue instanceof Syncable) (localValue.getState() as any).u = null;
                 }
-                if (localValue instanceof Syncable) localValue.mergeChanges(remoteValue, clientState);
+                if (localValue instanceof Syncable) localValue.mergeChanges(remoteValue, changesSince, clientState);
             }
         }, this);
         if (otherIsNewer) {
-            // remove local-only keys (they were removed locally)
+            // remove local-only primitive values (they were removed remotely),
+            // child objects and arrays are not sent if they didn't change, and are marked when removed
             Object.keys(this.getInternalData()).forEach((key: string) => {
-                if (!remoteKeys.includes(key)) {
+                if (!remoteKeys.includes(key) && !(this.get(key, true) instanceof Syncable)) {
                     this.remove(key);
                 }
             });
@@ -520,9 +528,10 @@ export class SyncableArray extends Syncable {
     /**
      * Overridden from Syncable, merge changes for an array type
      * @param changes
+     * @param changesSince The version the remote client sent changes since (null for all data)
      * @param clientState
      */
-    public mergeChanges(changes: SyncableArrayData, clientState: ClientState): void {
+    public mergeChanges(changes: SyncableArrayData, changesSince: Version|null, clientState: ClientState): void {
         /*
          Assumptions:
 
@@ -558,13 +567,16 @@ export class SyncableArray extends Syncable {
                     const localIndex = localIDs[remoteValue._s.id];
                     if (localIndex !== undefined) {
                         const localValue = this.get(localIDs[remoteValue._s.id]);
-                        localValue.mergeChanges(remoteValue, clientState);
+                        localValue.mergeChanges(remoteValue, changesSince, clientState);
                     }
                 }
             }, this);
 
+            // the remote only sends the complete array if it changed since changesSince,
+            // otherwise it is only there because something nested inside of it changed
+            const complete: boolean = !changesSince || isNewerVersion(changes._s.u, changesSince);
             // the remote version of the array is newer than the last received
-            const remoteChanged: boolean = isNewerVersion(changes._s.u, clientState.lastReceived);
+            const remoteChanged: boolean = complete && isNewerVersion(changes._s.u, clientState.lastReceived);
             if (remoteChanged) {
                 const sortedData = this.sortByRemote(changes.v);
                 this.data.splice(0, this.data.length, ...sortedData);
