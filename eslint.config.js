@@ -4,7 +4,7 @@ import tseslint from "typescript-eslint";
 export default tseslint.config(
     { ignores: ["dist/", "coverage/"] },
     {
-        files: ["src/**/*.ts"],
+        files: ["src/**/*.ts", "scripts/**/*.ts"],
         extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
         languageOptions: {
             parserOptions: {
