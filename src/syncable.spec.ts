@@ -308,6 +308,21 @@ describe("peer to peer", () => {
             assert.equal(o2.getDocVersion(), o1.getDocVersion());
             compareObjects(getData(o1), getData(o2), true);
         });
+
+        it("should include empty objects and arrays in a changes object", () => {
+            const data = {foo: {bar: []}, empty: {}, a: [{}]};
+            const s = JSON.parse(JSON.stringify(minisync.from(structuredClone(data)).getChanges()));
+            assert.notEqual(s.changes, null);
+            assert.deepEqual(minisync.from(s).getData(), data);
+            assert.deepEqual(minisync.restore(s).getData(), data);
+        });
+
+        it("should persist and restore data received from another client", () => {
+            const data = {a: [1, 2], o: {x: 1}};
+            const c1 = minisync.from(structuredClone(data));
+            const c2 = minisync.from(JSON.parse(JSON.stringify(c1.getChanges())));
+            assert.deepEqual(minisync.restore(JSON.parse(JSON.stringify(c2.getChanges()))).getData(), data);
+        });
     });
 
     describe("proxy", () => {

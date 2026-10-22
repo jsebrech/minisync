@@ -281,7 +281,9 @@ export class Syncable {
         version?: Version,
         resultSetter?: (result: AnyWithState, key: string | number, value: any) => void
     ): AnyWithState|null {
-        let result = null;
+        // without a version this is a full snapshot, which includes everything,
+        // also empty objects and objects that were never changed locally (version null after merging)
+        let result = version ? null : this.getChangesResultObject();
         for (const key in this.data) {
             if (Object.hasOwn(this.data, key) && (key !== "_s")) {
                 let value = this.get(key, true);
@@ -296,7 +298,7 @@ export class Syncable {
                         }
                     }
                 } else {
-                    if (isNewerVersion(this.getVersion(), version)) {
+                    if (!version || isNewerVersion(this.getVersion(), version)) {
                         if (!result) result = this.getChangesResultObject();
                         if (!resultSetter) {
                             result[key] = value;
