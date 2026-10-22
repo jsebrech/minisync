@@ -36,6 +36,19 @@ globalThis.Date = class extends RealDate {
 } as DateConstructor;
 const tick = () => { if (args.clock === "tick") now += 1000; };
 
+// deterministic object ids, so replaying a run gives the same ids
+let idSeed = 0;
+Object.defineProperty(globalThis.crypto, "getRandomValues", {
+    value: <T extends ArrayBufferView | null>(array: T): T => {
+        const values = array as unknown as Uint32Array;
+        for (let i = 0; i < values.length; i++) {
+            idSeed = (idSeed * 1103515245 + 12345) % 2147483648;
+            values[i] = idSeed;
+        }
+        return array;
+    }
+});
+
 const minisync = await import("../src/minisync.ts");
 minisync.defaultLogger().level = "none";
 
@@ -46,6 +59,8 @@ interface Step {
 }
 
 let seed = 0;
+// the seed of the current run, also used for the object ids
+let runSeed = 0;
 const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
 const pick = <T>(values: T[]): T => values[Math.floor(random() * values.length)];
 const json = (o: any) => JSON.parse(JSON.stringify(o));
@@ -111,10 +126,16 @@ function randomEdit(clients: Document[], client: number): Step {
         const property = pick(["x", "y"]);
         const number = Math.floor(random() * 9);
         const replacement = pick<any>([[1, 2], [{ o: 1 }, 3], 7]);
+        // edits on the object are skipped when replaying if it is no longer an object
+        const object = (doc: Document) => {
+            const value = doc.get(key);
+            return (value && (typeof value.get === "function") && (typeof value.length !== "function")) ? value : null;
+        };
         if (r < 0.5) {
-            return edit(`set("${key}.${property}", ${number})`, (doc) => doc.set(`${key}.${property}`, number));
+            return edit(`set("${key}.${property}", ${number})`,
+                (doc) => { if (object(doc)) doc.set(`${key}.${property}`, number); });
         } else if (r < 0.7) {
-            return edit(`get("${key}").remove("${property}")`, (doc) => doc.get(key)?.remove?.(property));
+            return edit(`get("${key}").remove("${property}")`, (doc) => object(doc)?.remove(property));
         } else {
             return edit(`set("${key}", ${JSON.stringify(replacement)})`,
                 (doc) => doc.set(key, structuredClone(replacement)));
@@ -127,6 +148,7 @@ function randomEdit(clients: Document[], client: number): Step {
 
 /** Generate and run the steps of a random run (it ends early at a step that crashes) */
 function generateRun(steps: number): Step[] {
+    idSeed = runSeed;
     const clients = createClients();
     const result: Step[] = [];
     const add = (step: Step) => { result.push(step); step.run(clients); };
@@ -156,6 +178,7 @@ function generateRun(steps: number): Step[] {
  */
 function diverges(steps: Step[]): string[] | null {
     now = Date.UTC(2026, 0, 1);
+    idSeed = runSeed;
     try {
         const clients = createClients();
         for (const step of steps) step.run(clients);
@@ -177,12 +200,19 @@ function diverges(steps: Step[]): string[] | null {
     }
 }
 
-/** Remove steps while the run still diverges */
+/** How a run fails: "diverged", "crashed", or null if it doesn't fail */
+function failure(steps: Step[]): string | null {
+    const result = diverges(steps);
+    return result && (result[0].startsWith("crashed") ? "crashed" : "diverged");
+}
+
+/** Remove steps while the run still fails in the same way */
 function minimize(steps: Step[]): Step[] {
+    const kind = failure(steps);
     for (let size = Math.ceil(steps.length / 2); size >= 1; size = Math.floor(size / 2)) {
         for (let i = 0; i + size <= steps.length;) {
             const candidate = [...steps.slice(0, i), ...steps.slice(i + size)];
-            if (diverges(candidate)) steps = candidate; else i += size;
+            if (failure(candidate) === kind) steps = candidate; else i += size;
         }
     }
     return steps;
@@ -192,18 +222,23 @@ const runs = Number(args.runs);
 let diverged = 0;
 let crashed = 0;
 let firstFailed: Step[] | null = null;
+let firstFailedSeed = 0;
 for (let run = 0; run < runs; run++) {
-    seed = Number(args.seed) * 100003 + run;
+    seed = runSeed = Number(args.seed) * 100003 + run;
     now = Date.UTC(2026, 0, 1);
     const steps = generateRun(Number(args.steps));
     const result = diverges(steps);
     if (result) {
         if (result[0].startsWith("crashed")) crashed++; else diverged++;
-        firstFailed ??= steps;
+        if (!firstFailed) {
+            firstFailed = steps;
+            firstFailedSeed = runSeed;
+        }
     }
 }
 console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}): ${diverged} diverged, ${crashed} crashed`);
 if (firstFailed) {
+    runSeed = firstFailedSeed;
     const steps = minimize(firstFailed);
     console.log("\nshortest failing steps of the first failing run:");
     for (const step of steps) console.log("  " + step.description);
