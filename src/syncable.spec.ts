@@ -304,6 +304,14 @@ describe("peer to peer", () => {
                 assert.deepEqual(c2.getData(), {a: [{o: 3}, {o: 2}, {o: 1}]});
             });
 
+            it("should keep unchanged objects in place when primitive values change", () => {
+                const c1 = minisync.from({a: [1, 2, {foo: "bar"}, 4, 5]});
+                const c2 = minisync.from(c1.getChanges());
+                c2.set("a[0]", "changed");
+                c1.applyChanges(JSON.parse(JSON.stringify(c2.getChangesForClient(c1.getClientID()))));
+                assert.deepEqual(c1.getData(), {a: ["changed", 2, {foo: "bar"}, 4, 5]});
+            });
+
             it("should synchronize nested arrays", () => {
                 const data = {a: [[1, 2], {list: [3, [4]]}]};
                 const c1 = minisync.from(structuredClone(data));

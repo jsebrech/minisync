@@ -494,8 +494,11 @@ export class SyncableArray extends Syncable {
      * @param version (string)
      * @returns {*} this object and all its changed properties
      */
-    public getChangesSince(version: Version): AnyWithState|null {
-        return super.getChangesSince(version,
+    public getChangesSince(version?: Version): AnyWithState|null {
+        // the remote can only merge changes to the array itself from the complete array,
+        // so if the array changed, include all of its values instead of only the changed ones
+        const arrayChanged = isNewerVersion(this.getVersion(), version);
+        return super.getChangesSince(arrayChanged ? undefined : version,
             (result, key, value): void => { result.v[key] = value; }
         );
     }
