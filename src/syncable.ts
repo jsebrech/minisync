@@ -195,6 +195,8 @@ export class Syncable {
         } else if (key.length && !this.isRemoved()) {
             this.data[key] = value;
             this.updateState();
+            // create the state of a new object now, so it has the time at which it was set
+            makeSyncable(this.document, value);
             return true;
         }
         return false;
@@ -251,7 +253,8 @@ export class Syncable {
                 return true;
             }
         } else {
-            const v: any = this.get(key);
+            // keep removed objects, they pass on their removal to other clients
+            const v: any = this.get(key, true);
             if (v instanceof Syncable) {
                 return v.remove();
             } else {
@@ -374,15 +377,29 @@ export class Syncable {
             // synchronize child objects
             } else {
                 let localValue = this.get(key, true);
+                const sameObject = (localValue instanceof Syncable) && (localValue.getID() === remoteValue._s.id);
                 // removing is final: ignore remote changes to an object that was removed locally
-                if ((localValue instanceof Syncable) && localValue.isRemoved()) return;
-                const expectType: any = (remoteValue._s.a) ? [] : {};
-                if (!sameType(localValue, expectType)) {
-                    this.set(key, expectType);
+                if (sameObject && localValue.isRemoved()) return;
+                if (!sameObject) {
+                    // a different object replaced the local one (set() always creates a new object),
+                    // a new object is complete, and if the local one also changed since then, the newest wins
+                    if (localValue instanceof Syncable) {
+                        const complete = !changesSince || isNewerVersion(remoteValue._s.u, changesSince);
+                        const localChanged = isNewerVersion(localValue.getVersion(), clientState.lastAcknowledged) ||
+                            isNewerVersion(localValue.isRemoved(), clientState.lastAcknowledged);
+                        if (!complete || remoteValue._s.r ||
+                            (localChanged && (remoteValue._s.t < localValue.getTimeStamp()))) return;
+                    }
+                    this.set(key, (remoteValue._s.a) ? [] : {});
                     localValue = this.get(key, true);
                     // fails if this object itself was removed
-                    // (version null = never changed locally)
-                    if (localValue instanceof Syncable) (localValue.getState() as any).u = null;
+                    if (localValue instanceof Syncable) {
+                        const state = localValue.getState();
+                        // version null = never changed locally
+                        (state as any).u = null;
+                        // it is the same object as the remote one
+                        state.id = remoteValue._s.id;
+                    }
                 }
                 if (localValue instanceof Syncable) localValue.mergeChanges(remoteValue, changesSince, clientState);
             }
@@ -718,6 +735,18 @@ export class SyncableArray extends Syncable {
     }
 
     /**
+     * Overridden from Syncable, an object that is replaced is removed through splice(),
+     * which passes on its removal to other clients
+     */
+    public set(key: string, value: any): boolean {
+        if (/^\d+$/.test(key) && (this.get(key) instanceof Syncable)) {
+            this.splice(Number(key), 1, value);
+            return true;
+        }
+        return super.set(key, value);
+    }
+
+    /**
      * Returns the array of removed object id's
      * @returns {Array}
      */
@@ -944,16 +973,3 @@ interface ValueInterval {
     before: ObjectID|null;
     values: AnyValue[];
 }
-
-/**
- * Returns whether two values are the same type or not
- * @param one
- * @param two
- */
-const sameType = (one: any, two: any): boolean => {
-    if (one instanceof Syncable) one = one.getInternalData();
-    if (two instanceof Syncable) two = two.getInternalData();
-    // arrays, objects and null are all typeof "object"
-    const typeOf = (v: any) => (v === null) ? "null" : Array.isArray(v) ? "array" : typeof v;
-    return typeOf(one) === typeOf(two);
-};

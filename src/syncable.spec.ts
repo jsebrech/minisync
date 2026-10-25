@@ -175,6 +175,69 @@ describe("peer to peer", () => {
                 assert.deepEqual(c2.getData(), {a: 2, o: {x: 1}, l: [1]});
             });
 
+            it("should discard the old contents of a replaced object or array", () => {
+                const [c1, c2] = synced({o: {x: 1, n: {y: 1}}, a: [{z: 1}, 2]});
+                c1.set("o", {x: 2});
+                c1.set("a", [3]);
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {o: {x: 2}, a: [3]});
+            });
+
+            it("should synchronize an array that was emptied", () => {
+                const [c1, c2] = synced({a: [1, 2, {o: 1}, 3]});
+                c1.set("a", []);
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {a: []});
+            });
+
+            it("should replace an object in an array by a value", () => {
+                const [c1, c2] = synced({a: [1, {o: 1}, 2]});
+                c1.set("a[1]", 8);
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {a: [1, 8, 2]});
+            });
+
+            it("should replace a removed object by a new object", () => {
+                const [c1, c2] = synced({o: {x: 1}});
+                c1.get("o").remove();
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                c1.set("o", {y: 1});
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {o: {y: 1}});
+            });
+
+            it("should pass on the removal of an object that was removed again", () => {
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                c1.get("o").remove();
+                c1.remove("o");
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {c: 1});
+            });
+
+            it("should let a newer replacement win over a concurrent edit", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1, y: 1}});
+                c2.set("o.x", 2);
+                t.mock.timers.tick(2000);
+                c1.set("o", {z: 1});
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
+                assert.deepEqual(c1.getData(), {o: {z: 1}});
+                assert.deepEqual(c2.getData(), {o: {z: 1}});
+            });
+
+            it("should let a newer edit win over a concurrent replacement", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1, y: 1}});
+                c1.set("o", {z: 1});
+                t.mock.timers.tick(2000);
+                c2.set("o.x", 2);
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
+                assert.deepEqual(c1.getData(), {o: {x: 2, y: 1}});
+                assert.deepEqual(c2.getData(), {o: {x: 2, y: 1}});
+            });
+
             it("should keep values of an object when only something inside of it changed", () => {
                 // c2 never sent anything to c1 before, but knows what c1 has
                 const c1 = minisync.from({o: {x: 1}, c: 1});

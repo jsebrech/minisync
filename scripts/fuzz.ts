@@ -35,6 +35,13 @@ globalThis.Date = class extends RealDate {
     public static now() { return now; }
 } as DateConstructor;
 const tick = () => { if (args.clock === "tick") now += 1000; };
+// start the clock of a run or a replay of it
+// (with the same clock, each one starts a second later, because there are only 2^15 object ids per second)
+let start = now;
+const startClock = () => {
+    now = start;
+    if (args.clock === "same") start += 1000;
+};
 
 // deterministic object ids, so replaying a run gives the same ids
 let idSeed = 0;
@@ -177,7 +184,7 @@ function generateRun(steps: number): Step[] {
  * @return null if they have the same data, otherwise their data or the error that occurred
  */
 function diverges(steps: Step[]): string[] | null {
-    now = Date.UTC(2026, 0, 1);
+    startClock();
     idSeed = runSeed;
     try {
         const clients = createClients();
@@ -225,7 +232,7 @@ let firstFailed: Step[] | null = null;
 let firstFailedSeed = 0;
 for (let run = 0; run < runs; run++) {
     seed = runSeed = Number(args.seed) * 100003 + run;
-    now = Date.UTC(2026, 0, 1);
+    startClock();
     const steps = generateRun(Number(args.steps));
     const result = diverges(steps);
     if (result) {
