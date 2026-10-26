@@ -11,8 +11,7 @@ A client is linked to one or more storage accounts, and uploads to its own folde
 Syncing is segmented to minimize upload size.
 Index files allow detecting changes with minimal bandwidth use.
 
-ClientState.url = URL of client index file, string.
-Points to an index file that points to the other files.
+The master index of a document points to the client index of each client, which points to the other files.
 
 ### Files
 
@@ -21,34 +20,41 @@ Types of files:
   - `client-YYY/` folder: the folder that a specific client's version of that document is kept in
     - `client-index.json` file: for a client of a specific Document, keeps track of the version 
       as well as where to find the parts files containing the Document's data.
-    - `partZZZ.json` file(s): the actual document as exported by a specific client, split into chunks
+    - `part-ZZZ.json` file(s): the actual document as exported by a specific client, split into chunks
   - `master-index.json` file: for a user, keeps track of all clients of a document, their own and       those by others. Points to client index files for each client.
 
 `client-index.json` file contents:
 - `latest`: string = latest version
-- `master`: string = master index file url
 - `updated`: string = timestamp of last update
-- `clientId`: string = unique id of the client that owns this file (generated)
+- `clientID`: string = unique id of the client that owns this file (generated)
 - `clientName`: string = label for this client (user-editable)
-- `part000001`: string = url of part file
-- `part...`: string = url of successive part files
+- `parts`: array of the part files, in order
+  - `id`: number = sequence number of the part
+  - `fromVersion`, `toVersion`: string = the range of versions in the part
+  - `url`: string = url of the part file
+  - `size`: number = size of the part file
 
-`partZZZ.json` file:
-- File name = part + first version in file
-- Contains a range of versions.
-- Only the latest file is written to, and only to append new versions.
-- A new file is started every 500 KB
+`part-ZZZ.json` file:
+- File name = part + sequence number of the part (`part-00000001.json`)
+- Contains the changes for a range of versions (since the end of the previous part).
+- Only the latest file is written to, it is rewritten with all the changes since its first version.
+- A new file is started when the latest is over 1 MB (configurable)
 
 `master-index.json` file:
 - `label`: the user-visible string to label this peer to other peers
+- `url`: the url this file is published at
 - `clients[client id]`: information about this user's clients
-  - `url`: points to index file
-  - `version`: string = latest version
-- `peers[client id]`: information about other peers
+  - `url`: points to client index file
+  - `lastReceived`: string = latest version
+  - `label`: the client's label
+- `peers`: array of information about other peers
   - `url`: points to master-index file
+  - `latestUpdate`: their latest update when last synced
   - `label`: last label downloaded from their master-index.json
-- `latestUpdate`: 
-  - `client`: string = client id
+- `latestUpdate`: the client of this user that was updated last
+  - `clientID`: string = client id
+  - `updated`: string = timestamp of the update
+  - `version`: string = version of the update
 
 ### Syncing (single user)
 
@@ -91,16 +97,15 @@ First download (from remote user):
 3. Bob performs sync with other remote users
 
 Publish to remote users:
-1. Extract the list of master index url's from the known clientstates
+1. Extract the list of master index url's from the known peers
 2. For every unique master index url, download changes
 3. Bob uploads the synchronized document to his linked storage account
 4. Bob shares his master index file url back to Alice (and other remote users)
 
 Next syncs:
-1. Bob redownloads the master index file
-2. Bob syncs the changes for every client he previously downloaded from
-3. Bob syncs changes from the latestUpdate client from the master index file
-4. Bob publishes his changes to his linked storage account
+1. Bob redownloads the master index file of every peer
+2. Bob syncs changes from the latestUpdate client from each master index file (if it is newer than what he has)
+3. Bob publishes his changes to his linked storage account
 
 > Note: a peer only keeps track of master index url's for other peers, not of url's for specific client indexes
 
