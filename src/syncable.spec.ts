@@ -276,6 +276,37 @@ describe("peer to peer", () => {
                 assert.deepEqual(c3.getData(), c1.getData());
             });
 
+            for (const [method, change, expected] of [
+                ["push", (a: any) => a.push(2), [1, 3, 2]],
+                ["unshift", (a: any) => a.unshift(2), [2, 1, 3]],
+                ["reverse", (a: any) => a.reverse(), [3, 1]],
+                ["sort", (a: any) => a.sort((x: number, y: number) => y - x), [3, 1]]
+            ] as const) {
+                it(`should let a newer ${method} win over a concurrent change`, (t) => {
+                    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                    const [c1, c2] = synced({a: [1, 3]});
+                    t.mock.timers.tick(2000);
+                    c2.set("a[0]", 5);
+                    t.mock.timers.tick(2000);
+                    change(c1.get("a"));
+                    send(c1, c2);
+                    send(c2, c1);
+                    assert.deepEqual(c1.getData(), {a: expected});
+                    assert.deepEqual(c2.getData(), {a: expected});
+                });
+            }
+
+            it("should give objects the time at which they were added to an array", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1] = synced({a: []});
+                c1.get("a").push({x: 1});
+                c1.get("a").unshift({y: 1});
+                const time = c1.get("a").getTimeStamp();
+                t.mock.timers.tick(2000);
+                assert.equal(c1.get("a[0]").getTimeStamp(), time);
+                assert.equal(c1.get("a[1]").getTimeStamp(), time);
+            });
+
             it("should keep the time of a change when passing it on", (t) => {
                 t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                 const [c1, c2, c3] = synced({o: {x: 1}}, 3);

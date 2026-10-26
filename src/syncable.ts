@@ -837,12 +837,14 @@ export class SyncableArray extends Syncable {
     }
 
     public push(...items: any[]): any {
-        this.getState().u = this.document.nextDocVersion();
+        this.updateState();
+        // create the state of new objects now, so they have the time at which they were added
+        items.forEach((item) => makeSyncable(this.document, item));
         return this.data.push(...items);
     }
 
     public reverse(): any {
-        this.getState().u = this.document.nextDocVersion();
+        this.updateState();
         this.data.reverse();
         return this;
     }
@@ -883,7 +885,9 @@ export class SyncableArray extends Syncable {
     }
 
     public unshift(element: any): any {
-        this.getState().u = this.document.nextDocVersion();
+        this.updateState();
+        // create the state of a new object now, so it has the time at which it was added
+        makeSyncable(this.document, element);
         return this.data.unshift(element);
     }
 
@@ -980,7 +984,7 @@ export class SyncableArray extends Syncable {
             return comparefn(makeRaw(a), makeRaw(b));
         };
         this.data.sort(wrapperFn);
-        this.getState().u = this.document.nextDocVersion();
+        this.updateState();
         return this.getData();
     }
 }
