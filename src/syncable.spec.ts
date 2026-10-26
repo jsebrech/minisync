@@ -315,15 +315,61 @@ describe("peer to peer", () => {
                 assert.deepEqual(c2.getData(), {a: [1, 2]});
             });
 
+            // three clients that never synchronized after the first one created the document
+            const unsynced = (data: object) => {
+                const c1 = minisync.from(data);
+                return [c1, minisync.from(json(c1.getChanges())), minisync.from(json(c1.getChanges()))];
+            };
+            const syncAll = (clients: ReturnType<typeof minisync.from>[]) => {
+                for (let round = 0; round < 3; round++) {
+                    for (const from of clients) for (const to of clients) if (from !== to) send(from, to);
+                }
+            };
+
+            it("should pass on a newer array change that didn't change the array where it is passed on", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c0, c1, c2] = unsynced({b: {x: 0}});
+                const step = (run: () => void) => { t.mock.timers.tick(1000); run(); };
+                step(() => c2.set("b", []));
+                step(() => send(c2, c1));
+                step(() => c1.get("b").push(1));
+                step(() => send(c1, c0));
+                step(() => send(c0, c1));
+                // c2 already had the empty array, but must pass on that it is newer than the array of c0
+                step(() => c1.get("b").splice(0, 1));
+                step(() => send(c1, c2));
+                step(() => send(c2, c0));
+                syncAll([c0, c1, c2]);
+                for (const client of [c0, c1, c2]) assert.deepEqual(client.getData(), {b: []});
+            });
+
+            it("should not let an older array from a full snapshot win in the same second", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c0, c1, c2] = unsynced({b: {x: 0}, c: 1});
+                c2.set("b", [1, 2]);
+                send(c2, c0);
+                c0.remove("c");
+                c2.get("b").push(2);
+                send(c0, c2);
+                send(c0, c1);
+                send(c2, c0);
+                // c1 never received anything from c2, so it sends the array it has, which is older
+                send(c1, c2);
+                syncAll([c0, c1, c2]);
+                for (const client of [c0, c1, c2]) assert.deepEqual(client.getData(), {b: [1, 2, 2]});
+            });
+
             it("should give objects the time at which they were added to an array", (t) => {
                 t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                 const [c1] = synced({a: []});
                 c1.get("a").push({x: 1});
                 c1.get("a").unshift({y: 1});
-                const time = c1.get("a").getTimeStamp();
+                // the second of the change (a time also counts changes in the same second)
+                const second = (value: {getTimeStamp(): string}) => value.getTimeStamp().split(".")[0];
+                const time = second(c1.get("a"));
                 t.mock.timers.tick(2000);
-                assert.equal(c1.get("a[0]").getTimeStamp(), time);
-                assert.equal(c1.get("a[1]").getTimeStamp(), time);
+                assert.equal(second(c1.get("a[0]")), time);
+                assert.equal(second(c1.get("a[1]")), time);
             });
 
             it("should keep the time of a change when passing it on", (t) => {
@@ -796,15 +842,18 @@ describe("peer to peer", () => {
                 assert.equal(c2.get("a[3].o"), 3);
             });
 
-            it("should synchronize in both directions", () => {
+            it("should synchronize in both directions", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                 const c1 = minisync.from({ a: [{o: 1}, {o: 2}]});
                 const c2 = minisync.from(c1.getChanges());
-                const a1 = c1.get("a");
-                a1.splice(1, 0, {r: 1});
-                a1.push({r: 2});
                 const a2 = c2.get("a");
                 a2.splice(1, 0, {l: 1});
                 a2.unshift({l: 2});
+                // the changes of c1 are newer, so its order of the values wins
+                t.mock.timers.tick(2000);
+                const a1 = c1.get("a");
+                a1.splice(1, 0, {r: 1});
+                a1.push({r: 2});
                 c2.applyChanges(c1.getChanges());
                 // c2.a = [{l:2},{o:1},{r:1},{l:1},{o:2},{r:2}]
                 assert.equal(c2.get("a").length(), 6);

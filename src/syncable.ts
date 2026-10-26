@@ -97,7 +97,7 @@ export class Syncable {
     public updateState(): State {
         const state = this.getState();
         state.u = this.document.nextDocVersion();
-        state.t = dateToString(new Date());
+        state.t = nextTime(state.t);
         return state;
     }
 
@@ -193,7 +193,7 @@ export class Syncable {
             return this.get(key).set(index, value);
         // bar, 2
         } else if (key.length && !this.isRemoved()) {
-            const time = nextKeyTime(keyTime(this.data, key));
+            const time = nextTime(keyTime(this.data, key));
             this.data[key] = value;
             this.updateState();
             this.setKeyTime(key, time);
@@ -270,7 +270,7 @@ export class Syncable {
             }
         } else if (Object.hasOwn(this.data, key)) {
             // the time of the removal is kept, so it is passed on and wins over older changes of the key
-            const time = nextKeyTime(keyTime(this.data, key));
+            const time = nextTime(keyTime(this.data, key));
             delete this.data[key];
             this.updateState();
             this.setKeyTime(key, time, true);
@@ -655,8 +655,9 @@ export class SyncableArray extends Syncable {
             }
 
             // pass on the merged array to other clients, with the time of the change that won
+            // (also a newer remote change that didn't change the values here, so its time is passed on)
             if (unknownRemovals.length || (before.length !== this.data.length) ||
-                before.some((value, i) => value !== this.data[i])) {
+                before.some((value, i) => value !== this.data[i]) || (otherIsNewer && (changes._s.t > localTime))) {
                 this.adoptChange(otherIsNewer ? changes._s.t : localTime);
             }
             if (unknownRemovals.length) {
@@ -1053,11 +1054,11 @@ function valueOrder(value: any): string {
 }
 
 /**
- * Returns the time of a new change of a key, which is always later than its previous change,
- * also in the same second (or if the clock is behind), so the latest change of a key on a client wins
- * @param previous the time of the previous change of the key
+ * Returns the time of a new change of a key or an object, which is always later than its previous change,
+ * also in the same second (or if the clock is behind), so the latest change on a client wins
+ * @param previous the time of the previous change
  */
-function nextKeyTime(previous: Timestamp|undefined): Timestamp {
+function nextTime(previous: Timestamp|undefined): Timestamp {
     const time = dateToString(new Date()) + ".0000";
     if (!previous || (previous < time)) return time;
     const [second, count] = previous.split(".");
