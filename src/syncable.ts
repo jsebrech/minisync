@@ -2,8 +2,9 @@ import { isNewerVersion } from "./base64.ts";
 import {Document} from "./document.ts";
 import {
     type AnyValue, type AnyWithState, type ArrayRemovedObject, type ArrayWithState,
-    type ClientState, dateToString, type ObjectID, type State, type Timestamp, type Version
+    type ClientState, type ObjectID, type State, type Timestamp, type Version,
 } from "./types.ts";
+import { dateToString, latestTime, nextTime } from "./time-utils.ts";
 import * as uid from "./uid.ts";
 
 /**
@@ -398,10 +399,10 @@ export class Syncable {
                 this.data[key] = remoteValue;
             }
             this.setKeyTime(key, remoteTime, remoteValue === undefined);
-            newest = latest(newest, remoteTime);
+            newest = latestTime(newest, remoteTime);
         }
         // pass on the merged changes to other clients
-        if (newest !== null) this.adoptChange(latest(newest, this.getTimeStamp()));
+        if (newest !== null) this.adoptChange(latestTime(newest, this.getTimeStamp()));
         // if the other was removed, remove it here also,
         // even if the local value is newer
         if (changes._s.r) this.remove();
@@ -1063,23 +1064,4 @@ function valueOrder(value: unknown): string {
  */
 function stateOf(value: unknown): State|undefined {
     return (value && (typeof value === "object")) ? (value as Partial<AnyWithState>)._s : undefined;
-}
-
-/**
- * Returns the time of a new change of a key or an object, which is always later than its previous change,
- * also in the same second (or if the clock is behind), so the latest change on a client wins
- * @param previous the time of the previous change
- */
-function nextTime(previous: Timestamp|undefined): Timestamp {
-    const time = dateToString(new Date()) + ".0000";
-    if (!previous || (previous < time)) return time;
-    const [second, count] = previous.split(".");
-    return second + "." + String(Number(count ?? 0) + 1).padStart(4, "0");
-}
-
-/**
- * Returns the latest of two times
- */
-function latest(a: Timestamp|null, b: Timestamp): Timestamp {
-    return ((a !== null) && (a > b)) ? a : b;
 }

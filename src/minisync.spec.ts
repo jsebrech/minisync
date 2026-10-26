@@ -3,8 +3,8 @@ import { describe, it } from "node:test";
 import { typeOf } from "./test-utils.ts";
 import * as minisync from "./minisync.ts";
 import type { SyncableArray } from "./syncable.ts";
-import { type AnyValue, dateToString } from "./types.ts";
-
+import { type AnyValue } from "./types.ts";
+import { dateToString } from "./time-utils.ts";
 
 // don't log debug output
 minisync.defaultLogger().level = 'warn';

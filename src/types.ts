@@ -4,21 +4,6 @@ export type ObjectID = string;
 export type Timestamp = string;
 
 /**
- * Return a date string which can be compared using < and >
- * @param {Date} [date]
- * @returns {String}
- */
-export function dateToString(date: Date): Timestamp {
-    if (!(date instanceof Date)) date = new Date();
-    return date.getUTCFullYear().toString().padStart(4, '0') +
-           (date.getUTCMonth() + 1).toString().padStart(2, '0') +
-           date.getUTCDate().toString().padStart(2, '0') +
-           date.getUTCHours().toString().padStart(2, '0') +
-           date.getUTCMinutes().toString().padStart(2, '0') +
-           date.getUTCSeconds().toString().padStart(2, '0');
-}
-
-/**
  * Which versions of the documet a remote client is aware of
  */
 export interface ClientState {

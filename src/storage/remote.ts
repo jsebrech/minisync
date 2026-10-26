@@ -1,6 +1,7 @@
 import { Document } from "../document.ts";
 import { defaultLogger, type Logger } from "../logging.ts";
-import { type ChangesObject, type ClientID, dateToString, ObjectDataType, type ObjectID, type Peer } from "../types.ts";
+import { type ChangesObject, type ClientID, ObjectDataType, type ObjectID, type Peer } from "../types.ts";
+import { dateToString } from "../time-utils.ts";
 import type {
     ClientIndex, FileData, FileHandle, MasterIndex, ProgressFunction,
     RemoteClientIndex, RemoteStore
