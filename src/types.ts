@@ -64,6 +64,15 @@ export interface State {
     a?: boolean;
     /** for arrays, list of removed objects */
     ri?: ArrayRemovedObject[];
+    /** for objects, the time each key was last set (a key without a time wasn't set since the object was created) */
+    k?: KeyTimes;
+    /** for objects, the time each removed key was removed */
+    rk?: KeyTimes;
+}
+
+/** timestamps by object key */
+export interface KeyTimes {
+    [key: string]: Timestamp;
 }
 
 export interface DocumentState extends State {

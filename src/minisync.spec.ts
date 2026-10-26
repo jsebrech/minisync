@@ -121,8 +121,7 @@ describe("core", () => {
             assert.equal(typeOf(changes!.key2.key3), "undefined");
             assert.notEqual(typeOf(changes!.key2.key4), "undefined");
             assert.equal(changes!.key2.key4.key5, "changed");
-            // an unchanged child of a changed object is sent as a stub, without its values
-            assert.deepEqual(Object.keys(changes!.key2.key4.key6), ["_s"]);
+            assert.equal(typeOf(changes!.key2.key4.key6), "undefined");
             assert.equal(changes!.key2.key4.key7, "bar");
         });
     });
