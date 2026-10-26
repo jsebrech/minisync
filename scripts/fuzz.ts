@@ -104,6 +104,10 @@ function randomEdit(clients: Document[], client: number): Step {
         description: `c${client}.${description}`,
         run: (cs) => { tick(); run(cs[client]); }
     });
+    // removing a value, object or array (afterwards it is set again with the edits below)
+    if (current !== undefined && random() < 0.1) {
+        return edit(`remove("${key}")`, (doc) => doc.remove(key));
+    }
     // edits that refer to an index are skipped when replaying if the index no longer exists
     const array = (doc: Document) => {
         const value = doc.get(key);

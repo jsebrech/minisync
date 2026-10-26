@@ -212,6 +212,13 @@ describe("peer to peer", () => {
                 assert.deepEqual(c2.getData(), {o: {y: 1}});
             });
 
+            it("should pass on the removal of an array", () => {
+                const [c1, c2] = synced({a: [1, {o: 1}], c: 1});
+                c1.remove("a");
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c2.getData(), {c: 1});
+            });
+
             it("should pass on the removal of an object that was removed again", () => {
                 const [c1, c2] = synced({o: {x: 1}, c: 1});
                 c1.get("o").remove();
@@ -340,6 +347,130 @@ describe("peer to peer", () => {
                 c2.set("o.x", 2);
                 c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
                 assert.deepEqual(c1.getData(), {o: {x: 2}, c: 1});
+            });
+
+            it("should keep a value that replaced an object when another value changed remotely", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({a: [1], o: {x: 1}, c: 1});
+                c1.set("a", "s");
+                c1.set("o", 5);
+                t.mock.timers.tick(2000);
+                // the newer change of c2 wins, but c2 didn't change a and o, so it must not remove them
+                c2.set("c", 2);
+                send(c2, c1);
+                assert.deepEqual(c1.getData(), {a: "s", o: 5, c: 2});
+                send(c1, c2);
+                assert.deepEqual(c2.getData(), {a: "s", o: 5, c: 2});
+            });
+
+            it("should take a value that replaced an object when the local values win", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({a: [1], o: {x: 1}, c: 1});
+                c1.set("a", "s");
+                c1.set("o", 5);
+                t.mock.timers.tick(2000);
+                c2.set("c", 2);
+                const time = c2.getTimeStamp();
+                send(c1, c2);
+                assert.deepEqual(c2.getData(), {a: "s", o: 5, c: 2});
+                // the local values won, so they keep the time of their change
+                assert.equal(c2.getTimeStamp(), time);
+                send(c2, c1);
+                assert.deepEqual(c1.getData(), {a: "s", o: 5, c: 2});
+            });
+
+            it("should keep an object that changed when the local values win over a value that replaced it", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                c1.set("o", 5);
+                t.mock.timers.tick(2000);
+                c2.set("o.x", 2);
+                c2.set("c", 2);
+                send(c1, c2);
+                send(c2, c1);
+                assert.deepEqual(c1.getData(), {o: {x: 2}, c: 2});
+                assert.deepEqual(c2.getData(), {o: {x: 2}, c: 2});
+            });
+
+            it("should keep an object added remotely when the local values win", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({c: 1});
+                c1.set("n", {x: 1});
+                t.mock.timers.tick(2000);
+                c2.set("c", 2);
+                send(c1, c2);
+                send(c2, c1);
+                assert.deepEqual(c1.getData(), {n: {x: 1}, c: 2});
+                assert.deepEqual(c2.getData(), {n: {x: 1}, c: 2});
+            });
+
+            for (const [winner, expected] of [["value", "s"], ["object", {x: 1}]] as const) {
+                it(`should let a newer ${winner} win when a key gets a new object and a value concurrently`, (t) => {
+                    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                    const [c1, c2] = synced({a: 1});
+                    const [first, second] = (winner === "value") ? [c1, c2] : [c2, c1];
+                    if (first === c1) c1.set("a", {x: 1}); else c2.set("a", "s");
+                    t.mock.timers.tick(2000);
+                    if (second === c1) c1.set("a", {x: 1}); else c2.set("a", "s");
+                    send(c1, c2);
+                    send(c2, c1);
+                    assert.deepEqual(c1.getData(), {a: expected});
+                    assert.deepEqual(c2.getData(), {a: expected});
+                });
+            }
+
+            for (const [newer, expected] of [["removal", {c: 2}], ["value", {o: 5, c: 1}]] as const) {
+                for (const firstSender of [1, 2]) {
+                    it(`should let a newer ${newer} win when an object is removed and replaced by a value ` +
+                        `concurrently (c${firstSender} sends first)`, (t) => {
+                        t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                        const [c1, c2] = synced({o: {x: 1}, c: 1});
+                        const replace = () => c1.set("o", 5);
+                        const remove = () => { c2.remove("o"); c2.set("c", 2); };
+                        (newer === "removal" ? replace : remove)();
+                        t.mock.timers.tick(2000);
+                        (newer === "removal" ? remove : replace)();
+                        const [first, second] = (firstSender === 1) ? [c1, c2] : [c2, c1];
+                        send(first, second);
+                        send(second, first);
+                        send(first, second);
+                        assert.deepEqual(c1.getData(), expected);
+                        assert.deepEqual(c2.getData(), expected);
+                    });
+                }
+            }
+
+            it("should keep a value set after receiving the removal of the object it replaced", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                c2.remove("o");
+                send(c2, c1);
+                c1.set("o", 5);
+                t.mock.timers.tick(2000);
+                // c2 sends the removed object again as a stub, because c2 changed another value
+                c2.set("c", 2);
+                send(c2, c1);
+                send(c1, c2);
+                assert.deepEqual(c1.getData(), {o: 5, c: 2});
+                assert.deepEqual(c2.getData(), {o: 5, c: 2});
+            });
+
+            it("should not replace a value by an unchanged object sent without its values", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const c1 = minisync.from({a: [1], c: 1});
+                const [c2, c3] = [1, 2].map(() => minisync.from(json(c1.getChanges())));
+                c3.get("a").push(1);
+                send(c3, c1);
+                t.mock.timers.tick(2000);
+                c2.set("a", 5);
+                send(c2, c3);
+                t.mock.timers.tick(2000);
+                // c3 learns through c2 that c1 has its array, so c1 sends it as a stub, which must not replace a
+                c1.set("c", 2);
+                for (let round = 0; round < 3; round++) {
+                    for (const from of [c1, c2, c3]) for (const to of [c1, c2, c3]) if (from !== to) send(from, to);
+                }
+                for (const client of [c2, c3]) assert.deepEqual(client.getData(), c1.getData());
             });
 
             it("should not bring back a replaced object from a full snapshot", (t) => {
