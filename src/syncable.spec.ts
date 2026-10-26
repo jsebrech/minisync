@@ -147,12 +147,18 @@ describe("peer to peer", () => {
 
         describe("delta synchronization", () => {
             const json = (o: any) => JSON.parse(JSON.stringify(o));
-            function synced(data: any) {
+            // clients that have the same data, and know which data the others have
+            function synced(data: any, count = 2) {
                 const c1 = minisync.from(structuredClone(data));
-                const c2 = minisync.from(json(c1.getChanges()));
-                c1.applyChanges(json(c2.getChanges()));
-                return [c1, c2];
+                const others = Array.from({length: count - 1}, () => minisync.from(json(c1.getChanges())));
+                for (const other of others) c1.applyChanges(json(other.getChanges()));
+                for (const one of others) {
+                    for (const other of others) if (one !== other) one.applyChanges(json(other.getChanges()));
+                }
+                return [c1, ...others];
             }
+            const send = (from: ReturnType<typeof minisync.from>, to: ReturnType<typeof minisync.from>) =>
+                to.applyChanges(json(from.getChangesForClient(to.getClientID())));
 
             it("should pass on the removal of an object", () => {
                 const [c1, c2] = synced({o: {x: 1}, p: {y: 1}});
@@ -236,6 +242,53 @@ describe("peer to peer", () => {
                 c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
                 assert.deepEqual(c1.getData(), {o: {x: 2, y: 1}});
                 assert.deepEqual(c2.getData(), {o: {x: 2, y: 1}});
+            });
+
+            it("should pass on new objects and arrays to a third client", () => {
+                const [c1, c2, c3] = synced({c: 1}, 3);
+                c1.set("o", {});
+                c1.set("a", []);
+                c1.set("p", {x: 1, n: {}});
+                c1.set("b", [1, {y: 1}, []]);
+                send(c1, c2);
+                send(c2, c3);
+                assert.deepEqual(c3.getData(), c1.getData());
+            });
+
+            it("should pass on merged changes to a third client", () => {
+                const [c1, c2, c3] = synced({o: {x: 1, y: 1}, a: [1, {z: 1}], b: [1, 2]}, 3);
+                c1.set("o.x", 2);
+                c1.get("o").remove("y");
+                c1.get("a").push(3);
+                c1.get("b").splice(0, 1);
+                send(c1, c2);
+                send(c2, c3);
+                assert.deepEqual(c3.getData(), c1.getData());
+            });
+
+            it("should pass on merged changes in a full snapshot", () => {
+                const [c1, c2] = synced({c: 1});
+                c1.set("o", {});
+                c1.set("a", []);
+                c1.set("p", {x: 1});
+                send(c1, c2);
+                const c3 = minisync.from(json(c2.getChanges()));
+                assert.deepEqual(c3.getData(), c1.getData());
+            });
+
+            it("should keep the time of a change when passing it on", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2, c3] = synced({o: {x: 1}}, 3);
+                c1.set("o.x", 2);
+                t.mock.timers.tick(2000);
+                // a later change on c3 wins over the earlier change on c1, also when it is passed on by c2
+                c3.set("o.x", 3);
+                t.mock.timers.tick(2000);
+                send(c1, c2);
+                send(c2, c3);
+                send(c3, c2);
+                send(c2, c1);
+                for (const client of [c1, c2, c3]) assert.deepEqual(client.getData(), {o: {x: 3}});
             });
 
             it("should keep values of an object when only something inside of it changed", () => {

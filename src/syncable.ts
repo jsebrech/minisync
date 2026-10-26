@@ -361,6 +361,8 @@ export class Syncable {
                 )
             )
         );
+        // whether merging changed the values of this object
+        let changed = false;
         const remoteKeys: string[] = Object.keys(changes);
         remoteKeys.forEach((key: string) => {
             if (key === "_s") return;
@@ -373,6 +375,7 @@ export class Syncable {
                         // and the property value is different from the local value
                     (this.get(key) !== remoteValue) ) {
                     this.set(key, remoteValue);
+                    changed = true;
                 }
             // synchronize child objects
             } else {
@@ -380,9 +383,9 @@ export class Syncable {
                 const sameObject = (localValue instanceof Syncable) && (localValue.getID() === remoteValue._s.id);
                 // removing is final: ignore remote changes to an object that was removed locally
                 if (sameObject && localValue.isRemoved()) return;
+                // a different object replaced the local one (set() always creates a new object),
                 if (!sameObject) {
-                    // a different object replaced the local one (set() always creates a new object),
-                    // a new object is complete, and if the local one also changed since then, the newest wins
+                    // if the local one also changed since the last sync, the newest wins
                     if (localValue instanceof Syncable) {
                         const complete = !changesSince || isNewerVersion(remoteValue._s.u, changesSince);
                         const localChanged = isNewerVersion(localValue.getVersion(), clientState.lastAcknowledged) ||
@@ -390,18 +393,19 @@ export class Syncable {
                         if (!complete || remoteValue._s.r ||
                             (localChanged && (remoteValue._s.t < localValue.getTimeStamp()))) return;
                     }
-                    this.set(key, (remoteValue._s.a) ? [] : {});
+                    // if the local one was removed, removal wins
+                    if (this.isRemoved()) return;
+                    // we will overwrite the local object with the remote
+                    // create it as the same object as the remote one, never changed locally (version null),
+                    const created: any = (remoteValue._s.a) ? [] : {};
+                    created._s = { id: remoteValue._s.id, u: null, t: remoteValue._s.t };
+                    this.data[key] = created;
                     localValue = this.get(key, true);
-                    // fails if this object itself was removed
-                    if (localValue instanceof Syncable) {
-                        const state = localValue.getState();
-                        // version null = never changed locally
-                        (state as any).u = null;
-                        // it is the same object as the remote one
-                        state.id = remoteValue._s.id;
-                    }
                 }
-                if (localValue instanceof Syncable) localValue.mergeChanges(remoteValue, changesSince, clientState);
+                // merge nested values
+                localValue.mergeChanges(remoteValue, changesSince, clientState);
+                // the new object must be passed on to other clients, so record its timestamp was the remote's timestamp
+                if (!sameObject) localValue.adoptChange(remoteValue._s.t);
             }
         }, this);
         if (otherIsNewer) {
@@ -410,13 +414,25 @@ export class Syncable {
             Object.keys(this.getInternalData()).forEach((key: string) => {
                 if (!remoteKeys.includes(key) && !(this.get(key, true) instanceof Syncable)) {
                     this.remove(key);
+                    changed = true;
                 }
             });
         }
+        if (changed) this.adoptChange(changes._s.t);
         // if the other was removed, remove it here also,
         // even if the local value is newer
         const otherIsRemoved: boolean = !!(changes._s && changes._s.r);
         if (otherIsRemoved) this.remove();
+    }
+
+    /**
+     * Mark this object as changed by merging a remote change: it gets a new local version,
+     * so the change is passed on to other clients, but keeps the time of the change
+     * (merging is not a newer change, so it must not win conflicts with changes made in between)
+     * @param time Timestamp of the change
+     */
+    protected adoptChange(time: string): void {
+        this.updateState().t = time;
     }
 
     /**
@@ -562,6 +578,11 @@ export class SyncableArray extends Syncable {
          */
 
         if (changes && changes._s && Array.isArray(changes.v)) {
+            // to detect whether merging changed this array
+            const before = this.data.slice();
+            const localTime = this.getTimeStamp();
+            let otherIsNewer = false;
+
             // remove items that were removed remotely
             if (Array.isArray(changes._s.ri)) {
                 changes._s.ri?.forEach((removed: ArrayRemovedObject) => {
@@ -598,7 +619,7 @@ export class SyncableArray extends Syncable {
                 const sortedData = this.sortByRemote(changes.v);
                 this.data.splice(0, this.data.length, ...sortedData);
 
-                const otherIsNewer: boolean =
+                otherIsNewer =
                     ( remoteChanged && (
                         // and the local data version is older the last local document version
                         // that was acknowledged by the remote (no conflict)
@@ -631,6 +652,11 @@ export class SyncableArray extends Syncable {
                         this.mergeInterval(intervals.shift()!);
                     }
                 }
+            }
+
+            // pass on the merged array to other clients, with the time of the change that won
+            if ((before.length !== this.data.length) || before.some((value, i) => value !== this.data[i])) {
+                this.adoptChange(otherIsNewer ? changes._s.t : localTime);
             }
         }
     }
