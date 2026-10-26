@@ -440,6 +440,116 @@ describe("peer to peer", () => {
                 }
             }
 
+            it("should remove an object that was replaced remotely by an object that was removed", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                t.mock.timers.tick(2000);
+                c1.set("o", [1]);
+                c1.remove("o");
+                send(c1, c2);
+                assert.deepEqual(c2.getData(), {c: 1});
+            });
+
+            it("should remove an object that was replaced remotely by a value that was removed", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                t.mock.timers.tick(2000);
+                c1.set("o", 7);
+                c1.remove("o");
+                send(c1, c2);
+                assert.deepEqual(c2.getData(), {c: 1});
+            });
+
+            for (const newer of ["removal", "replacement"]) {
+                it(`should let a newer ${newer} win when an object is removed and replaced concurrently`, (t) => {
+                    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                    const [c1, c2] = synced({a: [1], c: 1});
+                    const replace = () => c1.set("a", [2]);
+                    const remove = () => c2.remove("a");
+                    (newer === "removal" ? replace : remove)();
+                    t.mock.timers.tick(2000);
+                    (newer === "removal" ? remove : replace)();
+                    send(c1, c2);
+                    send(c2, c1);
+                    const expected = (newer === "removal") ? {c: 1} : {a: [2], c: 1};
+                    assert.deepEqual(c1.getData(), expected);
+                    assert.deepEqual(c2.getData(), expected);
+                });
+            }
+
+            it("should remove a value when an object that replaced it was removed", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2, c3] = synced({c: 1}, 3);
+                t.mock.timers.tick(2000);
+                c3.set("c", []);
+                send(c3, c1);
+                t.mock.timers.tick(2000);
+                // removing the array doesn't change its parent, so c2 receives the removal without the other values
+                c1.remove("c");
+                send(c1, c2);
+                assert.deepEqual(c2.getData(), {});
+            });
+
+            for (const [how, initial, removeIt] of [
+                ["an object that was removed", {x: 1}, (c: any) => c.remove("o")],
+                ["an array that was removed", [1], (c: any) => c.remove("o")],
+                ["an object that was replaced by a removed object", {x: 1}, (c: any) => { c.set("o", [9]); c.remove("o"); }],
+                ["an object that was replaced by a removed value", {x: 1}, (c: any) => { c.set("o", 7); c.remove("o"); }]
+            ] as const) {
+                it(`should pass on the removal of ${how} with the time it was removed`, (t) => {
+                    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                    const [c1, c2, c3] = synced({o: initial, c: 1}, 3);
+                    removeIt(c2);
+                    t.mock.timers.tick(2000);
+                    c3.set("o", [2]);
+                    t.mock.timers.tick(2000);
+                    // c1 receives the removal later, but it is still older than the array of c3
+                    send(c2, c1);
+                    assert.deepEqual(c1.getData(), {c: 1});
+                    send(c1, c3);
+                    assert.deepEqual(c3.getData().o, [2]);
+                });
+            }
+
+            it("should let a newer removal win over a value that replaced the object", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                c1.set("o", 5);
+                t.mock.timers.tick(2000);
+                // removing the object doesn't change the time of its parent
+                c2.remove("o");
+                send(c1, c2);
+                send(c2, c1);
+                assert.deepEqual(c1.getData(), {c: 1});
+                assert.deepEqual(c2.getData(), {c: 1});
+            });
+
+            it("should let a newer edit win over the removal of a value that replaced the object", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                c2.set("o", 7);
+                c2.remove("o");
+                t.mock.timers.tick(2000);
+                c1.set("o.x", 2);
+                send(c2, c1);
+                send(c1, c2);
+                assert.deepEqual(c1.getData(), {o: {x: 2}, c: 1});
+                assert.deepEqual(c2.getData(), {o: {x: 2}, c: 1});
+            });
+
+            it("should remove an object that was replaced by a removed value when the local values win", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({o: {x: 1}, c: 1});
+                c2.set("o", 7);
+                c2.remove("o");
+                t.mock.timers.tick(2000);
+                c1.set("c", 2);
+                send(c2, c1);
+                send(c1, c2);
+                assert.deepEqual(c1.getData(), {c: 2});
+                assert.deepEqual(c2.getData(), {c: 2});
+            });
+
             it("should keep a value set after receiving the removal of the object it replaced", (t) => {
                 t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                 const [c1, c2] = synced({o: {x: 1}, c: 1});

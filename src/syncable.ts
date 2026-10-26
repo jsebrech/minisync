@@ -242,14 +242,16 @@ export class Syncable {
 
     /**
      * Remote this object or one of its child properties
+     * @param [key] the child property to remove, or none to remove this object
+     * @param [time] the time of the removal, when passing on a remote removal (default now)
      * @return true if the remove was successful
      */
-    public remove(key?: string): boolean {
+    public remove(key?: string, time?: string): boolean {
         if (!key) {
             if (!this.isRemoved()) {
                 const state = this.getState();
                 state.r = this.document.nextDocVersion();
-                state.t = dateToString(new Date());
+                state.t = time ?? dateToString(new Date());
                 return true;
             }
         } else {
@@ -388,6 +390,10 @@ export class Syncable {
             // copy remote non-object properties to local object
             if (!remoteValue || !remoteValue._s) {
                 const localValue = this.get(key, true);
+                // a newer local removal of the object at this key wins over the remote value (see above)
+                if ((localValue instanceof Syncable) && localValue.isRemoved() &&
+                    isNewerVersion(localValue.isRemoved(), clientState.lastAcknowledged) &&
+                    (localValue.getTimeStamp() > changes._s.t)) return;
                 // if the remote version of the object is newer than the last received
                 if ( otherIsNewer &&
                         // and the property value is different from the local value
@@ -410,10 +416,15 @@ export class Syncable {
                 if (sameObject && localValue.isRemoved()) return;
                 // a different object replaced the local one (set() always creates a new object),
                 if (!sameObject) {
-                    // a newly removed object also removes the local value that replaced it, if the remote values win
+                    // a newly removed object removes the key: the newest of the removal and the local value wins
+                    // (the time of a value is the time of its object, the newest time it could have been set)
                     if (remoteValue._s.r) {
-                        if (otherIsNewer && (localValue !== undefined) && !(localValue instanceof Syncable) &&
-                            isNewerVersion(remoteValue._s.r, clientState.lastReceived)) {
+                        if (!isNewerVersion(remoteValue._s.r, clientState.lastReceived)) return;
+                        if (localValue instanceof Syncable) {
+                            if (localValue.isRemoved() || (localValue.getTimeStamp() > remoteValue._s.t)) return;
+                            localValue.remove(undefined, remoteValue._s.t);
+                        } else if (localValue !== undefined) {
+                            if (localTime > remoteValue._s.t) return;
                             this.remove(key);
                             changed = true;
                         }
@@ -449,11 +460,21 @@ export class Syncable {
                 if (!sameObject) localValue.adoptChange(remoteValue._s.t);
             }
         }, this);
-        if (otherIsNewer) {
-            // remove local-only primitive values (they were removed remotely),
-            // unchanged child objects and arrays are sent as a stub, and removed ones are marked as removed
+        if (otherIsNewer || otherLost) {
+            // unchanged child objects and arrays are sent as a stub, and removed ones are marked as removed,
+            // so the keys the remote didn't send were removed remotely
             Object.keys(this.getInternalData()).forEach((key: string) => {
-                if (!remoteKeys.includes(key) && !(this.get(key, true) instanceof Syncable)) {
+                if (remoteKeys.includes(key)) return;
+                const localValue = this.get(key, true);
+                if (localValue instanceof Syncable) {
+                    // an object the remote already had was removed after replacing it by a value,
+                    // which wins like a value that replaced it (see above)
+                    if (!localValue.isRemoved() &&
+                        !isNewerVersion(localValue.getVersion(), clientState.lastAcknowledged)) {
+                        localValue.remove(undefined, changes._s.t);
+                    }
+                // local-only values lose like the other local values
+                } else if (otherIsNewer) {
                     this.remove(key);
                     changed = true;
                 }
@@ -463,7 +484,7 @@ export class Syncable {
         // if the other was removed, remove it here also,
         // even if the local value is newer
         const otherIsRemoved: boolean = !!(changes._s && changes._s.r);
-        if (otherIsRemoved) this.remove();
+        if (otherIsRemoved) this.remove(undefined, changes._s.t);
     }
 
     /**
@@ -713,7 +734,7 @@ export class SyncableArray extends Syncable {
                 for (const id of unknownRemovals) state.ri.push({id, r: state.u});
             }
             // if the other was removed, remove it here also, even if the local value is newer
-            if (changes._s.r) this.remove();
+            if (changes._s.r) this.remove(undefined, changes._s.t);
         }
     }
 
