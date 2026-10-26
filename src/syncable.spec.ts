@@ -296,6 +296,17 @@ describe("peer to peer", () => {
                 });
             }
 
+            it("should merge an array change that also removed an object", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const [c1, c2] = synced({a: [{o: 1}, 1]});
+                c1.get("a").splice(0, 1);
+                c1.get("a").push(2);
+                t.mock.timers.tick(2000);
+                // c2 didn't change the array, so there is no conflict
+                send(c1, c2);
+                assert.deepEqual(c2.getData(), {a: [1, 2]});
+            });
+
             it("should give objects the time at which they were added to an array", (t) => {
                 t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                 const [c1] = synced({a: []});

@@ -581,7 +581,22 @@ export class SyncableArray extends Syncable {
             // to detect whether merging changed this array
             const before = this.data.slice();
             const localTime = this.getTimeStamp();
-            let otherIsNewer = false;
+
+            // decide on conflicts before merging, because merging changes the local version and time
+            // the remote only sends the complete array if it changed since changesSince,
+            // otherwise it is only there because something nested inside of it changed
+            const complete: boolean = !changesSince || isNewerVersion(changes._s.u, changesSince);
+            // the remote version of the array is newer than the last received
+            const remoteChanged: boolean = complete && isNewerVersion(changes._s.u, clientState.lastReceived);
+            const otherIsNewer: boolean =
+                ( remoteChanged && (
+                    // and the local data version is older the last local document version
+                    // that was acknowledged by the remote (no conflict)
+                    !isNewerVersion(this.getVersion(), clientState.lastAcknowledged) ||
+                    // or the remote timestamp is not older than the local timestamp
+                    // (conflict solved in favor of remote value)
+                    (changes._s.t >= localTime)
+                ));
 
             // remove items that were removed remotely
             if (Array.isArray(changes._s.ri)) {
@@ -610,24 +625,9 @@ export class SyncableArray extends Syncable {
                 }
             }, this);
 
-            // the remote only sends the complete array if it changed since changesSince,
-            // otherwise it is only there because something nested inside of it changed
-            const complete: boolean = !changesSince || isNewerVersion(changes._s.u, changesSince);
-            // the remote version of the array is newer than the last received
-            const remoteChanged: boolean = complete && isNewerVersion(changes._s.u, clientState.lastReceived);
             if (remoteChanged) {
                 const sortedData = this.sortByRemote(changes.v);
                 this.data.splice(0, this.data.length, ...sortedData);
-
-                otherIsNewer =
-                    ( remoteChanged && (
-                        // and the local data version is older the last local document version
-                        // that was acknowledged by the remote (no conflict)
-                        !isNewerVersion(this.getVersion(), clientState.lastAcknowledged) ||
-                        // or the remote timestamp is not older than the local timestamp
-                        // (conflict solved in favor of remote value)
-                        (changes._s.t >= this.getTimeStamp())
-                    ));
 
                 // the remote values in between the objects that exist on both sides,
                 // including empty intervals, so values removed remotely are also removed locally
