@@ -31,7 +31,7 @@ describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not 
         }
     }, { timeout: 10000 });
 
-    function putFile(path: string, file: string, contents: any) {
+    function putFile(path: string, file: string, contents: string) {
         return dbx.filesUpload({
             path: "/" + testRoot + "/" + path + "/" + file,
             contents,
@@ -66,14 +66,14 @@ describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not 
             path: "/" + testRoot + "/path/file2"
         });
         assert.equal(typeOf(response.result), "object");
-        const f: any = response.result;
+        const f = response.result as files.FileMetadata & { fileBinary?: Buffer, fileBlob?: Blob };
         let t: string;
         // in node it returns a fileBinary
         if (f.fileBinary) {
             t = f.fileBinary.toString();
         // in browser it returns a fileBlob
         } else if (f.fileBlob) {
-            t = await (new Response(f.fileBlob as Blob)).text();
+            t = await (new Response(f.fileBlob)).text();
         } else {
             throw new Error("no fileBinary or fileBlob in response");
         }

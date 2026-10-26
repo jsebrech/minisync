@@ -1,6 +1,6 @@
 import { Document } from "../document.ts";
 import { defaultLogger, type Logger } from "../logging.ts";
-import { type ClientID, dateToString, ObjectDataType, type ObjectID, type Peer } from "../types.ts";
+import { type ChangesObject, type ClientID, dateToString, ObjectDataType, type ObjectID, type Peer } from "../types.ts";
 import type {
     ClientIndex, FileData, FileHandle, MasterIndex, ProgressFunction,
     RemoteClientIndex, RemoteStore
@@ -423,8 +423,8 @@ interface SaveRemoteOptions {
 
 function defaultProgress() { /* do nothing */ }
 
-function fileKnownAs(json: any, dataType: ObjectDataType): boolean {
-    return (json && json._minisync && (json._minisync.dataType === dataType));
+function fileKnownAs(json: unknown, dataType: ObjectDataType): boolean {
+    return (json as Partial<ChangesObject>|null)?._minisync?.dataType === dataType;
 }
 
 function parseJsonAs<T>(file: FileData|string|null, dataType: ObjectDataType): T|null {
@@ -454,7 +454,7 @@ function pathFor(documentID: ObjectID, clientID?: ClientID): string[] {
 function errorFor(handle: FileHandle|string, message: string): Error {
     return new Error("Error at " +
         ((typeof handle === "string") ? handle :
-            [...handle.path, handle.fileName].filter((s: any) => s).join("/")) +
+            [...handle.path, handle.fileName].filter((s) => s).join("/")) +
         (message ? ": " + message : ""));
 }
 

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import type { Document } from "./document.ts";
 import type { Syncable } from "./syncable.ts";
+import type { AnyWithState } from "./types.ts";
 
-export function compareObjects(obj1: any, obj2: any, includeS?: boolean, path?: string) {
+export function compareObjects(
+    obj1: Record<string, unknown>|null, obj2: Record<string, unknown>|null, includeS?: boolean, path?: string
+) {
     if (obj1 === null || obj2 === null) {
         assert.equal(obj1, obj2, `different values at ${path || "root"}`);
         return;
@@ -9,7 +13,7 @@ export function compareObjects(obj1: any, obj2: any, includeS?: boolean, path?: 
     // both sides must have the same keys, except inside state objects,
     // which differ after a round trip through JSON (markers like a: true are added, undefined values dropped)
     if (!path?.includes("[_s]")) {
-        const keys = (obj: any) => Object.keys(obj).filter((key) => includeS || key !== "_s").sort();
+        const keys = (obj: object) => Object.keys(obj).filter((key) => includeS || key !== "_s").sort();
         assert.deepEqual(keys(obj1), keys(obj2), `different keys at ${path || "root"}`);
     }
     for (const key in obj1) {
@@ -19,7 +23,8 @@ export function compareObjects(obj1: any, obj2: any, includeS?: boolean, path?: 
             assert.equal(typeof obj1[key], typeof obj2[key]);
             if (typeof obj1[key] === "object") {
                 assert.equal(Array.isArray(obj1[key]), Array.isArray(obj2[key]));
-                compareObjects(obj1[key], obj2[key], includeS, testing);
+                compareObjects(obj1[key] as Record<string, unknown>|null, obj2[key] as Record<string, unknown>|null,
+                    includeS, testing);
             } else {
                 assert.equal(obj1[key], obj2[key]);
             }
@@ -27,8 +32,15 @@ export function compareObjects(obj1: any, obj2: any, includeS?: boolean, path?: 
     }
 }
 
-export function getData(s: Syncable) {
-    return (s as any).data;
+export function getData(s: Syncable): AnyWithState {
+    return s.getInternalData();
+}
+
+/**
+ * Change the client ID of a document (a private method), so a test can use readable client IDs
+ */
+export function setClientID(document: Document, id: string): void {
+    (document as unknown as { setClientID(id: string): void }).setClientID(id);
 }
 
 /**

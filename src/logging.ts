@@ -6,7 +6,7 @@ export function defaultLogger() {
 }
 
 export interface LogMethod {
-    (...args: any[]): Logger;
+    (...args: unknown[]): Logger;
 }
 
 export type LogLevelString = "error" | "warn" | "info" | "debug" | "none";

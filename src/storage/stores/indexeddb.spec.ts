@@ -29,7 +29,7 @@ describe("storage - IndexedDB", () => {
         await requestResult(db.transaction("files", "readwrite").objectStore("files").clear());
     });
 
-    async function putFile(path: string, file: string, contents: any) {
+    async function putFile(path: string, file: string, contents: string) {
         const db = await store.openDB();
         return requestResult(db.transaction("files", "readwrite").objectStore("files").put({
             name: file,

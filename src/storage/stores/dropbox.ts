@@ -65,9 +65,9 @@ export class DropboxStore implements RemoteStore {
                 fileName: file.fileName,
                 contents: await this.dataFromFileMeta(response.result)
             };
-        } catch (err: any) {
+        } catch (err) {
             // not found
-            if (err?.status === 409) return null;
+            if ((err as {status?: number}|null)?.status === 409) return null;
             throw err;
         }
     }

@@ -7,7 +7,7 @@ import * as storage from "../index.ts";
 import type { Store } from "../types.ts";
 
 // load localstorage shim
-(globalThis as any).window ??= globalThis;
+(globalThis as { window?: unknown }).window ??= globalThis;
 Object.defineProperty(globalThis, "localStorage", { value: new MemoryStorage(), configurable: true });
 
 describe("storage - LocalStorage", () => {

@@ -3,7 +3,7 @@ import { describe, it, beforeEach, mock } from "node:test";
 import { typeOf } from "../test-utils.ts";
 import * as minisync from "../minisync.ts";
 import { RemoteSync } from "./remote.ts";
-import { MemoryStore } from "./stores/memorystore.ts";
+import { type MemoryFolder, MemoryStore } from "./stores/memorystore.ts";
 import type { FileData, RemoteFileHandle } from "./types.ts";
 
 describe("storage - remote sync", () => {
@@ -272,7 +272,7 @@ class TestStore extends MemoryStore {
 
     public id: number;
 
-    constructor(files: any = {}) {
+    constructor(files: MemoryFolder = {}) {
         super(files);
         this.id = TestStore.stores.length;
         TestStore.stores[this.id] = this;

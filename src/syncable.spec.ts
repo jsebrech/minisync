@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import * as minisync from "./minisync.ts";
-import { compareObjects, getData, typeOf } from "./test-utils.ts";
+import type { Document } from "./document.ts";
+import { compareObjects, getData, setClientID, typeOf } from "./test-utils.ts";
 
 import { SyncableArray } from "./syncable.ts";
 
@@ -110,7 +111,7 @@ describe("peer to peer", () => {
         it("should implement the example from the readme", () => {
             let alice = minisync.from({ foo: "initial state goes here" });
             // this client is known as "alice"
-            (alice as any).setClientID("alice");
+            setClientID(alice, "alice");
             // make changes
             alice.set("foo", {bar: ["baz"]});
             alice.set("foo.bar[1]", "quu");
@@ -120,7 +121,7 @@ describe("peer to peer", () => {
             // create document initially from master changes object received from alice
             const bob = minisync.from(changes);
             // this client is known as bob
-            (bob as any).setClientID("bob");
+            setClientID(bob, "bob");
             // make a change
             bob.get("foo.bar").push("foo you too");
             // make delta object for alice
@@ -146,9 +147,9 @@ describe("peer to peer", () => {
         });
 
         describe("delta synchronization", () => {
-            const json = (o: any) => JSON.parse(JSON.stringify(o));
+            const json = (o: unknown) => JSON.parse(JSON.stringify(o));
             // clients that have the same data, and know which data the others have
-            function synced(data: any, count = 2) {
+            function synced(data: object, count = 2) {
                 const c1 = minisync.from(structuredClone(data));
                 const others = Array.from({length: count - 1}, () => minisync.from(json(c1.getChanges())));
                 for (const other of others) c1.applyChanges(json(other.getChanges()));
@@ -285,10 +286,10 @@ describe("peer to peer", () => {
             });
 
             for (const [method, change, expected] of [
-                ["push", (a: any) => a.push(2), [1, 3, 2]],
-                ["unshift", (a: any) => a.unshift(2), [2, 1, 3]],
-                ["reverse", (a: any) => a.reverse(), [3, 1]],
-                ["sort", (a: any) => a.sort((x: number, y: number) => y - x), [3, 1]]
+                ["push", (a: SyncableArray) => a.push(2), [1, 3, 2]],
+                ["unshift", (a: SyncableArray) => a.unshift(2), [2, 1, 3]],
+                ["reverse", (a: SyncableArray) => a.reverse(), [3, 1]],
+                ["sort", (a: SyncableArray) => a.sort((x: number, y: number) => y - x), [3, 1]]
             ] as const) {
                 it(`should let a newer ${method} win over a concurrent change`, (t) => {
                     t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
@@ -538,10 +539,10 @@ describe("peer to peer", () => {
             });
 
             for (const [how, initial, removeIt] of [
-                ["an object that was removed", {x: 1}, (c: any) => c.remove("o")],
-                ["an array that was removed", [1], (c: any) => c.remove("o")],
-                ["an object that was replaced by a removed object", {x: 1}, (c: any) => { c.set("o", [9]); c.remove("o"); }],
-                ["an object that was replaced by a removed value", {x: 1}, (c: any) => { c.set("o", 7); c.remove("o"); }]
+                ["an object that was removed", {x: 1}, (c: Document) => c.remove("o")],
+                ["an array that was removed", [1], (c: Document) => c.remove("o")],
+                ["an object that was replaced by a removed object", {x: 1}, (c: Document) => { c.set("o", [9]); c.remove("o"); }],
+                ["an object that was replaced by a removed value", {x: 1}, (c: Document) => { c.set("o", 7); c.remove("o"); }]
             ] as const) {
                 it(`should pass on the removal of ${how} with the time it was removed`, (t) => {
                     t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
@@ -732,7 +733,7 @@ describe("peer to peer", () => {
         });
 
         describe("unusual values", () => {
-            const json = (o: any) => JSON.parse(JSON.stringify(o));
+            const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 
             it("should synchronize null values", () => {
                 const c1 = minisync.from({n: null, o: {m: null}});
@@ -790,8 +791,8 @@ describe("peer to peer", () => {
                     {after: c2.get("a[2]").getID(), before: null, values: [5]}
                 ];
                 let expectedIntervalIndex = 0;
-                const mergeInterval = mock.method(SyncableArray.prototype as any, "mergeInterval",
-                    (interval: any) => {
+                const mergeInterval = mock.method(SyncableArray.prototype, "mergeInterval",
+                    (interval: Record<string, unknown>) => {
                         const expectedInterval = expectedIntervals[expectedIntervalIndex++];
                         compareObjects(interval, expectedInterval);
                     }

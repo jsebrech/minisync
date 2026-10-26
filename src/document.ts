@@ -19,13 +19,13 @@ export class Document extends Syncable {
      * @param restore If true, create this document as the client that generated the changes object
      * @constructor Document
      */
-    constructor(data: ChangesObject | any, restore?: boolean) {
+    constructor(data: ChangesObject | object, restore?: boolean) {
         if (typeof data !== "object") throw new Error("Argument must be an object");
         if (Array.isArray(data)) throw new Error("Argument cannot be an array");
         const isChanges = isChangesObject(data);
         if (isChanges && data.changesSince) throw new Error("change block must be non-delta");
-        const shouldMerge: boolean = isChanges && !restore;
-        const shouldRestore: boolean = isChanges && !!restore;
+        const shouldMerge = isChanges && !restore;
+        const shouldRestore = isChanges && !!restore;
         super();
         this.setDocument(this);
         if (shouldMerge) {
@@ -287,6 +287,6 @@ export class Document extends Syncable {
 
 }
 
-function isChangesObject(obj: any) {
-    return obj && obj._minisync && (obj._minisync.dataType === ObjectDataType.Changes);
+function isChangesObject(obj: unknown): obj is ChangesObject {
+    return (obj as Partial<ChangesObject>|null)?._minisync?.dataType === ObjectDataType.Changes;
 }

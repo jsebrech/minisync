@@ -14,6 +14,7 @@
  */
 import { parseArgs } from "node:util";
 import type { Document } from "../src/document.ts";
+import { setClientID } from "../src/test-utils.ts";
 
 const { values: args } = parseArgs({
     options: {
@@ -29,7 +30,7 @@ const { values: args } = parseArgs({
 let now = Date.UTC(2026, 0, 1);
 const RealDate = Date;
 globalThis.Date = class extends RealDate {
-    constructor(...dateArgs: any[]) {
+    constructor(...dateArgs: unknown[]) {
         if (dateArgs.length) super(...(dateArgs as [number])); else super(now);
     }
     public static now() { return now; }
@@ -70,18 +71,18 @@ let seed = 0;
 let runSeed = 0;
 const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
 const pick = <T>(values: T[]): T => values[Math.floor(random() * values.length)];
-const json = (o: any) => JSON.parse(JSON.stringify(o));
+const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 // stringify with sorted keys, so key order doesn't count as a difference
-const canonical = (v: any) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
+const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
 
 function createClients(): Document[] {
     const c0 = minisync.from({ a: [1, { o: 0 }], b: { x: 0 }, c: 1 });
     // fixed client ids, so conflicts are resolved the same way when replaying a run
-    (c0 as any).setClientID("c0");
+    setClientID(c0, "c0");
     const clients = [c0, minisync.from(json(c0.getChanges())), minisync.from(json(c0.getChanges()))];
-    (clients[1] as any).setClientID("c1");
-    (clients[2] as any).setClientID("c2");
+    setClientID(clients[1], "c1");
+    setClientID(clients[2], "c2");
     return clients;
 }
 
@@ -115,9 +116,9 @@ function randomEdit(clients: Document[], client: number): Step {
     };
     if (current && (typeof current.length === "function")) {
         const index = Math.floor(random() * current.length());
-        const value = pick<any>([1, 2, "x", { o: Math.floor(random() * 9) }]);
+        const value = pick<unknown>([1, 2, "x", { o: Math.floor(random() * 9) }]);
         const number = Math.floor(random() * 9);
-        const replacement = pick<any>([5, "s", { x: 1 }, [1, { o: 2 }]]);
+        const replacement = pick<unknown>([5, "s", { x: 1 }, [1, { o: 2 }]]);
         if (r < 0.3) {
             return edit(`get("${key}").push(${JSON.stringify(value)})`,
                 (doc) => array(doc)?.push(structuredClone(value)));
@@ -136,7 +137,7 @@ function randomEdit(clients: Document[], client: number): Step {
     } else if (current && (typeof current.get === "function")) {
         const property = pick(["x", "y"]);
         const number = Math.floor(random() * 9);
-        const replacement = pick<any>([[1, 2], [{ o: 1 }, 3], 7]);
+        const replacement = pick<unknown>([[1, 2], [{ o: 1 }, 3], 7]);
         // edits on the object are skipped when replaying if it is no longer an object
         const object = (doc: Document) => {
             const value = doc.get(key);
@@ -152,7 +153,7 @@ function randomEdit(clients: Document[], client: number): Step {
                 (doc) => doc.set(key, structuredClone(replacement)));
         }
     } else {
-        const value = pick<any>([1, "s", { x: 1 }, [1, 2], [{ o: 1 }, "p"], []]);
+        const value = pick<unknown>([1, "s", { x: 1 }, [1, 2], [{ o: 1 }, "p"], []]);
         return edit(`set("${key}", ${JSON.stringify(value)})`, (doc) => doc.set(key, structuredClone(value)));
     }
 }

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { typeOf } from "./test-utils.ts";
 import * as minisync from "./minisync.ts";
-import { dateToString } from "./types.ts";
+import type { SyncableArray } from "./syncable.ts";
+import { type AnyValue, dateToString } from "./types.ts";
 
 
 // don't log debug output
@@ -34,7 +35,7 @@ describe("core", () => {
         });
 
         it("should update properties", () => {
-            const data: any = { foo: "bar" };
+            const data: AnyValue = { foo: "bar" };
             const o = minisync.from(data);
             let oldVersion = o.getDocVersion();
             o.set("foo", "baz");
@@ -52,7 +53,7 @@ describe("core", () => {
             const o = minisync.from({foo: "bar"});
             o.set("bar", "baz");
             o.set("baz", { foo: "bar" });
-            const data: any = o.getData();
+            const data = o.getData();
             assert.equal(typeOf(data), "object");
             assert.equal(typeOf(data._s), "undefined");
             assert.equal(data.foo, "bar");
@@ -63,7 +64,7 @@ describe("core", () => {
         });
 
         it("should have smart get and set syntax", () => {
-            const data: any = { foo: "bar", baz: { foo: "quu" } };
+            const data: AnyValue = { foo: "bar", baz: { foo: "quu" } };
             const o = minisync.from(data);
             assert.equal(o.get("baz.foo"), "quu");
             o.set("baz.foo", {test: "bingo"});
@@ -109,7 +110,7 @@ describe("core", () => {
             };
             const o = minisync.from(data);
             const initialVersion = o.getDocVersion();
-            let changes = o.getChangesSince(initialVersion);
+            let changes: AnyValue = o.getChangesSince(initialVersion);
             assert.equal(typeOf(changes), "null");
             o.set("key2.key4.key5", "changed");
             changes = o.getChangesSince(o.getDocVersion());
@@ -195,9 +196,9 @@ describe("core", () => {
         });
 
         it("should implement forEach", () => {
-            const a = minisync.from({a: ["foo", "bar", {foo: "bar"}]}).get("a");
+            const a: SyncableArray = minisync.from({a: ["foo", "bar", {foo: "bar"}]}).get("a");
             let count = 0;
-            a.forEach((value: any, index: number, arr: any[]) => {
+            a.forEach((value, index, arr) => {
                 count++;
                 switch (index) {
                     case 0: assert.equal(value, "foo"); break;
@@ -277,12 +278,12 @@ describe("core", () => {
         });
 
         it("should implement sort", () => {
-            const a = minisync.from({v: [1, {v: 2}, -1]}).get("v");
+            const a: SyncableArray = minisync.from({v: [1, {v: 2}, -1]}).get("v");
             let sorted = a.sort();
             assert.equal(sorted[0], -1);
             assert.equal(sorted[1], 1);
             assert.equal(typeOf(sorted[2]), "object");
-            sorted = a.sort((first: any, second: any) => {
+            sorted = a.sort((first, second) => {
                 first = first.v || first;
                 second = second.v || second;
                 if (String(first) < String(second)) return 1;

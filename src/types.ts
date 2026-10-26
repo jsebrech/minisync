@@ -2,7 +2,6 @@ export type Version = string;
 export type ClientID = string;
 export type ObjectID = string;
 export type Timestamp = string;
-export type Proxy = any;
 
 /**
  * Return a date string which can be compared using < and >
@@ -92,15 +91,21 @@ export interface ArrayRemovedObject {
 }
 
 export interface AnyWithState {
-    [index: string]: any;
+    [index: string]: unknown;
     _s: State;
 }
 
-export interface ArrayWithState extends Array<any> {
+export interface ArrayWithState extends Array<unknown> {
+    [index: string]: unknown;
     _s: State;
 }
 
-export type AnyValue = AnyWithState | ArrayWithState | any;
+/**
+ * A value in a document as it is handed to the user: a JSON value, or a Syncable wrapping an object or array
+ * (typed as any, so the user can use their data without casts)
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- the data is arbitrary JSON of the user
+export type AnyValue = any;
 
 /**
  * JSON object that carries document changes between clients
