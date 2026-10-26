@@ -385,6 +385,8 @@ export class Syncable {
                 if (sameObject && localValue.isRemoved()) return;
                 // a different object replaced the local one (set() always creates a new object),
                 if (!sameObject) {
+                    // if it didn't change since it was last received, the local value replaced it
+                    if (!isNewerVersion(remoteValue._s.u, clientState.lastReceived)) return;
                     // if the local one also changed since the last sync, the newest wins
                     if (localValue instanceof Syncable) {
                         const complete = !changesSince || isNewerVersion(remoteValue._s.u, changesSince);
@@ -402,8 +404,10 @@ export class Syncable {
                     this.data[key] = created;
                     localValue = this.get(key, true);
                 }
-                // merge nested values
-                localValue.mergeChanges(remoteValue, changesSince, clientState);
+                // merge nested values, into a created object as if nothing was received from the remote before
+                // (otherwise its values that didn't change since the last received version are not copied)
+                localValue.mergeChanges(remoteValue, changesSince,
+                    sameObject ? clientState : { clientID: clientState.clientID });
                 // the new object must be passed on to other clients, so record its timestamp was the remote's timestamp
                 if (!sameObject) localValue.adoptChange(remoteValue._s.t);
             }
@@ -599,13 +603,17 @@ export class SyncableArray extends Syncable {
                 ));
 
             // remove items that were removed remotely
+            // (the removal of items that were never here must also be passed on to other clients that have them)
+            const unknownRemovals: string[] = [];
             if (Array.isArray(changes._s.ri)) {
+                const removedIDs = this.getRemoved().map((removed) => removed.id);
                 changes._s.ri?.forEach((removed: ArrayRemovedObject) => {
-                    this.forEach((value: Syncable|any, index: number): void => {
-                        if (value && value.getID && (value.getID() === removed.id)) {
-                            this.splice(index, 1);
-                        }
-                    }, this);
+                    const index = this.indexOf(removed.id, 0, true);
+                    if (index !== -1) {
+                        this.splice(index, 1);
+                    } else if (!removedIDs.includes(removed.id)) {
+                        unknownRemovals.push(removed.id);
+                    }
                 }, this);
             }
 
@@ -651,12 +659,21 @@ export class SyncableArray extends Syncable {
                     while (intervals.length) {
                         this.mergeInterval(intervals.shift()!);
                     }
+                } else {
+                    // the local values win, but objects added remotely are kept, like local objects are kept above
+                    for (const interval of intervals) this.addRemoteObjects(interval);
                 }
             }
 
             // pass on the merged array to other clients, with the time of the change that won
-            if ((before.length !== this.data.length) || before.some((value, i) => value !== this.data[i])) {
+            if (unknownRemovals.length || (before.length !== this.data.length) ||
+                before.some((value, i) => value !== this.data[i])) {
                 this.adoptChange(otherIsNewer ? changes._s.t : localTime);
+            }
+            if (unknownRemovals.length) {
+                const state = this.getState();
+                if (!Array.isArray(state.ri)) state.ri = [];
+                for (const id of unknownRemovals) state.ri.push({id, r: state.u});
             }
         }
     }
@@ -712,9 +729,11 @@ export class SyncableArray extends Syncable {
         const end: number = interval.before ? this.indexOf(interval.before, 0, true) : this.length();
         // take the local range of values corresponding to the interval
         const local: AnyValue[] = this.slice(start, end);
-        // take the entire remote range of values, converted from the wire format
-        // (arrays are sent as {_s, v: [...]}, and must be converted to [...])
-        const values: AnyValue[] = interval.values.map((value) => {
+        // take the entire remote range of values, except objects removed locally (removing is final),
+        // converted from the wire format (arrays are sent as {_s, v: [...]}, and must be converted to [...])
+        const removedIDs = this.getRemoved().map((removed) => removed.id);
+        const values: AnyValue[] = interval.values.filter((value) => !(value && value._s &&
+            removedIDs.includes(value._s.id))).map((value) => {
             const syncable = makeSyncable(this.document, value, true);
             return (syncable instanceof Syncable) ? syncable.getInternalData() : syncable;
         });
@@ -724,6 +743,23 @@ export class SyncableArray extends Syncable {
         });
         // replace the local value range by the augmented remote range
         this.data.splice(start, end - start, ...values);
+    }
+
+    /**
+     * Add the objects of a remote interval that were added remotely to the end of the local range,
+     * the same place where mergeInterval() keeps the local objects when the remote values win
+     * (except objects removed locally, removing is final)
+     * @param interval A range between two syncable objects, null as id to specify array start/end
+     */
+    public addRemoteObjects(interval: ValueInterval): void {
+        const removedIDs = this.getRemoved().map((removed) => removed.id);
+        const added: AnyValue[] = interval.values
+            .filter((value) => value && value._s && !removedIDs.includes(value._s.id) &&
+                (this.indexOf(value._s.id, 0, true) === -1))
+            .map((value) => (makeSyncable(this.document, value, true) as Syncable).getInternalData());
+        if (!added.length) return;
+        const end: number = interval.before ? this.indexOf(interval.before, 0, true) : this.length();
+        this.data.splice(end, 0, ...added);
     }
 
     /**
