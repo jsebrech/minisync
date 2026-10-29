@@ -48,15 +48,20 @@ export interface State {
     a?: boolean;
     /** for arrays, list of removed objects */
     ri?: ArrayRemovedObject[];
-    /** for objects, the time each key was last set (a key without a time wasn't set since the object was created) */
-    k?: KeyTimes;
-    /** for objects, the time each removed key was removed */
-    rk?: KeyTimes;
+    /**
+     * version this object was created in (on this client),
+     * if not set it was created in the first version of the document
+     */
+    c?: Version;
+    /** for objects, the time and version each key was last set (a key without one wasn't set since the object was created) */
+    k?: KeyStates;
+    /** for objects, the time and version each removed key was removed */
+    rk?: KeyStates;
 }
 
-/** timestamps by object key */
-export interface KeyTimes {
-    [key: string]: Timestamp;
+/** time and version of the last change, by object key */
+export interface KeyStates {
+    [key: string]: [Timestamp, Version];
 }
 
 export interface DocumentState extends State {
@@ -111,6 +116,9 @@ export interface ChangesObject {
     /** The changes themselves */
     changes: AnyWithState|null;
 }
+
+/** version of the format of changes objects (other versions are rejected) */
+export const CHANGES_FORMAT_VERSION = 2;
 
 export const ObjectDataType = {
     // a changes object

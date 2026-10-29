@@ -1,6 +1,6 @@
 import * as base64 from "./base64.ts";
-import {Syncable} from "./syncable.ts";
-import {type ChangesObject, type ClientID, type ClientState, type DocumentState,
+import {copyData, initState, Syncable} from "./syncable.ts";
+import {CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState, type DocumentState,
         type LatestUpdate, ObjectDataType, type Peer, type Version} from "./types.ts";
 import * as uid from "./uid.ts";
 
@@ -23,6 +23,7 @@ export class Document extends Syncable {
         if (typeof data !== "object") throw new Error("Argument must be an object");
         if (Array.isArray(data)) throw new Error("Argument cannot be an array");
         const isChanges = isChangesObject(data);
+        if (isChanges) checkFormatVersion(data);
         if (isChanges && data.changesSince) throw new Error("change block must be non-delta");
         const shouldMerge = isChanges && !restore;
         const shouldRestore = isChanges && !!restore;
@@ -48,9 +49,11 @@ export class Document extends Syncable {
             this.setDocVersion(data.fromVersion);
             this.setClientStates(data.clientStates);
         } else { // first init from raw data
-            this.setData(data);
-            // ensure an initial state exists
+            // a copy, so the document doesn't share data with the caller
+            this.setData(copyData(data));
+            // ensure an initial state exists, for the document and all objects in it
             this.getDocVersion();
+            initState(this, this.getInternalData());
         }
     }
 
@@ -175,7 +178,7 @@ export class Document extends Syncable {
         return {
             _minisync: {
                 dataType: ObjectDataType.Changes,
-                version: 1
+                version: CHANGES_FORMAT_VERSION
             },
             documentID: this.getID(),
             sentBy: this.getClientID(),
@@ -192,6 +195,7 @@ export class Document extends Syncable {
      */
     public applyChanges(data: ChangesObject): void {
         if (data && data._minisync) {
+            checkFormatVersion(data);
             if (data.documentID !== this.getID()) {
                 throw new Error("unable to merge changes from a different document");
             }
@@ -285,6 +289,14 @@ export class Document extends Syncable {
         state.remote = states || [];
     }
 
+}
+
+/** Throws if a changes object is in a different format version than this version of minisync supports */
+function checkFormatVersion(changes: ChangesObject): void {
+    const version = changes._minisync.version;
+    if (version !== CHANGES_FORMAT_VERSION) {
+        throw new Error(`unsupported minisync format version ${version} (supported: ${CHANGES_FORMAT_VERSION})`);
+    }
 }
 
 function isChangesObject(obj: unknown): obj is ChangesObject {

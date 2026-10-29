@@ -39,7 +39,8 @@
     "test:dropbox": "node --env-file-if-exists=.env --experimental-strip-types --disable-warning=ExperimentalWarning --test src/storage/stores/dropbox.spec.ts",
     "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
     "lint": "eslint .",
-    "fuzz": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/fuzz.ts"
+    "fuzz": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/fuzz.ts",
+    "bench": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/bench.ts"
   },
   "repository": {
     "type": "git",

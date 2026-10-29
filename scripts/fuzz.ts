@@ -36,13 +36,10 @@ globalThis.Date = class extends RealDate {
     public static now() { return now; }
 } as DateConstructor;
 const tick = () => { if (args.clock === "tick") now += 1000; };
-// start the clock of a run or a replay of it
-// (with the same clock, each one starts a second later, because there are only 2^15 object ids per second)
-let start = now;
-const startClock = () => {
-    now = start;
-    if (args.clock === "same") start += 1000;
-};
+// start the clock of a run or a replay of it, well after the previous one: like a real clock it never goes back,
+// object ids are made from the time, and the ids of a second must not be made again
+// (the times of a replay differ from the run, but only the differences between them decide conflicts)
+const startClock = () => { now += 100 * 1000; };
 
 // deterministic object ids, so replaying a run gives the same ids
 let idSeed = 0;
@@ -76,8 +73,22 @@ const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
 
+/** Whether every value in a (sparse) value also occurs in the other value */
+function isSubset(part: unknown, whole: unknown): boolean {
+    if (!part || (typeof part !== "object")) return part === whole;
+    if (!whole || (typeof whole !== "object")) return false;
+    return Object.keys(part).every((key) =>
+        Object.hasOwn(whole, key) && isSubset((part as Record<string, unknown>)[key], (whole as Record<string, unknown>)[key]));
+}
+
 function createClients(): Document[] {
-    const c0 = minisync.from({ a: [1, { o: 0 }], b: { x: 0 }, c: 1 });
+    const c0 = minisync.from({
+        a: [1, { o: 0 }], b: { x: 0 }, c: 1,
+        // a larger array, a map with many keys, and deeper nesting
+        l: Array.from({ length: 30 }, (_, i) => (i % 3) ? i : { o: i }),
+        m: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["k" + i, (i % 2) ? i : { x: i }])),
+        n: { d: { e: [{ o: 1, f: { x: 1 } }], g: { x: 1 } } }
+    });
     // fixed client ids, so conflicts are resolved the same way when replaying a run
     setClientID(c0, "c0");
     const clients = [c0, minisync.from(json(c0.getChanges())), minisync.from(json(c0.getChanges()))];
@@ -91,14 +102,54 @@ function syncStep(from: number, to: number): Step {
         description: `sync c${from} -> c${to}`,
         run: (clients) => {
             tick();
-            clients[to].applyChanges(json(clients[from].getChangesForClient(clients[to].getClientID())));
+            const changes = clients[from].getChangesForClient(clients[to].getClientID());
+            // a delta never contains more than everything
+            if (changes.changes && !isSubset(changes.changes, clients[from].getChanges().changes)) {
+                throw new Error(`delta from c${from} to c${to} has values that a full snapshot doesn't have`);
+            }
+            clients[to].applyChanges(json(changes));
         }
     };
 }
 
+/** Pick a random path to edit: a top-level key, or a path to an object or array nested inside of it */
+function randomPath(doc: Document): string {
+    let path = pick(["a", "b", "c", "l", "m", "n"]);
+    let value = doc.get(path);
+    for (let depth = 0; (depth < 4) && (random() < 0.4); depth++) {
+        if (!value || (typeof value.get !== "function")) break;
+        const isArray = typeof value.length === "function";
+        const keys: string[] = isArray
+            ? Array.from({ length: value.length() }, (_, i) => String(i))
+            : Object.keys(value.getData());
+        const nested = keys.filter((key) => {
+            const child = value.get(key);
+            return child && (typeof child.get === "function");
+        });
+        if (!nested.length) break;
+        const key = pick(nested);
+        path += isArray ? `[${key}]` : `.${key}`;
+        value = value.get(key);
+    }
+    return path;
+}
+
+/** Remove the value at a path (only for paths that end in an object key) */
+function removePath(doc: Document, path: string): void {
+    const dot = path.lastIndexOf(".");
+    if (dot === -1) {
+        doc.remove(path);
+    } else {
+        const parent = doc.get(path.slice(0, dot));
+        if (parent && (typeof parent.remove === "function") && (typeof parent.length !== "function")) {
+            parent.remove(path.slice(dot + 1));
+        }
+    }
+}
+
 /** Make a random edit step, based on the current data of the client */
 function randomEdit(clients: Document[], client: number): Step {
-    const key = pick(["a", "b", "c"]);
+    const key = randomPath(clients[client]);
     const current = clients[client].get(key);
     const r = random();
     const edit = (description: string, run: (doc: Document) => void): Step => ({
@@ -106,8 +157,8 @@ function randomEdit(clients: Document[], client: number): Step {
         run: (cs) => { tick(); run(cs[client]); }
     });
     // removing a value, object or array (afterwards it is set again with the edits below)
-    if (current !== undefined && random() < 0.1) {
-        return edit(`remove("${key}")`, (doc) => doc.remove(key));
+    if (current !== undefined && !key.endsWith("]") && random() < 0.1) {
+        return edit(`remove("${key}")`, (doc) => removePath(doc, key));
     }
     // edits that refer to an index are skipped when replaying if the index no longer exists
     const array = (doc: Document) => {
@@ -116,10 +167,14 @@ function randomEdit(clients: Document[], client: number): Step {
     };
     if (current && (typeof current.length === "function")) {
         const index = Math.floor(random() * current.length());
-        const value = pick<unknown>([1, 2, "x", { o: Math.floor(random() * 9) }]);
+        const value = pick<unknown>([1, 2, "x", { o: Math.floor(random() * 9) }, { o: 1, f: { x: 2 } }]);
         const number = Math.floor(random() * 9);
         const replacement = pick<unknown>([5, "s", { x: 1 }, [1, { o: 2 }]]);
-        if (r < 0.3) {
+        if (r < 0.05) {
+            const values = Array.from({ length: 10 }, (_, i) => (i % 2) ? i : { o: i });
+            return edit(`get("${key}").push(...${JSON.stringify(values)})`,
+                (doc) => array(doc)?.push(...structuredClone(values)));
+        } else if (r < 0.3) {
             return edit(`get("${key}").push(${JSON.stringify(value)})`,
                 (doc) => array(doc)?.push(structuredClone(value)));
         } else if ((r < 0.5) && current.length()) {
@@ -135,18 +190,23 @@ function randomEdit(clients: Document[], client: number): Step {
                 (doc) => doc.set(key, structuredClone(replacement)));
         }
     } else if (current && (typeof current.get === "function")) {
-        const property = pick(["x", "y"]);
+        // the map gets many keys, the other objects a few
+        const property = key.startsWith("m") ? "k" + Math.floor(random() * 15) : pick(["x", "y"]);
         const number = Math.floor(random() * 9);
+        const nested = pick<unknown>([{ x: number }, { x: 1, y: { z: number } }, [number, { o: 1 }]]);
         const replacement = pick<unknown>([[1, 2], [{ o: 1 }, 3], 7]);
         // edits on the object are skipped when replaying if it is no longer an object
         const object = (doc: Document) => {
             const value = doc.get(key);
             return (value && (typeof value.get === "function") && (typeof value.length !== "function")) ? value : null;
         };
-        if (r < 0.5) {
+        if (r < 0.4) {
             return edit(`set("${key}.${property}", ${number})`,
                 (doc) => { if (object(doc)) doc.set(`${key}.${property}`, number); });
-        } else if (r < 0.7) {
+        } else if (r < 0.55) {
+            return edit(`set("${key}.${property}", ${JSON.stringify(nested)})`,
+                (doc) => { if (object(doc)) doc.set(`${key}.${property}`, structuredClone(nested)); });
+        } else if (r < 0.75) {
             return edit(`get("${key}").remove("${property}")`, (doc) => object(doc)?.remove(property));
         } else {
             return edit(`set("${key}", ${JSON.stringify(replacement)})`,

@@ -35,8 +35,8 @@ describe("core", () => {
         });
 
         it("should update properties", () => {
-            const data: AnyValue = { foo: "bar" };
-            const o = minisync.from(data);
+            const o = minisync.from({ foo: "bar" });
+            const data: AnyValue = o.getInternalData();
             let oldVersion = o.getDocVersion();
             o.set("foo", "baz");
             assert.equal(data.foo, "baz");
@@ -47,6 +47,78 @@ describe("core", () => {
             o.set("quu", "qux");
             assert.equal(data.quu, "qux");
             assert.notEqual(o.getDocVersion(), oldVersion);
+        });
+
+        it("should not share data with the caller", () => {
+            const data: AnyValue = { foo: "bar", child: { x: 1 } };
+            const o = minisync.from(data);
+            data.foo = "changed";
+            data.child.x = 2;
+            assert.equal(o.get("foo"), "bar");
+            assert.equal(o.get("child.x"), 1);
+            const value = { x: 1 };
+            o.set("p", value);
+            value.x = 2;
+            assert.equal(o.get("p.x"), 1);
+        });
+
+        it("should give an object set twice its own identity", () => {
+            const o = minisync.from({});
+            const value = { x: 1 };
+            o.set("p", value);
+            o.set("q", value);
+            assert.notEqual(o.get("p").getID(), o.get("q").getID());
+            o.get("p").set("x", 2);
+            assert.equal(o.get("q.x"), 1);
+            // a peer has the same data after editing either of them
+            const peer = minisync.from(JSON.parse(JSON.stringify(o.getChanges())));
+            peer.get("q").set("x", 3);
+            o.applyChanges(JSON.parse(JSON.stringify(peer.getChangesForClient(o.getClientID()))));
+            assert.deepEqual(o.getData(), peer.getData());
+            assert.deepEqual(o.getData(), { p: { x: 2 }, q: { x: 3 } });
+        });
+
+        it("should only send the keys of an object that changed", () => {
+            const o = minisync.from({ rows: {} });
+            for (let i = 0; i < 100; i++) o.get("rows").set("r" + i, "row " + i);
+            const version = o.getDocVersion();
+            o.get("rows").set("r5", "changed");
+            o.get("rows").remove("r6");
+            const changes: AnyValue = o.getChangesSince(version);
+            assert.deepEqual(Object.keys(changes.rows).sort(), ["_s", "r5"]);
+            assert.deepEqual(Object.keys(changes.rows._s.k), ["r5"]);
+            assert.deepEqual(Object.keys(changes.rows._s.rk), ["r6"]);
+            // a peer applying the delta gets the same data
+            const peer = minisync.from(JSON.parse(JSON.stringify(o.getChanges())));
+            o.get("rows").set("r7", "again");
+            peer.applyChanges(JSON.parse(JSON.stringify(o.getChangesForClient(peer.getClientID()))));
+            assert.deepEqual(peer.getData(), o.getData());
+        });
+
+        it("should send all keys of an object inserted after a version", () => {
+            const o = minisync.from({});
+            const version = o.getDocVersion();
+            o.set("child", { a: 1, b: { c: 2 } });
+            const changes: AnyValue = o.getChangesSince(version);
+            assert.equal(changes.child.a, 1);
+            assert.equal(changes.child.b.c, 2);
+        });
+
+        it("should reject changes in another format version", () => {
+            const o = minisync.from({ a: 1 });
+            const changes: AnyValue = JSON.parse(JSON.stringify(o.getChanges()));
+            changes._minisync.version = 1;
+            assert.throws(() => minisync.from(changes), /format version 1/);
+            assert.throws(() => minisync.restore(changes), /format version 1/);
+            assert.throws(() => o.applyChanges(changes), /format version 1/);
+        });
+
+        it("should only send objects that changed after creating a document", () => {
+            const o = minisync.from({ a: { b: { c: 1 } }, list: [{ x: 1 }], d: 1 });
+            const version = o.getDocVersion();
+            o.set("d", 2);
+            const changes = o.getChangesSince(version);
+            assert.deepEqual(Object.keys(changes!).sort(), ["_s", "d"]);
         });
 
         it("should return a raw data object", () => {
@@ -64,11 +136,10 @@ describe("core", () => {
         });
 
         it("should have smart get and set syntax", () => {
-            const data: AnyValue = { foo: "bar", baz: { foo: "quu" } };
-            const o = minisync.from(data);
+            const o = minisync.from({ foo: "bar", baz: { foo: "quu" } });
             assert.equal(o.get("baz.foo"), "quu");
             o.set("baz.foo", {test: "bingo"});
-            assert.equal(data.baz.foo.test, "bingo");
+            assert.equal(o.getData().baz.foo.test, "bingo");
             assert.equal(o.get("baz.foo.test"), "bingo");
         });
 
@@ -79,7 +150,7 @@ describe("core", () => {
             const oldDocVersion = o.getDocVersion(); // version for document
             const oldChildVersion = o.get("child").getVersion(); // version for child object
             o.get("child").set("foo", "baz");
-            assert.equal(data.child.foo, "baz");
+            assert.equal(o.getData().child.foo, "baz");
             assert.equal(o.getVersion(), oldVersion);
             assert.notEqual(o.getDocVersion(), oldDocVersion);
             assert.notEqual(o.get("child").getVersion(), oldChildVersion);
@@ -123,7 +194,8 @@ describe("core", () => {
             assert.notEqual(typeOf(changes!.key2.key4), "undefined");
             assert.equal(changes!.key2.key4.key5, "changed");
             assert.equal(typeOf(changes!.key2.key4.key6), "undefined");
-            assert.equal(changes!.key2.key4.key7, "bar");
+            // only the values that changed are sent
+            assert.equal(typeOf(changes!.key2.key4.key7), "undefined");
         });
     });
 
@@ -220,9 +292,11 @@ describe("core", () => {
             const orig = ["one", "two", { key: "three"}, "four"];
             const a = minisync.from({test: orig}).get("test");
             assert.notEqual(typeOf(a.indexOf), "undefined");
-            for (let i = 0; i < orig.length; i++) {
+            for (const i of [0, 1, 3]) {
                 assert.equal(a.indexOf(orig[i]), i);
             }
+            // the document holds a copy of the object, like an array, it doesn't find an equal object
+            assert.equal(a.indexOf(orig[2]), -1);
             const obj = a.get(2);
             assert.equal(a.indexOf(obj), 2);
         });

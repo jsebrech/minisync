@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import * as uid from "./uid.ts";
 
 
@@ -12,6 +12,17 @@ describe("uid", () => {
             id = uid.next();
             assert.equal(ids.indexOf(id), -1);
             ids.push(id);
+        }
+    });
+
+    it("should stay unique when more uids are made in one second than it has random values for", () => {
+        mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+        try {
+            const ids = new Set<string>();
+            for (let i = 0; i < 100000; i++) ids.add(uid.next());
+            assert.equal(ids.size, 100000);
+        } finally {
+            mock.timers.reset();
         }
     });
 

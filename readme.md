@@ -12,6 +12,8 @@ Version
 - 0.3.0 - local and remote (dropbox) storage / sync API
 - 0.4.0 - add UMD builds, publish to npm
 - 0.5.0 - ESM-only single-file build, async/await storage API
+- 0.6.0 (in progress) - changes format v2 (not compatible with earlier versions), only changed keys are sent,
+  values are copied into the document
 
 Usage
 -----
@@ -103,6 +105,9 @@ Supported API's:
 - `get(arraypath)` returns an object that provides the complete array API
 - `get(objectpath)` returns an object that supports the get() and set() API's. 
 Only properties set through these methods are synchronized.
+- Objects and arrays are copied when they are put in a document (by `from()`, `set()`, `push()`, ...),
+  so changing the original afterwards doesn't change the document,
+  and setting the same object in two places makes two independent copies.
 - `getData()` returns a cleaned up data object held inside the minisync object
 - minisync only supports JSON data, you cannot set properties on arrays.
 
@@ -159,7 +164,7 @@ Also:
   (getProxy() can be used to get a proxy object for the internal data object)
 - Only an object can be synchronized, but the object can have arbitrary nested properties, including arrays.
 - Conflicting changes are resolved by "latest change wins" rule.
-- Synchronizes at the level of objects and arrays (see below for details).
+- Synchronizes values of objects per key, and arrays as a whole (see below for details).
 
 Theory of operation: two participants
 -------------------------------------
@@ -257,3 +262,9 @@ Interchange Format
 Minisync encodes the changes to send between parties as a JSON structure.
 
 See `ChangesObject` in `types.ts` to see the format of this structure.
+Changes objects carry a format version (`_minisync.version`, currently 2),
+changes objects in another format version are rejected.
+
+For objects, the state records per key the time and version it was last set or removed (`k` and `rk`),
+so a changes object only contains the keys that changed since the version it reports changes from,
+and conflicting changes of a key are resolved by the time of the change.

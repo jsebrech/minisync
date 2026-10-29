@@ -99,6 +99,31 @@ describe("peer to peer", () => {
             compareObjects(getData(client1), getData(client3));
         });
 
+        it("should pass on changes to objects that were added to an array by merging", () => {
+            // steps found by the fuzzer: an object that a merge adds to an array kept the version it had
+            // on the client that sent it, so it looked older than versions already acknowledged, and wasn't passed on
+            const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+            const sync = (from: Document, to: Document) =>
+                to.applyChanges(json(from.getChangesForClient(to.getClientID())));
+            const c0 = minisync.from({ b: { x: 0 } });
+            const c1 = minisync.from(json(c0.getChanges()));
+            const c2 = minisync.from(json(c0.getChanges()));
+            c0.set("b.y", [2, { o: 1 }]);
+            sync(c0, c1);
+            c2.set("b", [{ o: 1 }, 3]);
+            sync(c2, c0);
+            sync(c2, c1);
+            c0.set("b[0]", [1, 2]);
+            sync(c0, c2);
+            c2.get("b[0]").push(2);
+            sync(c1, c0);
+            sync(c2, c1);
+            for (let round = 0; round < 2; round++) {
+                for (const [from, to] of [[c0, c1], [c0, c2], [c1, c0], [c1, c2], [c2, c0], [c2, c1]]) sync(from, to);
+            }
+            for (const client of [c0, c1, c2]) assert.deepEqual(client.getData(), { b: [[1, 2, 2], 3] });
+        });
+
         it("should merge removed objects", () => {
             const client1 = minisync.from({foo: {o: 1}, bar: {o: 2}});
             const client2 = minisync.from(client1.getChanges());
