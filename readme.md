@@ -13,7 +13,7 @@ Version
 - 0.4.0 - add UMD builds, publish to npm
 - 0.5.0 - ESM-only single-file build, async/await storage API
 - 0.6.0 (in progress) - changes format v2 (not compatible with earlier versions), only changed keys are sent,
-  values are copied into the document
+  values are copied into the document, fast merging of large arrays
 
 Usage
 -----
@@ -109,6 +109,10 @@ Only properties set through these methods are synchronized.
   so changing the original afterwards doesn't change the document,
   and setting the same object in two places makes two independent copies.
 - `getData()` returns a cleaned up data object held inside the minisync object
+- `getByID(id)` on the document returns the object or array with that id (from `getID()`), or null if it isn't in
+  the document (anymore).
+- `getProxy()` returns a proxy that can be used like the plain object. The same object always returns the same
+  object or proxy, so they can be compared, e.g. `list.indexOf(list[2])`.
 - minisync only supports JSON data, you cannot set properties on arrays.
 
 Storage

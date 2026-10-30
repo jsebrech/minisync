@@ -245,6 +245,28 @@ function generateRun(steps: number): Step[] {
 }
 
 /**
+ * Check that looking up objects by id finds every object in the document, and no others
+ * @param client
+ * @param seen The ids of all objects seen before (also those that were removed since)
+ */
+function checkIndex(client: Document, seen: Set<string>): void {
+    const present = new Map<string, unknown>();
+    const walk = (value: unknown): void => {
+        if (!value || (typeof value !== "object")) return;
+        const state = (value as { _s: { id: string, r?: string } })._s;
+        if (state.r) return;
+        present.set(state.id, value);
+        for (const [key, child] of Object.entries(value)) if (key !== "_s") walk(child);
+    };
+    walk(client.getInternalData());
+    for (const id of present.keys()) seen.add(id);
+    for (const id of seen) {
+        const found = client.getByID(id)?.getInternalData() ?? null;
+        if (found !== (present.get(id) ?? null)) throw new Error(`getByID(${id}) on ${client.getClientID()} is out of date`);
+    }
+}
+
+/**
  * Replay steps and synchronize all clients
  * @return null if they have the same data, otherwise their data or the error that occurred
  */
@@ -253,7 +275,11 @@ function diverges(steps: Step[]): string[] | null {
     idSeed = runSeed;
     try {
         const clients = createClients();
-        for (const step of steps) step.run(clients);
+        const seen = new Set<string>();
+        for (const step of steps) {
+            step.run(clients);
+            for (const client of clients) checkIndex(client, seen);
+        }
         for (let round = 0; round < 4; round++) {
             for (let from = 0; from < 3; from++) {
                 for (let to = 0; to < 3; to++) if (from !== to) syncStep(from, to).run(clients);

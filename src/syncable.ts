@@ -19,6 +19,8 @@ export class Syncable {
     protected document!: Document;
     // the data this Syncable wraps
     protected data!: AnyWithState;
+    // the proxy for the data (one per object, so the same object always gives the same proxy)
+    private proxy?: AnyValue;
 
     /**
      * Syncable class constructor, wraps one synchronizing object in a document
@@ -130,7 +132,8 @@ export class Syncable {
      * @returns {any}
      */
     public getProxy(): AnyValue {
-        return new Proxy(this.data, {
+        if (this.proxy) return this.proxy;
+        this.proxy = new Proxy(this.data, {
             get: (target: AnyWithState, property: string) => {
                 if (property === "_s") return undefined;
                 // if we're trying to call a method
@@ -170,6 +173,8 @@ export class Syncable {
                 return this.remove(property);
             }
         });
+        proxyWrappers.set(this.proxy, this);
+        return this.proxy;
     }
 
     /**
@@ -192,6 +197,7 @@ export class Syncable {
         } else if (key.length && !this.isRemoved()) {
             const time = nextTime(keyTime(this.data, key));
             this.updateState();
+            if (stateOf(this.data[key])) this.document.invalidateIndex();
             // the inserted value is created in the new version
             this.data[key] = prepareInsert(this.document, value);
             this.setKeyTime(key, time);
@@ -271,12 +277,14 @@ export class Syncable {
                 const state = this.getState();
                 state.r = this.document.nextDocVersion();
                 state.t = dateToString(new Date());
+                this.document.invalidateIndex();
                 return true;
             }
         } else if (Object.hasOwn(this.data, key)) {
             // the time of the removal is kept, so it is passed on and wins over older changes of the key
             const time = nextTime(keyTime(this.data, key));
             this.updateState();
+            if (stateOf(this.data[key])) this.document.invalidateIndex();
             delete this.data[key];
             this.setKeyTime(key, time, true);
             return true;
@@ -449,6 +457,14 @@ export class Syncable {
     }
 
     /**
+     * Returns the Syncable for an object or array in the document, other values as they are
+     * @param value
+     */
+    protected wrap(value: unknown): unknown {
+        return makeSyncable(this.document, value);
+    }
+
+    /**
      * Sets the Document instance inside which this object exists
      * @param document
      */
@@ -481,16 +497,30 @@ export class Syncable {
 
 }
 
+// the Syncable of each proxy made by getProxy()
+const proxyWrappers = new WeakMap<object, Syncable>();
+
 /**
  * Wraps an object or array in a Syncable, other values are returned as they are
+ * (an object always gets the same Syncable)
  */
 function makeSyncable(document: Document, data: unknown, restore?: boolean): unknown {
-    const restoringArray = restore && stateOf(data)?.a;
-    if (Array.isArray(data) || restoringArray) {
-        return new SyncableArray(document, data as SyncableArrayData | unknown[], restore);
-    } else if (data && (typeof data === "object") && !(data instanceof Syncable)) {
-        return new Syncable(document, data, restore);
-    } else return data;
+    if (!data || (typeof data !== "object") || (data instanceof Syncable)) return data;
+    const cached = restore ? undefined : document.wrappers.get(data);
+    if (cached) return cached;
+    const wrapper = (Array.isArray(data) || (restore && stateOf(data)?.a))
+        ? new SyncableArray(document, data as SyncableArrayData | unknown[], restore)
+        : new Syncable(document, data, restore);
+    document.wrappers.set(wrapper.getInternalData(), wrapper);
+    return wrapper;
+}
+
+/**
+ * Returns the Syncable for a Syncable or a proxy made by getProxy(), undefined for other values
+ */
+function toSyncable(value: unknown): Syncable|undefined {
+    if (value instanceof Syncable) return value;
+    return (value && (typeof value === "object")) ? proxyWrappers.get(value) : undefined;
 }
 
 function makeRaw(data: unknown): unknown {
@@ -612,10 +642,12 @@ export class SyncableArray extends Syncable {
             const localTime = this.getTimeStamp();
 
             // decide on conflicts before merging, because merging changes the local version and time
+
+            // did we receive the complete array or a sparse version?
             // the remote only sends the complete array if it changed since changesSince,
             // otherwise it is only there because something nested inside of it changed
             const complete: boolean = !changesSince || isNewerVersion(changes._s.u, changesSince);
-            // the remote version of the array is newer than the last received
+            // is the remote version of the array newer than what we last received of them?
             const remoteChanged: boolean = complete && isNewerVersion(changes._s.u, clientState.lastReceived);
             const otherIsNewer: boolean =
                 ( remoteChanged && (
@@ -629,40 +661,41 @@ export class SyncableArray extends Syncable {
 
             // remove items that were removed remotely
             // (the removal of items that were never here must also be passed on to other clients that have them)
-            const unknownRemovals: string[] = [];
-            if (Array.isArray(changes._s.ri)) {
-                const removedIDs = this.getRemoved().map((removed) => removed.id);
-                changes._s.ri?.forEach((removed: ArrayRemovedObject) => {
-                    const index = this.indexOf(removed.id, 0, true);
-                    if (index !== -1) {
-                        this.splice(index, 1);
-                    } else if (!removedIDs.includes(removed.id)) {
-                        unknownRemovals.push(removed.id);
-                    }
-                }, this);
+            const remoteRemoved = new Set((changes._s.ri ?? []).map((removed: ArrayRemovedObject) => removed.id));
+            // ids we never saw before but were removed remotely (and need to be passed on to the peers)
+            const unknownRemovals = new Set(remoteRemoved);
+            for (const removed of this.getRemoved()) unknownRemovals.delete(removed.id);
+            if (remoteRemoved.size) {
+                const removedHere: unknown[] = [];
+                replaceValues(this.data, this.data.filter((value) => {
+                    const id = stateOf(value)?.id;
+                    if ((id === undefined) || !remoteRemoved.has(id)) return true;
+                    removedHere.push(value);
+                    unknownRemovals.delete(id);
+                    return false;
+                }));
+                if (removedHere.length) this.markRemoved(removedHere);
             }
 
-            // maps value id to index
-            const localIDs: IDMap = this.getIdMap();
-            const remoteIDs: IDMap = {};
+            // the local objects by id
+            const localObjects = new Map<ObjectID, unknown>();
+            for (const value of this.data) {
+                const state = stateOf(value);
+                if (state) localObjects.set(state.id, value);
+            }
 
             // synchronize all value objects present in both local and remote
-            changes.v.forEach((remoteValue: unknown, remoteIndex: number): void => {
+            for (const remoteValue of changes.v) {
                 const remoteState = stateOf(remoteValue);
-                if (remoteState) {
-                    remoteIDs[remoteState.id] = remoteIndex;
-                    const localIndex = localIDs[remoteState.id];
-                    if (localIndex !== undefined) {
-                        const localValue = this.get(localIndex);
-                        localValue.mergeChanges(remoteValue, changesSince, clientState);
-                    }
+                const localValue = remoteState && localObjects.get(remoteState.id);
+                if (localValue) {
+                    const child: AnyValue = this.wrap(localValue);
+                    child.mergeChanges(remoteValue, changesSince, clientState);
                 }
-            }, this);
+            }
 
+            // merge reorderings
             if (remoteChanged) {
-                const sortedData = this.sortByRemote(changes.v);
-                this.data.splice(0, this.data.length, ...sortedData);
-
                 // the remote values in between the objects that exist on both sides,
                 // including empty intervals, so values removed remotely are also removed locally
                 const intervals: ValueInterval[] = [];
@@ -670,7 +703,7 @@ export class SyncableArray extends Syncable {
                 let lastID: string|null = null;
                 for (const remoteValue of changes.v) {
                     const remoteState = stateOf(remoteValue);
-                    if (remoteState && (localIDs[remoteState.id] !== undefined)) {
+                    if (remoteState && localObjects.has(remoteState.id)) {
                         intervals.push({ after: lastID, before: remoteState.id, values: interval });
                         interval = [];
                         lastID = remoteState.id;
@@ -681,24 +714,43 @@ export class SyncableArray extends Syncable {
                 }
                 intervals.push({ after: lastID, before: null, values: interval });
 
-                // synchronize the intervals between the objects that exist on both sides
-                if (otherIsNewer) {
-                    while (intervals.length) {
-                        this.mergeInterval(intervals.shift()!, clientState);
+                // the local values in between the objects that exist on both sides, by the id of the object before them
+                // (null for the values before the first one): they stay behind that object when it is moved
+                const shared = new Set(intervals.map((interval) => interval.before));
+                const ranges = new Map<ObjectID|null, unknown[]>([[null, []]]);
+                let range = ranges.get(null)!;
+                for (const value of this.data) {
+                    const id = stateOf(value)?.id;
+                    if ((id !== undefined) && shared.has(id)) {
+                        ranges.set(id, range = []);
+                    } else {
+                        range.push(value);
                     }
-                } else {
-                    // the local values win, but objects added remotely are kept, like local objects are kept above
-                    for (const interval of intervals) this.addRemoteObjects(interval, clientState);
                 }
+
+                // put the objects that exist on both sides in the remote order,
+                // with each interval between them merged with the corresponding local range
+                const removedIDs = new Set(this.getRemoved().map((removed) => removed.id));
+                const merged: unknown[] = [];
+                for (const interval of intervals) {
+                    const local = ranges.get(interval.after)!;
+                    const values = otherIsNewer
+                        ? this.mergeInterval(interval, local, removedIDs, clientState)
+                        // the local values win, but objects added remotely are kept, like local objects are kept above
+                        : this.addRemoteObjects(interval, local, removedIDs, clientState);
+                    for (const value of values) merged.push(value);
+                    if (interval.before !== null) merged.push(localObjects.get(interval.before));
+                }
+                replaceValues(this.data, merged);
             }
 
             // pass on the merged array to other clients, with the time of the change that won
             // (also a newer remote change that didn't change the values here, so its time is passed on)
-            if (unknownRemovals.length || (before.length !== this.data.length) ||
+            if (unknownRemovals.size || (before.length !== this.data.length) ||
                 before.some((value, i) => value !== this.data[i]) || (otherIsNewer && (changes._s.t > localTime))) {
                 this.adoptChange(otherIsNewer ? changes._s.t : localTime);
             }
-            if (unknownRemovals.length) {
+            if (unknownRemovals.size) {
                 const state = this.getState();
                 if (!Array.isArray(state.ri)) state.ri = [];
                 for (const id of unknownRemovals) state.ri.push({id, r: state.u});
@@ -709,108 +761,48 @@ export class SyncableArray extends Syncable {
     }
 
     /**
-     * Sort the local data array based on the sorting order of the remote array
-     * Does not update the local data.
-     * @param remote Array of remote data
-     * @return Array The sorted data
-     */
-    public sortByRemote(remote: unknown[]): unknown[] {
-        const data = this.data;
-        if (!Array.isArray(remote)) return data;
-        const localIDs = this.getIdMap();
-        // construct map of remote object ID's that also exist locally
-        const sharedIDs: string[] = [];
-        remote.forEach((remoteValue: unknown): void => {
-            const remoteState = stateOf(remoteValue);
-            if (!remoteState) return;
-            if (localIDs[remoteState.id] === undefined) return;
-            sharedIDs.push(remoteState.id);
-        }, this);
-        // split local array into chunks
-        const chunks: unknown[][] = [];
-        let chunk: unknown[] = [];
-        data.forEach((localValue: unknown): void => {
-            const localState = stateOf(localValue);
-            // if the current value is a shared value, start a new chunk
-            if (localState && (sharedIDs.includes(localState.id))) {
-                chunks.push(chunk);
-                chunk = [localValue];
-            } else {
-                chunk.push(localValue);
-            }
-        }, this);
-        if (chunk.length) chunks.push(chunk);
-        // the values before the first shared object stay in front,
-        // the chunks starting with a shared object are sorted by remote order
-        const [first = [], ...rest] = chunks;
-        rest.sort((a: unknown[], b: unknown[]): number =>
-            sharedIDs.indexOf(stateOf(a[0])!.id) - sharedIDs.indexOf(stateOf(b[0])!.id));
-        // concatenate chunks
-        return [first, ...rest].flat();
-    }
-
-    /**
-     * Merge a remote interval (= array of values) into a local range
-     * @param {object} interval
-     * A range between two syncable objects, null as id to specify array start/end
-     * { after: string = id, before: string = id, data: array }
-     * @param clientState Client state for the client we're synchronizing from
-     */
-    public mergeInterval(interval: ValueInterval, clientState: ClientState): void {
-        const start: number = interval.after ? (this.indexOf(interval.after, 0, true) + 1) : 0;
-        const end: number = interval.before ? this.indexOf(interval.before, 0, true) : this.length();
-        // take the local range of values corresponding to the interval
-        const local: unknown[] = this.slice(start, end);
-        // take the entire remote range of values, except objects removed locally (removing is final),
-        // with objects and arrays created locally from the wire format (complete, the array changed remotely)
-        const removedIDs = this.getRemoved().map((removed) => removed.id);
-        const values: unknown[] = interval.values.filter((value) => {
-            const state = stateOf(value);
-            return !(state && removedIDs.includes(state.id));
-        }).map((value) => this.createFromRemote(value, null, clientState));
-        // add all local value objecs and arrays, but not primitives
-        local.forEach((value: unknown): void => {
-            if (stateOf(value)) values.push(value);
-        });
-        // replace the local value range by the augmented remote range
-        this.data.splice(start, end - start, ...values);
-    }
-
-    /**
-     * Add the objects of a remote interval that were added remotely to the end of the local range,
-     * the same place where mergeInterval() keeps the local objects when the remote values win
-     * (except objects removed locally, removing is final)
+     * Merge a remote interval (= array of values) with the corresponding local range, when the remote values win
      * @param interval A range between two syncable objects, null as id to specify array start/end
+     * @param local The local values in the range
+     * @param removedIDs The ids of the objects removed locally (removing is final, they are not added again)
      * @param clientState Client state for the client we're synchronizing from
+     * @returns The merged values: the remote values, followed by the local objects and arrays (but not primitives)
      */
-    public addRemoteObjects(interval: ValueInterval, clientState: ClientState): void {
-        const removedIDs = this.getRemoved().map((removed) => removed.id);
+    public mergeInterval(
+        interval: ValueInterval, local: unknown[], removedIDs: Set<ObjectID>, clientState: ClientState
+    ): unknown[] {
+        // take the entire remote range of values, except objects removed locally,
+        // with objects and arrays created locally from the wire format (complete, the array changed remotely)
+        const values: unknown[] = interval.values
+            .filter((value) => !removedIDs.has(stateOf(value)?.id as ObjectID))
+            .map((value) => this.createFromRemote(value, null, clientState));
+        // add all local value objects and arrays, but not primitives
+        for (const value of local) {
+            if (stateOf(value)) values.push(value);
+        }
+        return values;
+    }
+
+    /**
+     * Merge a remote interval with the corresponding local range, when the local values win:
+     * the objects that were added remotely are added to the end of the local range,
+     * the same place where mergeInterval() keeps the local objects when the remote values win
+     * @param interval A range between two syncable objects, null as id to specify array start/end
+     * @param local The local values in the range
+     * @param removedIDs The ids of the objects removed locally (removing is final, they are not added again)
+     * @param clientState Client state for the client we're synchronizing from
+     * @returns The merged values
+     */
+    public addRemoteObjects(
+        interval: ValueInterval, local: unknown[], removedIDs: Set<ObjectID>, clientState: ClientState
+    ): unknown[] {
         const added: unknown[] = interval.values
             .filter((value) => {
                 const state = stateOf(value);
-                return state && !removedIDs.includes(state.id) && (this.indexOf(state.id, 0, true) === -1);
+                return state && !removedIDs.has(state.id);
             })
             .map((value) => this.createFromRemote(value, null, clientState));
-        if (!added.length) return;
-        const end: number = interval.before ? this.indexOf(interval.before, 0, true) : this.length();
-        this.data.splice(end, 0, ...added);
-    }
-
-    /**
-     * Returns object mapping value object id to index in array where it is found
-     * @return object
-     */
-    public getIdMap(): IDMap {
-        let localValue: Syncable;
-        // build index mapping local object id's to positions
-        const localIDs: IDMap = {};
-        for (let i = 0; i < this.length(); i++) {
-            localValue = this.get(String(i));
-            if (localValue instanceof Syncable) {
-                localIDs[localValue.getID()] = i;
-            }
-        }
-        return localIDs;
+        return [...local, ...added];
     }
 
     /**
@@ -819,15 +811,27 @@ export class SyncableArray extends Syncable {
      * @result {*} The removed value
      */
     public removeAt(index: number): AnyValue {
-        const item = makeSyncable(this.document, this.data.splice(index, 1).pop());
-        const result = makeRaw(item);
-        const state: State = this.updateState();
-        if (item instanceof Syncable) {
-            item.remove();
-            if (!Array.isArray(state.ri)) state.ri = [];
-            state.ri.push({id: item.getID(), r: state.u});
-        }
+        const [value] = this.data.splice(index, 1);
+        const result = makeRaw(makeSyncable(this.document, value));
+        this.markRemoved([value]);
         return result;
+    }
+
+    /**
+     * Record the removal of values that were taken out of the array: the array changed,
+     * and the objects among them are removed, which is passed on to other clients
+     * @param values
+     */
+    private markRemoved(values: unknown[]): void {
+        const state: State = this.updateState();
+        for (const value of values) {
+            const item = makeSyncable(this.document, value);
+            if (item instanceof Syncable) {
+                item.remove();
+                if (!Array.isArray(state.ri)) state.ri = [];
+                state.ri.push({id: item.getID(), r: state.u});
+            }
+        }
     }
 
     /**
@@ -872,29 +876,18 @@ export class SyncableArray extends Syncable {
      * @param [isObjectID] true if the searchElement is the ID of an object
      * @returns {*}
      */
-    public indexOf(searchElement: unknown, fromIndex: number, isObjectID?: boolean): number {
-        if (searchElement instanceof Syncable) {
-            searchElement = searchElement.getID();
-            isObjectID = true;
-        }
+    public indexOf(searchElement: unknown, fromIndex?: number, isObjectID?: boolean): number {
         if (isObjectID) {
-            for (let i = 0; i < this.data.length; i++) {
-                const value = this.get(String(i));
-                if (value instanceof Syncable) {
-                    if (value.getID() === searchElement) return i;
-                }
-            }
-            return -1;
-        } else {
-            return this.data.indexOf(searchElement, fromIndex);
+            return this.data.findIndex((value, i) => (i >= (fromIndex ?? 0)) && (stateOf(value)?.id === searchElement));
         }
+        return this.data.indexOf(toSyncable(searchElement)?.getInternalData() ?? searchElement, fromIndex);
     }
 
     public lastIndexOf(searchElement: unknown, fromIndex?: number): number {
-        if (searchElement instanceof Syncable) {
-            searchElement = searchElement.getInternalData();
-        }
-        return this.data.lastIndexOf(searchElement, fromIndex);
+        searchElement = toSyncable(searchElement)?.getInternalData() ?? searchElement;
+        return (fromIndex === undefined)
+            ? this.data.lastIndexOf(searchElement)
+            : this.data.lastIndexOf(searchElement, fromIndex);
     }
 
     public pop(): AnyValue {
@@ -1061,10 +1054,6 @@ interface SyncableArrayData extends AnyWithState {
 
 type ReduceCallback = (previousValue: AnyValue, currentValue: AnyValue, currentIndex: number, array: AnyValue[]) => AnyValue;
 
-interface IDMap {
-    [index: string]: number;
-}
-
 interface ValueInterval {
     after: ObjectID|null;
     before: ObjectID|null;
@@ -1105,11 +1094,21 @@ function keyStatesSince(states: KeyStates|undefined, version?: Version): KeyStat
  * with the caller or with another place in the document), and get a state that they were created in the current version
  */
 function prepareInsert(document: Document, value: unknown): unknown {
-    if (value instanceof Syncable) value = value.getData();
+    const wrapper = toSyncable(value);
+    if (wrapper) value = wrapper.getData();
     else if (value && (typeof value === "object")) value = copyData(value);
     else return value;
     initState(document, value, true);
+    document.invalidateIndex();
     return value;
+}
+
+/**
+ * Replace the values of an array (without passing them as arguments, which fails for very large arrays)
+ */
+function replaceValues(array: unknown[], values: unknown[]): void {
+    array.length = values.length;
+    for (let i = 0; i < values.length; i++) array[i] = values[i];
 }
 
 /**

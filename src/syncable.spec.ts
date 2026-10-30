@@ -795,10 +795,9 @@ describe("peer to peer", () => {
                 const a = minisync.from({a: [{foo: "bar"}, "test", {foo: "baz"}]}).get("a");
                 const id1 = a.get(0).getID();
                 const id2 = a.get(2).getID();
-                a.mergeInterval({after: id1, before: id2, values: ["test2", "test3"]});
-                assert.equal(a.length(), 4);
-                assert.equal(a.get(1), "test2");
-                assert.equal(a.get(2), "test3");
+                const merged = a.mergeInterval(
+                    {after: id1, before: id2, values: ["test2", "test3"]}, ["test"], new Set(), {clientID: "x"});
+                assert.deepEqual(merged, ["test2", "test3"]);
             });
 
             it("should extract intervals", () => {
@@ -820,6 +819,7 @@ describe("peer to peer", () => {
                     (interval: Record<string, unknown>) => {
                         const expectedInterval = expectedIntervals[expectedIntervalIndex++];
                         compareObjects(interval, expectedInterval);
+                        return [];
                     }
                 );
                 try {
@@ -983,6 +983,49 @@ describe("peer to peer", () => {
         });
     });
 
+    describe("lookup by id", () => {
+        it("should find objects and arrays anywhere in the document", () => {
+            const doc = minisync.from({a: [{x: 1}, [2]], o: {p: {y: 1}}});
+            assert.equal(doc.getByID(doc.getID()), doc);
+            for (const path of ["a", "a[0]", "a[1]", "o", "o.p"]) {
+                const value = doc.get(path);
+                assert.equal(doc.getByID(value.getID()), value);
+            }
+            assert.equal(doc.getByID("unknown"), null);
+        });
+
+        it("should find objects after they were added and not after they were removed", () => {
+            const doc = minisync.from({a: [], o: {}});
+            const unchanged = doc.get("o").getID();
+            assert.equal(doc.getByID(unchanged), doc.get("o"));
+            doc.get("a").push({x: 1});
+            doc.set("o.p", {y: 1});
+            const pushed = doc.get("a[0]").getID();
+            const set = doc.get("o.p").getID();
+            assert.equal(doc.getByID(pushed)?.getData().x, 1);
+            assert.equal(doc.getByID(set)?.getData().y, 1);
+            doc.get("a").pop();
+            doc.remove("o");
+            assert.equal(doc.getByID(pushed), null);
+            assert.equal(doc.getByID(set), null);
+            assert.equal(doc.getByID(unchanged), null);
+        });
+
+        it("should find objects after merging", () => {
+            const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+            const c1 = minisync.from({a: [{x: 1}]});
+            const c2 = minisync.from(json(c1.getChanges()));
+            const first = c1.get("a[0]").getID();
+            assert.equal(c2.getByID(first)?.getData().x, 1);
+            c1.get("a").shift();
+            c1.get("a").push({x: 2});
+            const second = c1.get("a[0]").getID();
+            c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+            assert.equal(c2.getByID(first), null);
+            assert.equal(c2.getByID(second)?.getData().x, 2);
+        });
+    });
+
     describe("proxy", () => {
         it("should synchronize after nested changes", () => {
             const o1 = minisync.from({
@@ -1015,6 +1058,24 @@ describe("peer to peer", () => {
             delete p.quu;
             c2.applyChanges(o1.getChanges());
             assert.equal(typeOf(c2.getData().quu), "undefined");
+        });
+
+        it("should give the same proxy for the same object", () => {
+            const p = minisync.from({a: [{x: 1}, {x: 2}], o: {y: 1}}).getProxy();
+            assert.equal(p.o, p.o);
+            assert.equal(p.a, p.a);
+            assert.equal(p.a[1], p.a[1]);
+            assert.equal(p.a.indexOf(p.a[1]), 1);
+            assert.equal(p.a.lastIndexOf(p.a[0]), 0);
+            assert.equal(p.a.indexOf({x: 1}), -1);
+        });
+
+        it("should copy an object inserted through its proxy", () => {
+            const doc = minisync.from({a: [{x: 1}]});
+            const p = doc.getProxy();
+            p.a.push(p.a[0]);
+            p.a[1].x = 2;
+            assert.deepEqual(doc.getData(), {a: [{x: 1}, {x: 2}]});
         });
 
         it("should support array methods", () => {

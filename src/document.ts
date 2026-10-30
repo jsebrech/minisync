@@ -1,7 +1,7 @@
 import * as base64 from "./base64.ts";
 import {copyData, initState, Syncable} from "./syncable.ts";
-import {CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState, type DocumentState,
-        type LatestUpdate, ObjectDataType, type Peer, type Version} from "./types.ts";
+import {type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
+        type DocumentState, type LatestUpdate, ObjectDataType, type ObjectID, type Peer, type Version} from "./types.ts";
 import * as uid from "./uid.ts";
 
 /**
@@ -12,6 +12,14 @@ import * as uid from "./uid.ts";
  * and primitive values. It can be nested arbitrarily deep, but all Syncables link back to the master Document.
  */
 export class Document extends Syncable {
+
+    /**
+     * The Syncable wrapping each object and array in the document, so they are made once
+     * @internal
+     */
+    public readonly wrappers = new WeakMap<object, Syncable>();
+    // the objects and arrays in the document by id, null when it must be rebuilt (made when it is first needed)
+    private index: Map<ObjectID, AnyWithState>|null = null;
 
     /**
      * Document class constructor
@@ -55,6 +63,33 @@ export class Document extends Syncable {
             this.getDocVersion();
             initState(this, this.getInternalData());
         }
+    }
+
+    /**
+     * Returns the object or array with an id, if it is in the document
+     * @param id
+     * @returns The Syncable or SyncableArray wrapping it, or null
+     */
+    public getByID(id: ObjectID): Syncable|null {
+        this.index ??= indexObjects(this.getInternalData(), new Map());
+        const data = this.index.get(id);
+        return data ? this.wrap(data) as Syncable : null;
+    }
+
+    /**
+     * Overridden from Syncable, the document is the Syncable of its own data
+     */
+    protected setData(data: object|null, restore?: boolean): void {
+        super.setData(data, restore);
+        if (this.data) this.wrappers.set(this.data, this);
+    }
+
+    /**
+     * Objects or arrays were added to or removed from the document, so the index of objects by id is out of date
+     * @internal
+     */
+    public invalidateIndex(): void {
+        this.index = null;
     }
 
     /**
@@ -215,7 +250,10 @@ export class Document extends Syncable {
             // had they already seen all our changes?
             const allWasSent: boolean = clientState.lastAcknowledged === this.getDocVersion();
             // merge their actual changed data
-            if (data.changes) this.mergeChanges(data.changes, data.changesSince, clientState);
+            if (data.changes) {
+                this.invalidateIndex();
+                this.mergeChanges(data.changes, data.changesSince, clientState);
+            }
             clientState.lastReceived = data.fromVersion;
 
             // for all the clients the remote client knew that aren't us, update our copy of their state
@@ -289,6 +327,21 @@ export class Document extends Syncable {
         state.remote = states || [];
     }
 
+}
+
+/**
+ * Add an object or array and all objects and arrays inside of it to an index by id (except removed ones)
+ */
+function indexObjects(data: AnyWithState, index: Map<ObjectID, AnyWithState>): Map<ObjectID, AnyWithState> {
+    if (data._s.r) return index;
+    index.set(data._s.id, data);
+    for (const key in data) {
+        const value = data[key];
+        if ((key !== "_s") && Object.hasOwn(data, key) && value && (typeof value === "object")) {
+            indexObjects(value as AnyWithState, index);
+        }
+    }
+    return index;
 }
 
 /** Throws if a changes object is in a different format version than this version of minisync supports */
