@@ -13,7 +13,7 @@ Version
 - 0.4.0 - add UMD builds, publish to npm
 - 0.5.0 - ESM-only single-file build, async/await storage API
 - 0.6.0 (in progress) - changes format v2 (not compatible with earlier versions), only changed keys are sent,
-  values are copied into the document, fast merging of large arrays
+  values are copied into the document, fast merging of large arrays, moving objects and arrays (removing then putting back) while preserving identity
 
 Usage
 -----
@@ -108,6 +108,19 @@ Only properties set through these methods are synchronized.
 - Objects and arrays are copied when they are put in a document (by `from()`, `set()`, `push()`, ...),
   so changing the original afterwards doesn't change the document,
   and setting the same object in two places makes two independent copies.
+- `remove(key)`, and `splice()`, `pop()`, `shift()` of an array, return removed objects and arrays as a Syncable
+  (or a proxy, when called through a proxy). Putting such a removed object back in the same document **moves** it:
+  it keeps its identity, so changes other clients make to it at the same time are kept. Remove first, then insert:
+  ```js
+  // move the first row behind the third
+  rows.splice(2, 0, ...rows.splice(0, 1));
+  // move a row from one list into another, or into a key of an object
+  done.push(todo.splice(i, 1)[0]);
+  page.set("pinned", rows.shift());
+  ```
+  Inserting an object that is still in the document (insert first, then remove) copies it.
+  An object can't be put inside of itself. To refer to an object in another place, store its id (`getID()`),
+  and look it up with `getByID()`.
 - `getData()` returns a cleaned up data object held inside the minisync object
 - `getByID(id)` on the document returns the object or array with that id (from `getID()`), or null if it isn't in
   the document (anymore).
@@ -169,6 +182,11 @@ Also:
 - Only an object can be synchronized, but the object can have arbitrary nested properties, including arrays.
 - Conflicting changes are resolved by "latest change wins" rule.
 - Synchronizes values of objects per key, and arrays as a whole (see below for details).
+- When the same object is moved concurrently, the latest move wins. A removal wins over concurrent changes
+  of the removed object, but not over a concurrent move of it, whatever their times.
+- When concurrent moves put objects inside of each other, one or both of those moves are undone
+  (the objects go back to where they were). If that place was overwritten or removed as well, the objects are gone.
+- Moving an object to another document is a copy (and removing the original).
 
 Theory of operation: two participants
 -------------------------------------
@@ -213,8 +231,9 @@ Accurate timekeeping is not an absolute necessity for the algorithm,
 it just improves the behavior by ensuring the newest change wins.
 
 While doing this, the local object version increases.
-In order to avoid an infinite loop of updates, Bob sets the 'last acknowledged' to the
-new local document version if Alice had already acknowledged Bob's latest version.
+So Bob's next changes object contains what he merged, once, also if it only repeats what Alice sent.
+A merge can change more than what was sent (when objects move), and sending it back covers that.
+There is no infinite loop of updates: merging what she already has doesn't increase Alice's version.
 
 Of course, now Alice needs to be told what Bob received.
 
@@ -272,3 +291,10 @@ changes objects in another format version are rejected.
 For objects, the state records per key the time and version it was last set or removed (`k` and `rk`),
 so a changes object only contains the keys that changed since the version it reports changes from,
 and conflicting changes of a key are resolved by the time of the change.
+
+Arrays record the objects removed from them, with the time they were put in the array (`ri`):
+an object is only put back in an array by a later move.
+Objects and arrays that were moved record their last move (`m`): its time, which decides between concurrent
+moves of the object, and the version it was moved in.
+A moved object is sent completely to clients that didn't see the move yet,
+and merging matches objects by id in the whole document, so it ends up in one place on every client.

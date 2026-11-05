@@ -2,12 +2,13 @@
  * Randomized convergence test: three clients make random edits and exchange changes,
  * then synchronize without further edits until all of them should have the same data.
  *
- * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same]
+ * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
  *
  * --mode serial      every edit is synchronized to all clients before the next edit
  * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
  * --clock tick       every step happens a second later (timestamps have a resolution of one second)
  * --clock same       everything happens in the same second
+ * --moves            the share of edits that move an object or array (to another place, or in the same array or object)
  *
  * The first diverging run is minimized to the shortest list of steps that still diverges, and printed.
  * Exits with an error code if any run diverged.
@@ -22,7 +23,8 @@ const { values: args } = parseArgs({
         seed: { type: "string", default: "1" },
         steps: { type: "string", default: "40" },
         mode: { type: "string", default: "concurrent" },
-        clock: { type: "string", default: "tick" }
+        clock: { type: "string", default: "tick" },
+        moves: { type: "string", default: "0.2" }
     }
 });
 
@@ -41,13 +43,17 @@ const tick = () => { if (args.clock === "tick") now += 1000; };
 // (the times of a replay differ from the run, but only the differences between them decide conflicts)
 const startClock = () => { now += 100 * 1000; };
 
+// linear congruential generator of 31 bit numbers, in 32 bit integer math (larger numbers would lose precision,
+// and then the numbers can repeat in a short cycle, so making an unused object id never ends)
+const lcg = (n: number) => ((Math.imul(n, 1103515245) + 12345) & 0x7fffffff);
+
 // deterministic object ids, so replaying a run gives the same ids
 let idSeed = 0;
 Object.defineProperty(globalThis.crypto, "getRandomValues", {
     value: <T extends ArrayBufferView | null>(array: T): T => {
         const values = array as unknown as Uint32Array;
         for (let i = 0; i < values.length; i++) {
-            idSeed = (idSeed * 1103515245 + 12345) % 2147483648;
+            idSeed = lcg(idSeed);
             values[i] = idSeed;
         }
         return array;
@@ -66,7 +72,7 @@ interface Step {
 let seed = 0;
 // the seed of the current run, also used for the object ids
 let runSeed = 0;
-const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+const random = () => ((seed = lcg(seed)) / 2147483648);
 const pick = <T>(values: T[]): T => values[Math.floor(random() * values.length)];
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 // stringify with sorted keys, so key order doesn't count as a difference
@@ -147,9 +153,71 @@ function removePath(doc: Document, path: string): void {
     }
 }
 
+/** Split a path in the path of its parent ("" for the document) and its key or array index */
+function splitPath(path: string): [string, string, boolean] {
+    if (path.endsWith("]")) {
+        const open = path.lastIndexOf("[");
+        return [path.slice(0, open), path.slice(open + 1, -1), true];
+    }
+    const dot = path.lastIndexOf(".");
+    return (dot === -1) ? ["", path, false] : [path.slice(0, dot), path.slice(dot + 1), false];
+}
+
+/** Whether a path is inside another path (or the same) */
+const isInside = (path: string, other: string) =>
+    (path === other) || path.startsWith(other + ".") || path.startsWith(other + "[");
+
+/**
+ * Make a random move of an object or array: in the same array or object, or into another one
+ * (null if the path isn't an object or array)
+ */
+function randomMove(clients: Document[], client: number, from: string): Step | null {
+    const doc = clients[client];
+    const value = doc.get(from);
+    if (!value || (typeof value.get !== "function")) return null;
+    const [parent] = splitPath(from);
+    // half of the moves stay in the same parent (reordering an array, or renaming a key)
+    let to = (random() < 0.5) ? parent : randomPath(doc);
+    if (to !== "") {
+        const container = doc.get(to);
+        if (!container || (typeof container.get !== "function")) to = "";
+    }
+    if ((to !== "") && isInside(to, from)) return null;
+    const target = (to === "") ? doc : doc.get(to);
+    const isArray = typeof target.length === "function";
+    const position = isArray ? Math.floor(random() * (target.length() + 1)) : 0;
+    const key = isArray ? "" : pick(["x", "y", "k" + Math.floor(random() * 15), "mv"]);
+    const description = isArray ? `move("${from}", "${to}", ${position})` : `move("${from}", "${to}", "${key}")`;
+    return {
+        description: `c${client}.${description}`,
+        run: (cs) => {
+            tick();
+            const d = cs[client];
+            // when replaying, the move is skipped if the paths no longer resolve to an object or array
+            const moved = d.get(from);
+            const destination = (to === "") ? d : d.get(to);
+            if (!moved || (typeof moved.get !== "function") || !destination || (typeof destination.get !== "function")) return;
+            if ((typeof destination.length === "function") !== isArray) return;
+            const [parentPath, last, inArray] = splitPath(from);
+            const source = (parentPath === "") ? d : d.get(parentPath);
+            // remove it, then put it in the other place (which moves it)
+            const removed = inArray ? source.splice(Number(last), 1)[0] : source.remove(last);
+            if (isArray) {
+                destination.splice(Math.min(position, destination.length()), 0, removed);
+            } else {
+                destination.set(key, removed);
+            }
+        }
+    };
+}
+
 /** Make a random edit step, based on the current data of the client */
 function randomEdit(clients: Document[], client: number): Step {
     const key = randomPath(clients[client]);
+    if (random() < Number(args.moves)) {
+        const move = randomMove(clients, client, key);
+        if (move) return move;
+    }
     const current = clients[client].get(key);
     const r = random();
     const edit = (description: string, run: (doc: Document) => void): Step => ({
@@ -245,7 +313,8 @@ function generateRun(steps: number): Step[] {
 }
 
 /**
- * Check that looking up objects by id finds every object in the document, and no others
+ * Check that every object is in one place in the document,
+ * and that looking up objects by id finds every object in the document, and no others
  * @param client
  * @param seen The ids of all objects seen before (also those that were removed since)
  */
@@ -253,8 +322,8 @@ function checkIndex(client: Document, seen: Set<string>): void {
     const present = new Map<string, unknown>();
     const walk = (value: unknown): void => {
         if (!value || (typeof value !== "object")) return;
-        const state = (value as { _s: { id: string, r?: string } })._s;
-        if (state.r) return;
+        const state = (value as { _s: { id: string } })._s;
+        if (present.has(state.id)) throw new Error(`${state.id} is in two places on ${client.getClientID()}`);
         present.set(state.id, value);
         for (const [key, child] of Object.entries(value)) if (key !== "_s") walk(child);
     };

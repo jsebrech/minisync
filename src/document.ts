@@ -1,7 +1,8 @@
 import * as base64 from "./base64.ts";
 import {copyData, initState, Syncable} from "./syncable.ts";
-import {type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
-        type DocumentState, type LatestUpdate, ObjectDataType, type ObjectID, type Peer, type Version} from "./types.ts";
+import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
+        type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
+        type Version} from "./types.ts";
 import * as uid from "./uid.ts";
 
 /**
@@ -19,7 +20,9 @@ export class Document extends Syncable {
      */
     public readonly wrappers = new WeakMap<object, Syncable>();
     // the objects and arrays in the document by id, null when it must be rebuilt (made when it is first needed)
-    private index: Map<ObjectID, AnyWithState>|null = null;
+    private index: Map<ObjectID, Located>|null = null;
+    // while merging, the objects and arrays that moved to another place: their old place, and their new parent
+    private moved: [Located, Syncable][] = [];
 
     /**
      * Document class constructor
@@ -71,9 +74,64 @@ export class Document extends Syncable {
      * @returns The Syncable or SyncableArray wrapping it, or null
      */
     public getByID(id: ObjectID): Syncable|null {
-        this.index ??= indexObjects(this.getInternalData(), new Map());
-        const data = this.index.get(id);
-        return data ? this.wrap(data) as Syncable : null;
+        const located = this.locate(id);
+        return located ? this.wrap(located.data) as Syncable : null;
+    }
+
+    /**
+     * Returns where an object or array with an id is in the document.
+     * While merging this is where it was before merging, also if the merge already took it out of there
+     * @internal
+     */
+    public locate(id: ObjectID): Located|undefined {
+        this.index ??= indexObjects(this.getInternalData(), null, "", new Map());
+        return this.index.get(id);
+    }
+
+    /**
+     * While merging, an object or array is moved to a new parent, it is taken out of its old place after merging
+     * @internal
+     */
+    public addMoved(from: Located, to: Syncable): void {
+        this.moved.push([from, to]);
+    }
+
+    /**
+     * Finish a merge: when concurrent moves happen it's possible
+     * that an object is taken out of the document instead of moved, this puts it back.
+     * That is a normal local move, so it is passed on, and clients don't need to make the same choice.
+     */
+    private finishMerge(): void {
+        const moved = this.moved;
+        this.moved = [];
+        // a remote removal doesn't always do this: in an array it doesn't apply anymore once the new place was merged,
+        // and there is no removal of a place the remote never saw the object in
+        for (const [{ data, parent, key }] of moved) this.takeOut(data, parent!, key);
+        this.invalidateIndex();
+        for (const [{ data, parent, key }, to] of moved) {
+            const isObject = !Array.isArray(parent);
+            if (this.locate(data._s.id) || !this.locate(parent!._s.id) || (isObject && Object.hasOwn(parent!, key))) continue;
+            this.takeOut(data, to.getInternalData());
+            const oldParent = this.wrap(parent) as AnyValue;
+            if (isObject) oldParent.set(key, this.wrap(data));
+            else oldParent.push(this.wrap(data));
+        }
+    }
+
+    /**
+     * Remove an object or array from a parent, if it is still at that key (by default, the key it is at)
+     * (a position changes, so in an array, if it is there)
+     */
+    private takeOut(
+        data: AnyWithState, parent: AnyWithState, key = Object.keys(parent).find((k) => parent[k] === data)!
+    ): void {
+        const wrapper = this.wrap(parent) as AnyValue;
+        if (Array.isArray(parent)) {
+            const index = parent.indexOf(data);
+            if (index !== -1) wrapper.removeAt(index);
+        } else if (parent[key] === data) {
+            wrapper.remove(key);
+        }
     }
 
     /**
@@ -247,12 +305,15 @@ export class Document extends Syncable {
                     clientState.lastAcknowledged = remoteState.lastReceived;
                 }
             }
-            // had they already seen all our changes?
-            const allWasSent: boolean = clientState.lastAcknowledged === this.getDocVersion();
+            // had they already seen all our changes, and is there nothing in this merge they haven't seen?
+            // (a merge can change more than they sent, if it moves objects or keeps them in another place)
+            const allWasSent: boolean = !data.changes && (clientState.lastAcknowledged === this.getDocVersion());
             // merge their actual changed data
             if (data.changes) {
-                this.invalidateIndex();
+                // the index stays as it is while merging, so objects can be found also if a removal is merged first
+                this.locate(this.getID());
                 this.mergeChanges(data.changes, data.changesSince, clientState);
+                this.finishMerge();
             }
             clientState.lastReceived = data.fromVersion;
 
@@ -273,12 +334,6 @@ export class Document extends Syncable {
                         localState.lastAcknowledged = this.getDocVersion();
                     }
                 }
-            }
-
-            // syncing updates the local version
-            // we shouldn't send updates for versions added by syncing to avoid infinite loop
-            if (allWasSent) {
-                clientState.lastAcknowledged = this.getDocVersion();
             }
         } else {
             throw new Error("Invalid changes object");
@@ -330,15 +385,16 @@ export class Document extends Syncable {
 }
 
 /**
- * Add an object or array and all objects and arrays inside of it to an index by id (except removed ones)
+ * Add an object or array and all objects and arrays inside of it to an index by id
  */
-function indexObjects(data: AnyWithState, index: Map<ObjectID, AnyWithState>): Map<ObjectID, AnyWithState> {
-    if (data._s.r) return index;
-    index.set(data._s.id, data);
-    for (const key in data) {
-        const value = data[key];
-        if ((key !== "_s") && Object.hasOwn(data, key) && value && (typeof value === "object")) {
-            indexObjects(value as AnyWithState, index);
+function indexObjects(
+    data: AnyWithState, parent: AnyWithState|null, key: string, index: Map<ObjectID, Located>
+): Map<ObjectID, Located> {
+    index.set(data._s.id, { data, parent, key });
+    for (const childKey in data) {
+        const value = data[childKey];
+        if ((childKey !== "_s") && Object.hasOwn(data, childKey) && value && (typeof value === "object")) {
+            indexObjects(value as AnyWithState, data, Array.isArray(data) ? "" : childKey, index);
         }
     }
     return index;

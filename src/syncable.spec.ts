@@ -62,6 +62,8 @@ describe("peer to peer", () => {
             // one more sync to make client2 realize client1 got all the updates
             client2.applyChanges(client1.getChangesForClient(client2.getClientID()));
             compareObjects(getData(client1), getData(client2));
+            // and one to make client1 realize client2 got what client1 merged
+            client1.applyChanges(client2.getChangesForClient(client1.getClientID()));
             assert.equal(typeOf(client1.getChangesForClient(client2.getClientID()).changes), "null");
             assert.equal(typeOf(client2.getChangesForClient(client1.getClientID()).changes), "null");
         });
@@ -128,9 +130,9 @@ describe("peer to peer", () => {
             const client1 = minisync.from({foo: {o: 1}, bar: {o: 2}});
             const client2 = minisync.from(client1.getChanges());
             compareObjects(getData(client1), getData(client2));
-            client1.get("bar").remove();
+            client1.remove("bar");
             client2.applyChanges(client1.getChanges());
-            assert.equal(typeOf(client2.get("bar")), "null");
+            assert.equal(client2.get("bar"), undefined);
         });
 
         it("should implement the example from the readme", () => {
@@ -188,7 +190,7 @@ describe("peer to peer", () => {
 
             it("should pass on the removal of an object", () => {
                 const [c1, c2] = synced({o: {x: 1}, p: {y: 1}});
-                c1.get("o").remove();
+                c1.remove("o");
                 c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
                 assert.deepEqual(c2.getData(), {p: {y: 1}});
             });
@@ -231,7 +233,7 @@ describe("peer to peer", () => {
 
             it("should replace a removed object by a new object", () => {
                 const [c1, c2] = synced({o: {x: 1}});
-                c1.get("o").remove();
+                c1.remove("o");
                 c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
                 c1.set("o", {y: 1});
                 c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
@@ -241,14 +243,6 @@ describe("peer to peer", () => {
             it("should pass on the removal of an array", () => {
                 const [c1, c2] = synced({a: [1, {o: 1}], c: 1});
                 c1.remove("a");
-                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
-                assert.deepEqual(c2.getData(), {c: 1});
-            });
-
-            it("should pass on the removal of an object that was removed again", () => {
-                const [c1, c2] = synced({o: {x: 1}, c: 1});
-                c1.get("o").remove();
-                c1.remove("o");
                 c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
                 assert.deepEqual(c2.getData(), {c: 1});
             });
@@ -769,7 +763,7 @@ describe("peer to peer", () => {
             it("should ignore changes to an object that was removed locally", () => {
                 const c1 = minisync.from({o: {x: 1}});
                 const c2 = minisync.from(json(c1.getChanges()));
-                c1.get("o").remove();
+                c1.remove("o");
                 c2.set("o.x", 2);
                 c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
                 assert.deepEqual(c1.getData(), {});
@@ -796,7 +790,7 @@ describe("peer to peer", () => {
                 const id1 = a.get(0).getID();
                 const id2 = a.get(2).getID();
                 const merged = a.mergeInterval(
-                    {after: id1, before: id2, values: ["test2", "test3"]}, ["test"], new Set(), {clientID: "x"});
+                    {after: id1, before: id2, values: ["test2", "test3"]}, ["test"], {clientID: "x"});
                 assert.deepEqual(merged, ["test2", "test3"]);
             });
 
@@ -980,6 +974,236 @@ describe("peer to peer", () => {
             const c1 = minisync.from(structuredClone(data));
             const c2 = minisync.from(JSON.parse(JSON.stringify(c1.getChanges())));
             assert.deepEqual(minisync.restore(JSON.parse(JSON.stringify(c2.getChanges()))).getData(), data);
+        });
+    });
+
+    describe("moves", () => {
+        const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+        type Doc = ReturnType<typeof minisync.from>;
+        // clients that have the same data, and know which data the others have
+        function synced(data: object, count = 2): Doc[] {
+            const first = minisync.from(structuredClone(data));
+            const others = Array.from({length: count - 1}, () => minisync.from(json(first.getChanges())));
+            for (const other of others) first.applyChanges(json(other.getChanges()));
+            for (const one of others) {
+                for (const other of others) if (one !== other) one.applyChanges(json(other.getChanges()));
+            }
+            return [first, ...others];
+        }
+        const send = (from: Doc, to: Doc) => to.applyChanges(json(from.getChangesForClient(to.getClientID())));
+        // synchronize all clients with each other until they have the same data
+        const settle = (clients: Doc[]) => {
+            for (let round = 0; round < 3; round++) {
+                for (const from of clients) for (const to of clients) if (from !== to) send(from, to);
+            }
+            for (const client of clients) assert.deepEqual(client.getData(), clients[0].getData());
+        };
+
+        it("should keep the identity of an object moved in an array", () => {
+            const [c1, c2] = synced({a: [{x: 1}, {x: 2}, {x: 3}]});
+            const id = c1.get("a[0]").getID();
+            const a = c1.get("a");
+            a.splice(2, 0, ...a.splice(0, 1));
+            assert.deepEqual(c1.getData(), {a: [{x: 2}, {x: 3}, {x: 1}]});
+            assert.equal(c1.get("a[2]").getID(), id);
+            send(c1, c2);
+            assert.deepEqual(c2.getData(), {a: [{x: 2}, {x: 3}, {x: 1}]});
+            assert.equal(c2.get("a[2]").getID(), id);
+        });
+
+        it("should move objects between arrays and objects", () => {
+            const [c1, c2] = synced({a: [{x: 1}, {x: 2}], o: {p: {y: 1}}});
+            const [x1, p] = [c1.get("a[0]").getID(), c1.get("o.p").getID()];
+            c1.set("b", []);
+            c1.get("b").push(c1.get("a").shift());
+            c1.get("a").push(c1.get("o").remove("p"));
+            assert.deepEqual(c1.getData(), {a: [{x: 2}, {y: 1}], o: {}, b: [{x: 1}]});
+            send(c1, c2);
+            assert.deepEqual(c2.getData(), {a: [{x: 2}, {y: 1}], o: {}, b: [{x: 1}]});
+            assert.equal(c2.getByID(x1), c2.get("b[0]"));
+            assert.equal(c2.getByID(p), c2.get("a[1]"));
+        });
+
+        it("should move through a proxy", () => {
+            const [c1, c2] = synced({a: [{x: 1}, {x: 2}], b: []});
+            const p = c1.getProxy();
+            const id = c1.get("a[1]").getID();
+            p.b.push(...p.a.splice(1, 1));
+            p.o = p.b.pop();
+            assert.deepEqual(c1.getData(), {a: [{x: 1}], b: [], o: {x: 2}});
+            assert.equal(c1.get("o").getID(), id);
+            send(c1, c2);
+            assert.equal(c2.get("o").getID(), id);
+        });
+
+        it("should copy an object that is in the document, or put in it before it was removed", () => {
+            const doc = minisync.from({a: [{x: 1}], o: {p: {y: 1}}});
+            const x = doc.get("a[0]");
+            doc.get("a").push(x);
+            assert.notEqual(doc.get("a[1]").getID(), x.getID());
+            // insert, then remove, is a copy (it was in the document when it was inserted)
+            doc.set("q", doc.get("o.p"));
+            const removed = doc.get("o").remove("p");
+            assert.notEqual(doc.get("q").getID(), removed.getID());
+            assert.deepEqual(doc.getData(), {a: [{x: 1}, {x: 1}], o: {}, q: {y: 1}});
+        });
+
+        it("should copy an object of another document", () => {
+            const doc = minisync.from({a: []});
+            const other = minisync.from({o: {x: 1}});
+            const removed = other.remove("o");
+            doc.get("a").push(removed);
+            assert.notEqual(doc.get("a[0]").getID(), removed.getID());
+            assert.deepEqual(doc.getData(), {a: [{x: 1}]});
+        });
+
+        it("should not put an object inside of itself", () => {
+            const doc = minisync.from({o: {p: {q: {}}}});
+            const o = doc.remove("o");
+            assert.throws(() => o.get("p.q").set("o", o));
+            assert.throws(() => o.set("o", o));
+        });
+
+        it("should keep an edit made while it was moved", () => {
+            const [c1, c2] = synced({a: [{x: 1}], b: []});
+            c1.get("b").push(c1.get("a").pop());
+            c2.set("a[0].x", 2);
+            settle([c1, c2]);
+            assert.deepEqual(c1.getData(), {a: [], b: [{x: 2}]});
+        });
+
+        it("should keep the newest of two moves of the same object", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const [c1, c2] = synced({a: [{x: 1}], b: [], o: {}});
+            c1.get("b").push(c1.get("a").pop());
+            t.mock.timers.tick(2000);
+            c2.get("o").set("k", c2.get("a").pop());
+            settle([c1, c2]);
+            assert.deepEqual(c1.getData(), {a: [], b: [], o: {k: {x: 1}}});
+        });
+
+        it("should let a removal win over an edit", () => {
+            const [c1, c2] = synced({a: [{x: 1}]});
+            c1.get("a").pop();
+            c2.set("a[0].x", 2);
+            settle([c1, c2]);
+            assert.deepEqual(c1.getData(), {a: []});
+        });
+
+        it("should let a move to another place win over a removal", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const [c1, c2] = synced({a: [{x: 1}], b: []});
+            c2.get("b").push(c2.get("a").pop());
+            t.mock.timers.tick(2000);
+            c1.get("a").pop();
+            settle([c1, c2]);
+            assert.deepEqual(c1.getData(), {a: [], b: [{x: 1}]});
+        });
+
+        it("should let a newer value of a key win over an object moved there", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const [c1, c2] = synced({a: [{x: 1}], o: {}});
+            c1.get("o").set("k", c1.get("a").pop());
+            t.mock.timers.tick(2000);
+            c2.set("o.k", 5);
+            settle([c1, c2]);
+            assert.deepEqual(c1.getData(), {a: [], o: {k: 5}});
+        });
+
+        it("should move an object back to where it was", () => {
+            const [c1, c2] = synced({a: [{x: 1}, 2], b: []});
+            const id = c1.get("a[0]").getID();
+            c1.get("b").push(c1.get("a").shift());
+            send(c1, c2);
+            c1.get("a").unshift(c1.get("b").pop());
+            send(c1, c2);
+            assert.deepEqual(c2.getData(), {a: [{x: 1}, 2], b: []});
+            assert.equal(c2.get("a[0]").getID(), id);
+        });
+
+        it("should not put back an object removed after it was moved, when an old client sends it", () => {
+            const [c1, c2, c3] = synced({a: [{x: 1}], b: []}, 3);
+            c1.get("b").push(c1.get("a").pop());
+            send(c1, c2);
+            c1.get("b").pop();
+            send(c1, c2);
+            // c3 still has the object where it was before it moved, and sends an edit of it
+            c3.set("a[0].x", 2);
+            settle([c1, c2, c3]);
+            assert.deepEqual(c1.getData(), {a: [], b: []});
+        });
+
+        it("should keep objects when concurrent moves put them inside of each other", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const [c1, c2] = synced({p: {name: "p"}, q: {name: "q"}});
+            c1.get("q").set("child", c1.remove("p"));
+            t.mock.timers.tick(2000);
+            c2.get("p").set("child", c2.remove("q"));
+            settle([c1, c2]);
+            // c2 merges the move of p first, and puts p back where it was before merging, then c1 takes that over
+            assert.deepEqual(c1.getData(), {p: {name: "p", child: {name: "q"}}});
+            assert.deepEqual(c2.getData(), c1.getData());
+        });
+
+        it("should keep objects when concurrent moves in arrays put them inside of each other", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const [c1, c2, c3] = synced({rows: [{n: 1, c: []}, {n: 2, c: []}, {n: 3, c: []}]}, 3);
+            const rows = (doc: Doc) => doc.get("rows");
+            c1.get("rows[1].c").push(rows(c1).shift());
+            t.mock.timers.tick(1000);
+            c2.get("rows[2].c").push(rows(c2).splice(1, 1)[0]);
+            t.mock.timers.tick(1000);
+            c3.get("rows[0].c").push(rows(c3).pop());
+            settle([c1, c2, c3]);
+            assert.deepEqual(c2.getData(), c1.getData());
+            assert.deepEqual(c3.getData(), c1.getData());
+            const json = JSON.stringify(c1.getData());
+            for (const n of [1, 2, 3]) assert.ok(json.includes(`"n":${n}`), json);
+        });
+
+        it("should not put objects back that are lost inside of each other", () => {
+            const [c1, c2] = synced({p: {x: {n: 1}, y: {n: 2}}});
+            const x = c1.get("p.x");
+            c1.get("p.y").set("in", c1.get("p").remove("x"));
+            c2.get("p.x").set("in", c2.get("p").remove("y"));
+            // y can't go back to where it was
+            c2.get("p").set("y", 5);
+            send(c2, c1);
+            assert.equal(c1.getByID(x.getID()), null);
+            assert.throws(() => c1.get("p").set("back", x));
+            assert.deepEqual(c1.getData(), {p: {y: 5}});
+        });
+
+        it("should make the same choice between moves at the same time, whichever way they travel", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            let seed = 1;
+            const random = (n: number) => {
+                seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+                return seed % n;
+            };
+            for (let run = 0; run < 100; run++) {
+                const clients = synced({from: [{n: 1}], a: [], b: [], c: []}, 3);
+                ["a", "b", "c"].forEach((key, i) => clients[i].get(key).push(clients[i].get("from").shift()));
+                for (let i = 2 + random(8); i > 0; i--) {
+                    const from = random(3);
+                    send(clients[from], clients[(from + 1 + random(2)) % 3]);
+                }
+                settle(clients);
+                // in one place, not lost
+                assert.equal(JSON.stringify(clients[0].getData()).match(/"n":1/g)?.length, 1);
+            }
+        });
+
+        it("should keep a concurrent move of an object that was removed", (t) => {
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const [c1, c2] = synced({rows: [{n: 1}, {n: 2}]});
+            c1.get("rows").push(c1.get("rows").shift());
+            t.mock.timers.tick(5000);
+            // this removal is later, but it didn't see the move, so it only removes the place it saw
+            c2.get("rows").shift();
+            settle([c1, c2]);
+            assert.deepEqual(c1.getData(), {rows: [{n: 2}, {n: 1}]});
+            assert.deepEqual(c2.getData(), c1.getData());
         });
     });
 

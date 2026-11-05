@@ -158,7 +158,7 @@ describe("core", () => {
 
         it("should handle removed objects", () => {
             const o = minisync.from({foo: { bar: { baz: "quu" } }});
-            o.get("foo").get("bar").remove();
+            o.get("foo").remove("bar");
             const d = o.getData();
             assert.equal(typeOf(d), "object");
             assert.equal(typeOf(d.foo), "object");
@@ -305,8 +305,9 @@ describe("core", () => {
             const a = minisync.from({v: ["one", {foo: "bar"}, {foo: "baz"}]}).get("v");
             const item = a.pop();
             assert.equal(a.getData().length, 2);
-            assert.notEqual(typeOf(item), "null");
-            assert.equal(item.foo, "baz");
+            // a removed object is returned as a Syncable (it is moved if it is put back in the document)
+            assert.equal(item.get("foo"), "baz");
+            assert.deepEqual(JSON.parse(JSON.stringify(item)), {foo: "baz"});
         });
 
         it("should implement push", () => {
@@ -328,8 +329,7 @@ describe("core", () => {
             const v = a.shift();
             assert.equal(a.getData().length, 2);
             assert.equal(a.join(""), "23");
-            assert.equal(typeOf(v), "object");
-            assert.equal(v.foo, "bar");
+            assert.equal(v.get("foo"), "bar");
         });
 
         it("should implement splice", () => {
@@ -337,8 +337,7 @@ describe("core", () => {
             const res = a.splice(2, 2, 3, {bar: 4});
             assert.equal(typeOf(res), "array");
             assert.equal(res.length, 2);
-            assert.equal(typeOf(res[0]), "object");
-            assert.equal(res[0].foo, 3);
+            assert.equal(res[0].get("foo"), 3);
             assert.equal(res[1], 4);
             assert.equal(a.get(2), 3);
             assert.equal(typeOf(a.get(3)), "object");

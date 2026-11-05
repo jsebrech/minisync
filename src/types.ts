@@ -42,8 +42,8 @@ export interface State {
     u: Version;
     /** timestamp of last change (iso string) */
     t: Timestamp;
-    /** removed in version */
-    r?: Version;
+    /** for objects and arrays that were moved, their last move */
+    m?: Move;
     /** true if this is the state for an array */
     a?: boolean;
     /** for arrays, list of removed objects */
@@ -58,6 +58,9 @@ export interface State {
     /** for objects, the time and version each removed key was removed */
     rk?: KeyStates;
 }
+
+/** time of a move (decides between concurrent moves), and the version it was made in */
+export type Move = [Timestamp, Version];
 
 /** time and version of the last change, by object key */
 export interface KeyStates {
@@ -77,12 +80,21 @@ export interface DocumentState extends State {
 
 export interface ArrayRemovedObject {
     id: string; // object with this state object id
-    r: string; // was removed in this version
+    t: string; // the time it was put in the array, a later placement puts it back
 }
 
 export interface AnyWithState {
     [index: string]: unknown;
     _s: State;
+}
+
+/** Where an object or array is in a document */
+export interface Located {
+    data: AnyWithState;
+    /** null for the document */
+    parent: AnyWithState|null;
+    /** the key in the parent ("" in an array: a position changes, and isn't the same on all clients) */
+    key: string;
 }
 
 export interface ArrayWithState extends Array<unknown> {

@@ -2,7 +2,7 @@ import { isNewerVersion, nextVersion } from "./base64.ts";
 import {Document} from "./document.ts";
 import {
     type AnyValue, type AnyWithState, type ArrayRemovedObject, type ArrayWithState,
-    type ClientState, type KeyStates, type ObjectID, type State, type Timestamp, type Version,
+    type ClientState, type KeyStates, type Located, type Move, type ObjectID, type State, type Timestamp, type Version,
 } from "./types.ts";
 import { dateToString, latestTime, nextTime } from "./time-utils.ts";
 import * as uid from "./uid.ts";
@@ -39,21 +39,22 @@ export class Syncable {
      * @returns {Object|Array|Number|String|Boolean}
      */
     public getData(): AnyValue {
-        if (this.isRemoved()) return null;
         if (typeof this.data !== "object") return this.data;
         const result: Record<string, unknown> = {};
         for (const i in this.data) {
             if (Object.hasOwn(this.data, i) && (i !== "_s")) {
                 const v = makeSyncable(this.document, this.data[i]);
-                if (v instanceof Syncable) {
-                    if (v.isRemoved()) continue;
-                    result[i] = v.getData();
-                } else {
-                    result[i] = v;
-                }
+                result[i] = (v instanceof Syncable) ? v.getData() : v;
             }
         }
         return result;
+    }
+
+    /**
+     * Returns the data, so a Syncable converts to JSON as its data
+     */
+    public toJSON(): AnyValue {
+        return this.getData();
     }
 
     /**
@@ -71,9 +72,9 @@ export class Syncable {
      * - id: string,
      * - t: string, timestamp of last change
      * - u:string (last updated in version)
-     * - r: string (removed in version)
-     * - ri: array (for SyncableArray, [{id: string, r: string}]
-     *              = removed item id's and version they were removed)
+     * - m: [string, string] (for moved objects and arrays, the time and version of the last move)
+     * - ri: array (for SyncableArray, [{id: string, t: string}]
+     *              = removed item id's and the time they were put in the array when they were removed)
      * @returns {*}
      */
     public getState(): State {
@@ -141,7 +142,7 @@ export class Syncable {
                     const method = (this as unknown as Record<string, unknown>)[property];
                     // do we have a Syncable variation of that method? call that instead
                     if (typeof method === "function") {
-                        return (...args: unknown[]) => method.apply(this, args);
+                        return (...args: unknown[]) => toProxy(method.apply(this, args));
                     // otherwise, pretend it doesn't exist
                     } else {
                         return undefined;
@@ -170,7 +171,8 @@ export class Syncable {
                 throw new Error("defineProperty not supported on minisync objects");
             },
             deleteProperty: (target: AnyWithState, property: string) => {
-                return this.remove(property);
+                this.remove(property);
+                return true;
             }
         });
         proxyWrappers.set(this.proxy, this);
@@ -194,16 +196,32 @@ export class Syncable {
             key = key.split("[").slice(0, -1).join("[");
             return this.get(key).set(index, value);
         // bar, 2
-        } else if (key.length && !this.isRemoved()) {
+        } else if (key.length) {
             const time = nextTime(keyTime(this.data, key));
             this.updateState();
             if (stateOf(this.data[key])) this.document.invalidateIndex();
             // the inserted value is created in the new version
-            this.data[key] = prepareInsert(this.document, value);
+            this.data[key] = this.insertValue(value);
             this.setKeyTime(key, time);
             return true;
         }
         return false;
+    }
+
+    /**
+     * Prepare a value to be put in this object or array: an object or array that was removed from this document
+     * is moved here, other objects and arrays are copied (call this after updateState())
+     * @throws if an object would be moved inside of itself
+     */
+    protected insertValue(value: unknown): unknown {
+        const moved = toSyncable(value);
+        if ((moved?.document !== this.document) || this.document.getByID(moved.getID())) {
+            return prepareInsert(this.document, value);
+        }
+        if (contains(moved.data, this.data)) throw new Error("an object or array can't be put inside of itself");
+        moved.getState().m = [nextTime(placementTime(moved.getState())), this.document.getDocVersion()];
+        this.document.invalidateIndex();
+        return moved.data;
     }
 
     /**
@@ -232,10 +250,9 @@ export class Syncable {
     /**
      * Get a property from the data object
      * @param key dot-separated property path
-     * @param [ifRemoved] also return it if it was removed
      * @returns {Syncable|SyncableArray|any}
      */
-    public get(key: string|number, ifRemoved?: boolean): AnyValue {
+    public get(key: string|number): AnyValue {
         const keyParts = String(key).split(".");
         key = keyParts.shift() || '';
         // eslint-disable-next-line @typescript-eslint/no-this-alias -- walks down the path, starting here
@@ -261,43 +278,24 @@ export class Syncable {
         if (value && keyParts.length) {
             value = (value as Syncable).get(keyParts.join("."));
         }
-        // don't return removed values
-        if ((value instanceof Syncable) && value.isRemoved() && !ifRemoved) value = null;
         return value;
     }
 
     /**
-     * Remote this object or one of its child properties
-     * @param [key] the child property to remove, or none to remove this object
-     * @return true if the remove was successful
+     * Remove a property of this object
+     * @param key
+     * @return the removed value (a Syncable for an object or array, which is moved when it is put back in the document)
      */
-    public remove(key?: string): boolean {
-        if (!key) {
-            if (!this.isRemoved()) {
-                const state = this.getState();
-                state.r = this.document.nextDocVersion();
-                state.t = dateToString(new Date());
-                this.document.invalidateIndex();
-                return true;
-            }
-        } else if (Object.hasOwn(this.data, key)) {
-            // the time of the removal is kept, so it is passed on and wins over older changes of the key
-            const time = nextTime(keyTime(this.data, key));
-            this.updateState();
-            if (stateOf(this.data[key])) this.document.invalidateIndex();
-            delete this.data[key];
-            this.setKeyTime(key, time, true);
-            return true;
-        }
-        return false;
-    }
-
-    /**
-     * Returns the version at which this was removed, if any
-     * @returns {String|undefined}
-     */
-    public isRemoved(): string|undefined {
-        return (this.data && this.getState().r);
+    public remove(key: string): AnyValue {
+        if (!Object.hasOwn(this.data, key)) return undefined;
+        // the time of the removal is kept, so it is passed on and wins over older changes of the key
+        const time = nextTime(keyTime(this.data, key));
+        this.updateState();
+        const value = this.data[key];
+        if (stateOf(value)) this.document.invalidateIndex();
+        delete this.data[key];
+        this.setKeyTime(key, time, true);
+        return this.wrap(value);
     }
 
     /**
@@ -310,15 +308,17 @@ export class Syncable {
         version?: Version,
         resultSetter?: (result: AnyWithState, key: string, value: unknown) => void
     ): AnyWithState|null {
+        // an object that moved since that version is sent completely (a client that removed it can't recreate it otherwise)
+        if (movedSince(this.getState(), version)) version = undefined;
         // without a version this is a full snapshot, which includes everything,
         // also empty objects and objects that were never changed locally (version null after merging)
-        // if this object changed or was removed since that version, it must be passed on,
+        // if this object changed since that version, it must be passed on,
         // even if it has no values left (they were all removed)
-        let result = (!version || isNewerVersion(this.getVersion(), version) || isNewerVersion(this.isRemoved(), version))
+        let result = (!version || isNewerVersion(this.getVersion(), version))
             ? this.getChangesResultObject(version) : null;
         for (const key in this.data) {
             if (Object.hasOwn(this.data, key) && (key !== "_s")) {
-                let value = this.get(key, true);
+                let value = this.get(key);
                 if (value instanceof Syncable) {
                     value = value.getChangesSince(version);
                     if (value !== null) {
@@ -358,11 +358,9 @@ export class Syncable {
                 t: this.getTimeStamp()
             }
         };
-        if (this.isRemoved()) {
-            result._s.r = this.isRemoved();
-        }
         const state = this.getState();
         if (state.c) result._s.c = state.c;
+        if (state.m) result._s.m = state.m;
         const k = keyStatesSince(state.k, version);
         if (k) result._s.k = k;
         const rk = keyStatesSince(state.rk, version);
@@ -379,6 +377,12 @@ export class Syncable {
      */
     protected mergeChanges(changes: AnyWithState, changesSince: Version|null, clientState: ClientState): void {
         if (!changes?._s) return;
+        // an object that moved is sent completely, also the values that were sent before (a client that removed
+        // the object doesn't have them anymore), so it is merged as if nothing was received from the remote yet
+        if (movedSince(changes._s, changesSince)) {
+            changesSince = null;
+            clientState = { clientID: clientState.clientID };
+        }
         // the keys the remote sent, and the keys it removed
         const keys = new Set([...Object.keys(changes), ...Object.keys(changes._s.rk ?? {})]);
         keys.delete("_s");
@@ -389,29 +393,34 @@ export class Syncable {
             const remoteState = stateOf(remoteValue);
             const remoteTime = keyTime(changes, key)!;
             const localValue: unknown = this.data[key];
-            const localState = stateOf(localValue);
             const localTime = keyTime(this.data, key);
-            // the same object on both sides (set at the same time): merge the changes inside of it
-            if (localState && remoteState && (localState.id === remoteState.id)) {
-                const child: Syncable = this.get(key, true);
-                // removing is final: ignore remote changes to an object that was removed locally
-                if (!child.isRemoved()) child.mergeChanges(remoteValue as AnyWithState, changesSince, clientState);
+            const known = remoteState && this.mergeKnown(remoteValue, changesSince, clientState);
+            // in this place on both sides: it can be put back here by a move, which also changes the time of the key
+            if (known && (known.data === localValue)) {
+                (this.wrap(known.data) as Syncable).mergeMove(remoteState.m);
+                if (remoteTime > (localTime ?? "")) merged.push([key, remoteTime, false]);
                 continue;
             }
             // otherwise the newest change of the key wins, setting or removing it
             // (if they are just as new, a fixed choice between them is made)
             if ((localTime !== undefined) && ((remoteTime < localTime) ||
                 ((remoteTime === localTime) && (valueOrder(remoteValue) <= valueOrder(localValue))))) continue;
-            if (remoteValue === undefined) {
+            // the remote's change of the key wins, but if it put an object here that is in another place locally,
+            // and that place is newer, the object stays there. This key is then empty, which is recorded as a removal
+            // (the remote takes the object out of here when it merges the newer place)
+            const staysElsewhere = !!known && !this.movesHere(known, remoteState, key);
+            const shouldRemove = (remoteValue === undefined) || staysElsewhere;
+            if (shouldRemove) {
                 delete this.data[key];
             } else if (remoteState) {
-                // an object is only sent with its values if it changed since changesSince
-                if (changesSince && !isNewerVersion(remoteState.u, changesSince)) continue;
+                // an object that isn't known here is only sent with its values if it changed or moved since changesSince
+                if (!known && changesSince && !isNewerVersion(remoteState.u, changesSince) &&
+                    !movedSince(remoteState, changesSince)) continue;
                 this.data[key] = this.createFromRemote(remoteValue, changesSince, clientState);
             } else {
                 this.data[key] = remoteValue;
             }
-            merged.push([key, remoteTime, remoteValue === undefined]);
+            merged.push([key, remoteTime, shouldRemove]);
         }
         if (merged.length) {
             // pass on the merged changes to other clients, with the time of the newest change
@@ -419,14 +428,46 @@ export class Syncable {
             // the merged keys changed in the version they were merged in
             for (const [key, time, removed] of merged) this.setKeyTime(key, time, removed);
         }
-        // if the other was removed, remove it here also,
-        // even if the local value is newer
-        if (changes._s.r) this.remove();
     }
 
     /**
-     * Create a local object or array for a remote one (other values are returned as they are):
-     * the same object as the remote one, never changed locally (version null),
+     * If a remote value is an object or array that is known here, merge the changes inside of it, wherever it is
+     * @returns where it is, undefined if it isn't known here (or isn't an object or array)
+     */
+    protected mergeKnown(remoteValue: unknown, changesSince: Version|null, clientState: ClientState): Located|undefined {
+        const remoteState = stateOf(remoteValue);
+        const known = remoteState && this.document.locate(remoteState.id);
+        if (known) (this.wrap(known.data) as Syncable).mergeChanges(remoteValue as AnyWithState, changesSince, clientState);
+        return known;
+    }
+
+    /**
+     * Whether an object that is known in another place moves to a remote place in this object or array:
+     * the place it was put in last wins (if they are just as new, a fixed choice between them is made)
+     * @param known where it is
+     * @param remote its remote state
+     * @param key its remote key ("" in an array)
+     */
+    protected movesHere(known: Located, remote: State, key: string): boolean {
+        const time = placementTime(remote);
+        const placed = placementTime(known.data._s);
+        if (time !== placed) return time > placed;
+        return (this.getID() + key) < (known.parent!._s.id + known.key);
+    }
+
+    /**
+     * Take over a remote move of this object in the same place if it is newer
+     * (with a new local version, so this object is passed on to other clients completely)
+     */
+    protected mergeMove(move: Move|undefined): void {
+        const state = this.getState();
+        if (move && (move[0] > placementTime(state))) state.m = [move[0], this.document.nextDocVersion()];
+    }
+
+    /**
+     * Create a local object or array for a remote one (other values are returned as they are),
+     * or if it is known in another place, returns that object, which moves here (its changes are already merged).
+     * A created object is the same object as the remote one, never changed locally (version null),
      * with the remote values merged into it as if nothing was received from the remote before
      * (otherwise its values that didn't change since the last received version are not copied)
      * @param remoteValue The remote object, in the format of a changes object
@@ -437,9 +478,17 @@ export class Syncable {
     protected createFromRemote(remoteValue: unknown, changesSince: Version|null, clientState: ClientState): unknown {
         const remoteState = stateOf(remoteValue);
         if (!remoteState) return remoteValue;
+        const known = this.document.locate(remoteState.id);
+        if (known) {
+            this.document.addMoved(known, this);
+            // not mergeMove: a move here that is just as new is also passed on (clients diverge otherwise)
+            if (remoteState.m) known.data._s.m = [remoteState.m[0], this.document.nextDocVersion()];
+            return known.data;
+        }
         const created = ((remoteState.a) ? [] : {}) as { _s?: object };
         created._s = { id: remoteState.id, u: null, t: remoteState.t };
         const child = makeSyncable(this.document, created) as Syncable;
+        child.mergeMove(remoteState.m);
         child.mergeChanges(remoteValue as AnyWithState, changesSince, { clientID: clientState.clientID });
         // the new object must be passed on to other clients, so record its timestamp was the remote's timestamp
         child.adoptChange(remoteState.t);
@@ -523,6 +572,14 @@ function toSyncable(value: unknown): Syncable|undefined {
     return (value && (typeof value === "object")) ? proxyWrappers.get(value) : undefined;
 }
 
+/**
+ * Returns the proxy for a Syncable (also inside an array), other values as they are
+ */
+function toProxy(value: unknown): unknown {
+    if (value instanceof Syncable) return value.getProxy();
+    return Array.isArray(value) ? value.map(toProxy) : value;
+}
+
 function makeRaw(data: unknown): unknown {
     if (data instanceof Syncable) data = data.getData();
     return data;
@@ -567,7 +624,7 @@ export class SyncableArray extends Syncable {
             result = this.data.slice();
             result.forEach((value, i) => {
                 const v = makeSyncable(this.document, value);
-                if (v instanceof Syncable && !v.isRemoved()) {
+                if (v instanceof Syncable) {
                     result[i] = v.getData();
                 }
             });
@@ -637,6 +694,11 @@ export class SyncableArray extends Syncable {
          */
 
         if (changes && changes._s && Array.isArray(changes.v)) {
+            // an object that moved is sent completely (see Syncable.mergeChanges)
+            if (movedSince(changes._s, changesSince)) {
+                changesSince = null;
+                clientState = { clientID: clientState.clientID };
+            }
             // to detect whether merging changed this array
             const before = this.data.slice();
             const localTime = this.getTimeStamp();
@@ -659,39 +721,45 @@ export class SyncableArray extends Syncable {
                     (changes._s.t >= localTime)
                 ));
 
-            // remove items that were removed remotely
+            // the objects removed from the array, on both sides (the latest removal of each object)
             // (the removal of items that were never here must also be passed on to other clients that have them)
-            const remoteRemoved = new Set((changes._s.ri ?? []).map((removed: ArrayRemovedObject) => removed.id));
-            // ids we never saw before but were removed remotely (and need to be passed on to the peers)
-            const unknownRemovals = new Set(remoteRemoved);
-            for (const removed of this.getRemoved()) unknownRemovals.delete(removed.id);
-            if (remoteRemoved.size) {
-                const removedHere: unknown[] = [];
-                replaceValues(this.data, this.data.filter((value) => {
-                    const id = stateOf(value)?.id;
-                    if ((id === undefined) || !remoteRemoved.has(id)) return true;
-                    removedHere.push(value);
-                    unknownRemovals.delete(id);
-                    return false;
-                }));
-                if (removedHere.length) this.markRemoved(removedHere);
+            const removed = new Map(this.getRemoved().map((entry) => [entry.id, entry]));
+            const newRemovals = new Set<ObjectID>();
+            const mergeRemoved = (id: ObjectID, t: Timestamp): void => {
+                const entry = removed.get(id);
+                if (entry && (entry.t >= t)) return;
+                removed.set(id, { id, t });
+                newRemovals.add(id);
+            };
+            for (const { id, t } of changes._s.ri ?? []) mergeRemoved(id, t);
+
+            for (const remoteValue of changes.v) {
+                const remoteState = stateOf(remoteValue);
+                const known = remoteState && this.mergeKnown(remoteValue, changesSince, clientState);
+                if (!known) continue;
+                if (known.parent === this.data) {
+                    (this.wrap(known.data) as AnyValue).mergeMove(remoteState.m);
+                // the remote has an object here that is in another place locally, and that place is newer:
+                // the object stays there, which is recorded as a removal from this array
+                // (the remote takes the object out of here when it merges the newer place)
+                } else if (!this.movesHere(known, remoteState, "")) {
+                    mergeRemoved(remoteState.id, placementTime(remoteState));
+                }
             }
+
+            // an object isn't in the array if it wasn't put there after it was last removed
+            const isRemoved = (value: unknown): boolean => {
+                const state = stateOf(value);
+                const entry = state && removed.get(state.id);
+                return !!state && !!entry && (placementTime(state) <= entry.t);
+            };
+            replaceValues(this.data, this.data.filter((value) => !isRemoved(value)));
 
             // the local objects by id
             const localObjects = new Map<ObjectID, unknown>();
             for (const value of this.data) {
                 const state = stateOf(value);
                 if (state) localObjects.set(state.id, value);
-            }
-
-            // synchronize all value objects present in both local and remote
-            for (const remoteValue of changes.v) {
-                const remoteState = stateOf(remoteValue);
-                const localValue = remoteState && localObjects.get(remoteState.id);
-                if (localValue) {
-                    const child: AnyValue = this.wrap(localValue);
-                    child.mergeChanges(remoteValue, changesSince, clientState);
-                }
             }
 
             // merge reorderings
@@ -707,7 +775,7 @@ export class SyncableArray extends Syncable {
                         intervals.push({ after: lastID, before: remoteState.id, values: interval });
                         interval = [];
                         lastID = remoteState.id;
-                    } else {
+                    } else if (!isRemoved(remoteValue)) {
                         // primitive value or object not occurring in both, remember for next step
                         interval.push(remoteValue);
                     }
@@ -730,14 +798,13 @@ export class SyncableArray extends Syncable {
 
                 // put the objects that exist on both sides in the remote order,
                 // with each interval between them merged with the corresponding local range
-                const removedIDs = new Set(this.getRemoved().map((removed) => removed.id));
                 const merged: unknown[] = [];
                 for (const interval of intervals) {
                     const local = ranges.get(interval.after)!;
                     const values = otherIsNewer
-                        ? this.mergeInterval(interval, local, removedIDs, clientState)
+                        ? this.mergeInterval(interval, local, clientState)
                         // the local values win, but objects added remotely are kept, like local objects are kept above
-                        : this.addRemoteObjects(interval, local, removedIDs, clientState);
+                        : this.addRemoteObjects(interval, local, clientState);
                     for (const value of values) merged.push(value);
                     if (interval.before !== null) merged.push(localObjects.get(interval.before));
                 }
@@ -746,17 +813,13 @@ export class SyncableArray extends Syncable {
 
             // pass on the merged array to other clients, with the time of the change that won
             // (also a newer remote change that didn't change the values here, so its time is passed on)
-            if (unknownRemovals.size || (before.length !== this.data.length) ||
+            if (newRemovals.size || (before.length !== this.data.length) ||
                 before.some((value, i) => value !== this.data[i]) || (otherIsNewer && (changes._s.t > localTime))) {
                 this.adoptChange(otherIsNewer ? changes._s.t : localTime);
             }
-            if (unknownRemovals.size) {
-                const state = this.getState();
-                if (!Array.isArray(state.ri)) state.ri = [];
-                for (const id of unknownRemovals) state.ri.push({id, r: state.u});
+            if (newRemovals.size) {
+                this.getState().ri = [...removed.values()];
             }
-            // if the other was removed, remove it here also, even if the local value is newer
-            if (changes._s.r) this.remove();
         }
     }
 
@@ -764,17 +827,14 @@ export class SyncableArray extends Syncable {
      * Merge a remote interval (= array of values) with the corresponding local range, when the remote values win
      * @param interval A range between two syncable objects, null as id to specify array start/end
      * @param local The local values in the range
-     * @param removedIDs The ids of the objects removed locally (removing is final, they are not added again)
      * @param clientState Client state for the client we're synchronizing from
      * @returns The merged values: the remote values, followed by the local objects and arrays (but not primitives)
      */
     public mergeInterval(
-        interval: ValueInterval, local: unknown[], removedIDs: Set<ObjectID>, clientState: ClientState
+        interval: ValueInterval, local: unknown[], clientState: ClientState
     ): unknown[] {
-        // take the entire remote range of values, except objects removed locally,
-        // with objects and arrays created locally from the wire format (complete, the array changed remotely)
+        // take the entire remote range of values, with objects and arrays created locally from the wire format (complete, the array changed remotely)
         const values: unknown[] = interval.values
-            .filter((value) => !removedIDs.has(stateOf(value)?.id as ObjectID))
             .map((value) => this.createFromRemote(value, null, clientState));
         // add all local value objects and arrays, but not primitives
         for (const value of local) {
@@ -789,18 +849,14 @@ export class SyncableArray extends Syncable {
      * the same place where mergeInterval() keeps the local objects when the remote values win
      * @param interval A range between two syncable objects, null as id to specify array start/end
      * @param local The local values in the range
-     * @param removedIDs The ids of the objects removed locally (removing is final, they are not added again)
      * @param clientState Client state for the client we're synchronizing from
      * @returns The merged values
      */
     public addRemoteObjects(
-        interval: ValueInterval, local: unknown[], removedIDs: Set<ObjectID>, clientState: ClientState
+        interval: ValueInterval, local: unknown[], clientState: ClientState
     ): unknown[] {
         const added: unknown[] = interval.values
-            .filter((value) => {
-                const state = stateOf(value);
-                return state && !removedIDs.has(state.id);
-            })
+            .filter((value) => stateOf(value))
             .map((value) => this.createFromRemote(value, null, clientState));
         return [...local, ...added];
     }
@@ -808,30 +864,20 @@ export class SyncableArray extends Syncable {
     /**
      * Remove the item / object at the specified index
      * @param index
-     * @result {*} The removed value
+     * @result {*} The removed value (a Syncable for an object or array, which is moved when it is put back in the document)
      */
     public removeAt(index: number): AnyValue {
         const [value] = this.data.splice(index, 1);
-        const result = makeRaw(makeSyncable(this.document, value));
-        this.markRemoved([value]);
-        return result;
-    }
-
-    /**
-     * Record the removal of values that were taken out of the array: the array changed,
-     * and the objects among them are removed, which is passed on to other clients
-     * @param values
-     */
-    private markRemoved(values: unknown[]): void {
-        const state: State = this.updateState();
-        for (const value of values) {
-            const item = makeSyncable(this.document, value);
-            if (item instanceof Syncable) {
-                item.remove();
-                if (!Array.isArray(state.ri)) state.ri = [];
-                state.ri.push({id: item.getID(), r: state.u});
-            }
+        const arrayState = this.updateState();
+        const state = stateOf(value);
+        if (state) {
+            // only the placement that was seen is removed, a later one puts it back
+            const entry = (arrayState.ri ??= []).find((removed) => removed.id === state.id);
+            if (entry) entry.t = placementTime(state);
+            else arrayState.ri.push({ id: state.id, t: placementTime(state) });
+            this.document.invalidateIndex();
         }
+        return this.wrap(value);
     }
 
     /**
@@ -891,16 +937,12 @@ export class SyncableArray extends Syncable {
     }
 
     public pop(): AnyValue {
-        const item = this.data.slice().pop();
-        const index: number = this.lastIndexOf(item);
-        this.removeAt(index);
-        if (stateOf(item)) delete (item as Partial<AnyWithState>)._s;
-        return item;
+        return this.data.length ? this.removeAt(this.data.length - 1) : undefined;
     }
 
     public push(...items: unknown[]): number {
         this.updateState();
-        return this.data.push(...items.map((item) => prepareInsert(this.document, item)));
+        return this.data.push(...items.map((item) => this.insertValue(item)));
     }
 
     public reverse(): this {
@@ -910,10 +952,7 @@ export class SyncableArray extends Syncable {
     }
 
     public shift(): AnyValue {
-        if (!this.data || !this.data.length) return null;
-        const v = makeRaw(this.get("0"));
-        this.removeAt(0);
-        return v;
+        return this.data.length ? this.removeAt(0) : undefined;
     }
 
     /**
@@ -944,9 +983,9 @@ export class SyncableArray extends Syncable {
         return this.data.slice(begin, end);
     }
 
-    public unshift(element: unknown): number {
+    public unshift(...items: unknown[]): number {
         this.updateState();
-        return this.data.unshift(prepareInsert(this.document, element));
+        return this.data.unshift(...items.map((item) => this.insertValue(item)));
     }
 
     /**
@@ -1140,12 +1179,35 @@ export function initState(document: Document, value: unknown, created?: boolean)
 
 /**
  * An arbitrary but fixed order of the values of a key (undefined is removed), to choose between changes that are just as new
- * (removing comes first, so setting a key again in the second it was removed wins)
+ * (removing comes last, so it wins from the value it removes: an object that stays in another place is removed from a key at the time it was put there)
  */
 function valueOrder(value: unknown): string {
-    if (value === undefined) return "";
+    if (value === undefined) return "z";
     const state = stateOf(value);
     return state ? "o" + state.id : "v" + JSON.stringify(value);
+}
+
+/**
+ * Returns the time an object or array was put in its place ("" if it stayed where it was created)
+ */
+function placementTime(state: State): Timestamp {
+    return state.m?.[0] ?? "";
+}
+
+/**
+ * Whether an object or array moved since a version
+ */
+function movedSince(state: State, version: Version|null|undefined): boolean {
+    return isNewerVersion(state.m?.[1], version ?? undefined);
+}
+
+/**
+ * Whether an object or array contains another one (or is that one)
+ */
+function contains(data: AnyWithState, other: unknown): boolean {
+    if (data === other) return true;
+    return Object.entries(data).some(([key, value]) =>
+        (key !== "_s") && stateOf(value) && contains(value as AnyWithState, other));
 }
 
 /**
