@@ -1586,13 +1586,32 @@ describe("peer to peer", () => {
             assert.notEqual(doc.get("b[1]").getID(), id);
         });
 
-        it("should give the sort callback objects as proxies, for both ways of sorting", () => {
+        it("should give the sort callback Syncables, or proxies when sorting a proxy", () => {
             const doc = minisync.from({a: [{x: 2}, {x: 1}]});
-            const byX = (a: AnyValue, b: AnyValue) => a.x - b.x;
-            assert.equal(doc.getProxy().a.sort(byX), doc.getProxy().a);
+            assert.equal(doc.getProxy().a.sort((a: AnyValue, b: AnyValue) => a.x - b.x), doc.getProxy().a);
             assert.deepEqual(doc.getData(), {a: [{x: 1}, {x: 2}]});
-            doc.get("a").sort((a: AnyValue, b: AnyValue) => b.x - a.x);
+            doc.get("a").sort((a: AnyValue, b: AnyValue) => b.get("x") - a.get("x"));
             assert.deepEqual(doc.getData(), {a: [{x: 2}, {x: 1}]});
+        });
+
+        it("should give the callbacks of the array methods Syncables, so writes in them are kept", () => {
+            const doc = minisync.from({a: [{x: 1}, {x: 2}]});
+            const a = doc.get("a");
+            const write = (key: string) => (v: AnyValue) => { v.set(key, v.get("x")); };
+            a.forEach(write("f"));
+            a.map(write("m"));
+            a.some(write("s"));
+            a.every((v: AnyValue) => { write("e")(v); return true; });
+            a.reduce((_: unknown, v: AnyValue) => write("r")(v), null);
+            a.reduceRight((_: unknown, v: AnyValue) => write("l")(v), null);
+            assert.deepEqual(doc.getData(), {a: [1, 2].map((x) => ({x, f: x, m: x, s: x, e: x, r: x, l: x}))});
+            assert.deepEqual(minisync.from(JSON.parse(JSON.stringify(doc.getChanges()))).getData(), doc.getData());
+        });
+
+        it("should reduce without an initial value like a plain array", () => {
+            const a = minisync.from({a: [1, 2, 3]}).get("a");
+            assert.equal(a.reduce((x: number, y: number) => x + y), 6);
+            assert.equal(a.reduceRight((x: number|string, y: number) => `${x}${y}`), "321");
         });
 
         it("should not show or change the state", () => {

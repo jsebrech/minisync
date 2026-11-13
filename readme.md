@@ -103,7 +103,8 @@ Client ID's can be auto-generated. Just call `getClientID()` to obtain the curre
 Supported API's:
 - `set(path, value)` can be used to set any object's property, or specific entries in an array.
 - `get(arraypath)` returns an object with the array methods that change an array (`push()`, `pop()`, `shift()`,
-  `unshift()`, `splice()`, `reverse()`, `sort()`) and a few that read it. `getProxy()` gives the complete array API.
+  `unshift()`, `splice()`, `reverse()`, `sort()`) and a few that read it. Their callbacks get objects and arrays
+  in the same form, with get() and set(). `getProxy()` gives the complete array API.
 - `get(objectpath)` returns an object that supports the get() and set() API's. 
 Only properties set through these methods are synchronized.
 - Objects and arrays are copied when they are put in a document (by `from()`, `set()`, `push()`, ...),

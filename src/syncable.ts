@@ -138,9 +138,10 @@ export class Syncable {
             get: (target: AnyWithState, property: string|symbol) => {
                 if (property === "_s") return undefined;
                 if (Object.hasOwn(target, property)) return toProxy(this.wrap(Reflect.get(target, property)));
-                // the array methods that change the array are tracked here
+                // the array methods that change the array are tracked here, a callback (of sort) gets proxies
                 if (Array.isArray(target) && TRACKED_ARRAY_METHODS.has(property)) {
-                    return (...args: unknown[]) => toProxy((this as AnyValue)[property](...args));
+                    return (...args: unknown[]) => toProxy((this as AnyValue)[property](...args.map((arg) => (typeof arg === "function")
+                        ? (...values: unknown[]) => arg(...values.map(toProxy)) : arg)));
                 }
                 // all other methods are the native ones, they read and write through this proxy like on a plain value
                 return Reflect.get(target, property);
@@ -874,10 +875,13 @@ export class SyncableArray extends Syncable {
         return this.data.length;
     }
 
+    /** The values, with objects and arrays as Syncables: what the callbacks of the methods that read the array get */
+    private toArray(): AnyValue[] {
+        return this.data.map((value) => this.wrap(value));
+    }
+
     public forEach(callback: (value: AnyValue, index: number, array: AnyValue[]) => void, thisArg?: unknown): void {
-        this.data.forEach((value: unknown, index: number, arr: unknown[]): void => {
-            callback.call(thisArg, makeSyncable(this.document, value), index, arr);
-        }, this);
+        this.toArray().forEach(callback, thisArg);
     }
 
     /**
@@ -968,7 +972,7 @@ export class SyncableArray extends Syncable {
      *        If thisArg is omitted, undefined is used as the this value.
      */
     public some(callbackfn: (value: AnyValue, index: number, array: AnyValue[]) => unknown, thisArg?: unknown): boolean {
-        return this.getData().some(callbackfn, thisArg);
+        return this.toArray().some(callbackfn, thisArg);
     }
 
     /**
@@ -980,8 +984,8 @@ export class SyncableArray extends Syncable {
      * @param initialValue If initialValue is specified, it is used as the initial value to start the accumulation.
      * The first call to the callbackfn function provides this value as an argument instead of an array value.
      */
-    public reduceRight(callbackfn: ReduceCallback, initialValue?: AnyValue): AnyValue {
-        return this.getData().reduceRight(callbackfn, initialValue);
+    public reduceRight(callbackfn: ReduceCallback, ...initialValue: [AnyValue?]): AnyValue {
+        return this.toArray().reduceRight(callbackfn, ...initialValue);
     }
 
     /**
@@ -993,8 +997,8 @@ export class SyncableArray extends Syncable {
      * @param initialValue If initialValue is specified, it is used as the initial value to start the accumulation.
      * The first call to the callbackfn function provides this value as an argument instead of an array value.
      */
-    public reduce(callbackfn: ReduceCallback, initialValue?: AnyValue): AnyValue {
-        return this.getData().reduce(callbackfn, initialValue);
+    public reduce(callbackfn: ReduceCallback, ...initialValue: [AnyValue?]): AnyValue {
+        return this.toArray().reduce(callbackfn, ...initialValue);
     }
 
     /**
@@ -1006,7 +1010,7 @@ export class SyncableArray extends Syncable {
      * If thisArg is omitted, undefined is used as the this value.
      */
     public map<U>(callbackfn: (value: AnyValue, index: number, array: AnyValue[]) => U, thisArg?: unknown): U[] {
-        return this.getData().map(callbackfn, thisArg);
+        return this.toArray().map(callbackfn, thisArg);
     }
 
     /**
@@ -1027,7 +1031,7 @@ export class SyncableArray extends Syncable {
      * If thisArg is omitted, undefined is used as the this value.
      */
     public every(callbackfn: (value: AnyValue, index: number, array: AnyValue[]) => unknown, thisArg?: unknown): boolean {
-        return this.getData().every(callbackfn, thisArg);
+        return this.toArray().every(callbackfn, thisArg);
     }
 
     /**
@@ -1040,10 +1044,10 @@ export class SyncableArray extends Syncable {
 
     /**
      * Sorts the elements of an array in place and returns the array
-     * @param comparefn Optional compare function, gets proxies of objects and arrays
+     * @param comparefn Optional compare function, gets objects and arrays as Syncables (as proxies when sorting a proxy)
      */
     public sort(comparefn?: (a: AnyValue, b: AnyValue) => number): this {
-        this.data.sort(comparefn && ((a, b) => comparefn(toProxy(this.wrap(a)), toProxy(this.wrap(b)))));
+        this.data.sort(comparefn && ((a, b) => comparefn(this.wrap(a), this.wrap(b))));
         this.updateState();
         return this;
     }
