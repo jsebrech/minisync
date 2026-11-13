@@ -102,7 +102,8 @@ Client ID's can be auto-generated. Just call `getClientID()` to obtain the curre
 
 Supported API's:
 - `set(path, value)` can be used to set any object's property, or specific entries in an array.
-- `get(arraypath)` returns an object that provides the complete array API
+- `get(arraypath)` returns an object with the array methods that change an array (`push()`, `pop()`, `shift()`,
+  `unshift()`, `splice()`, `reverse()`, `sort()`) and a few that read it. `getProxy()` gives the complete array API.
 - `get(objectpath)` returns an object that supports the get() and set() API's. 
 Only properties set through these methods are synchronized.
 - Objects and arrays are copied when they are put in a document (by `from()`, `set()`, `push()`, ...),
@@ -125,8 +126,16 @@ Only properties set through these methods are synchronized.
 - `getByID(id)` on the document returns the object or array with that id (from `getID()`), or null if it isn't in
   the document (anymore).
 - `getProxy()` returns a proxy that can be used like the plain object. The same object always returns the same
-  object or proxy, so they can be compared, e.g. `list.indexOf(list[2])`.
-- minisync only supports JSON data, you cannot set properties on arrays.
+  object or proxy, so they can be compared, e.g. `list.indexOf(list[2])`. All array methods and iteration work,
+  and what they give back is also tracked:
+  ```js
+  const rows = doc.getProxy().rows;
+  rows.find((row) => row.id === id).text = "changed";
+  for (const row of rows) row.done = true;
+  rows.length = 2; // passed on to other clients, like fill(), copyWithin(), and all other changes
+  ```
+- minisync only supports JSON data: setting a property on an array throws an error, and an array has no holes
+  (`delete rows[0]`, or making an array longer, puts `null` in those positions).
 
 Storage
 -------
@@ -181,7 +190,7 @@ Also:
   (getProxy() can be used to get a proxy object for the internal data object)
 - Only an object can be synchronized, but the object can have arbitrary nested properties, including arrays.
 - Conflicting changes are resolved by "latest change wins" rule.
-- Synchronizes values of objects per key, and arrays as a whole (see below for details).
+- Synchronizes values of objects per key, and the order of arrays as a whole (see below for details).
 - When the same object is moved concurrently, the latest move wins. A removal wins over concurrent changes
   of the removed object, but not over a concurrent move of it, whatever their times.
 - When concurrent moves put objects inside of each other, one or both of those moves are undone
@@ -291,6 +300,11 @@ changes objects in another format version are rejected.
 For objects, the state records per key the time and version it was last set or removed (`k` and `rk`),
 so a changes object only contains the keys that changed since the version it reports changes from,
 and conflicting changes of a key are resolved by the time of the change.
+
+For arrays, the whole order is sent if the array changed since the version a changes object reports changes from:
+all of its values, with the objects and arrays that didn't change as only their id. If the array itself didn't change,
+only the objects and arrays that changed inside of it are sent. A large list whose order changes often is
+therefore cheaper as a map of objects with an order key, which only sends the rows that changed.
 
 Arrays record the objects removed from them, with the time they were put in the array (`ri`):
 an object is only put back in an array by a later move.

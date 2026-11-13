@@ -42,12 +42,13 @@ function deltaAfter(doc: Document, edit: (doc: Document) => void): unknown {
     // bring the peer in sync both ways, so deltas only contain the edits
     doc.applyChanges(json(peer.getChangesForClient(doc.getClientID())));
     report("array: full snapshot", `${size(doc.getChanges())} bytes`);
-    report("array: delta after editing 1 row", `${size(deltaAfter(doc, (d) => d.get("rows[5]").set("text", "x")))} bytes`);
+    report("array: delta after editing 1 row", `${size(deltaAfter(doc, (d) => d.get(`rows[${rows - 1}]`).set("text", "x")))} bytes`);
     report("array: delta after inserting 1 row",
         `${size(deltaAfter(doc, (d) => d.get("rows").splice(10, 0, { text: "new", level: 2, done: false })))} bytes`);
     const changes = json(doc.getChangesForClient(peer.getClientID()));
     const [, ms] = time(() => peer.applyChanges(changes));
     report("array: merge into peer", `${ms.toFixed(0)} ms`);
+    report("array: echo of that merge", `${size(peer.getChangesForClient(doc.getClientID()))} bytes`);
 }
 
 // map of rows keyed by id

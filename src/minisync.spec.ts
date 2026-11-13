@@ -352,7 +352,7 @@ describe("core", () => {
 
         it("should implement sort", () => {
             const a: SyncableArray = minisync.from({v: [1, {v: 2}, -1]}).get("v");
-            let sorted = a.sort();
+            let sorted = a.sort().getData();
             assert.equal(sorted[0], -1);
             assert.equal(sorted[1], 1);
             assert.equal(typeOf(sorted[2]), "object");
@@ -362,7 +362,7 @@ describe("core", () => {
                 if (String(first) < String(second)) return 1;
                 if (String(first) > String(second)) return -1;
                 return 0;
-            });
+            }).getData();
             assert.equal(typeOf(sorted[0]), "object");
             assert.equal(sorted[1], 1);
             assert.equal(sorted[2], -1);

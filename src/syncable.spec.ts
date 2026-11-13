@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import * as minisync from "./minisync.ts";
 import type { Document } from "./document.ts";
+import type { AnyValue } from "./types.ts";
 import { compareObjects, getData, setClientID, typeOf } from "./test-utils.ts";
 
 import { SyncableArray } from "./syncable.ts";
@@ -187,6 +188,136 @@ describe("peer to peer", () => {
             }
             const send = (from: ReturnType<typeof minisync.from>, to: ReturnType<typeof minisync.from>) =>
                 to.applyChanges(json(from.getChangesForClient(to.getClientID())));
+
+            describe("arrays", () => {
+                const rows = () => [{o: 0, f: {x: 0}}, 1, {o: 2}, [3, {o: 3}], {o: 4}];
+                const stub = (doc: ReturnType<typeof minisync.from>, path: string) => ({_s: {id: doc.get(path).getID()}});
+
+                it("should send only the id of objects and arrays that didn't change in an array that did", () => {
+                    const [c1, c2] = synced({a: rows()});
+                    c1.get("a").push(5);
+                    const changes = json(c1.getChangesForClient(c2.getClientID())).changes.a;
+                    assert.deepEqual(changes.v,
+                        [stub(c1, "a[0]"), 1, stub(c1, "a[2]"), stub(c1, "a[3]"), stub(c1, "a[4]"), 5]);
+                    send(c1, c2);
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should send the changed objects of an array that changed", () => {
+                    const [c1, c2] = synced({a: rows()});
+                    c1.get("a").push(5);
+                    c1.set("a[2].o", 9);
+                    c1.get("a[0]").get("f").set("x", 9);
+                    const {v} = json(c1.getChangesForClient(c2.getClientID())).changes.a;
+                    assert.equal(v[2].o, 9);
+                    assert.equal(v[0].f.x, 9);
+                    assert.deepEqual(v[4], stub(c1, "a[4]"));
+                    send(c1, c2);
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should send only the changed objects of an array that didn't change", () => {
+                    const [c1, c2] = synced({a: rows()});
+                    c1.set("a[4].o", 9);
+                    const {v} = json(c1.getChangesForClient(c2.getClientID())).changes.a;
+                    assert.equal(v.length, 1);
+                    assert.equal(v[0].o, 9);
+                    send(c1, c2);
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should keep concurrent changes of objects that were sent as a stub", () => {
+                    const [c1, c2] = synced({a: rows()});
+                    c1.get("a").unshift({o: "new"});
+                    c2.set("a[2].o", "edit");
+                    send(c1, c2);
+                    send(c2, c1);
+                    assert.deepEqual(c1.getData(), {a: [{o: "new"}, {o: 0, f: {x: 0}}, 1, {o: "edit"}, [3, {o: 3}], {o: 4}]});
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should reorder by stubs", () => {
+                    const [c1, c2] = synced({a: rows()});
+                    c1.get("a").reverse();
+                    assert.ok(!json(c1.getChangesForClient(c2.getClientID())).changes.a.v.some((v: AnyValue) => v?.o !== undefined));
+                    send(c1, c2);
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should keep an object removed by a client that gets a stub of it", () => {
+                    const [c1, c2] = synced({a: rows()});
+                    c2.get("a").splice(0, 1);
+                    c1.get("a").push(5);
+                    send(c1, c2);
+                    send(c2, c1);
+                    assert.equal(c2.getData().a.length, 5);
+                    assert.deepEqual(c1.getData(), c2.getData());
+                });
+
+                it("should send a moved object completely, next to stubs of the others", () => {
+                    const [c1, c2] = synced({a: rows(), b: []});
+                    // the client that removed the object can recreate it
+                    c2.get("a").splice(0, 1);
+                    c1.get("b").push(c1.get("a").shift());
+                    c1.get("a").push(5);
+                    const {changes} = json(c1.getChangesForClient(c2.getClientID()));
+                    assert.equal(changes.b.v[0].f.x, 0);
+                    assert.deepEqual(changes.a.v[1], stub(c1, "a[1]"));
+                    send(c1, c2);
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should move an object that the remote only sent a stub of", () => {
+                    const [c1, c2] = synced({a: [{o: 1}, {o: 2}], b: [{o: 3}]});
+                    // c1 moves it, and passes on the move, then c2 sends a stub of it from the old place
+                    c1.get("b").push(c1.get("a").shift());
+                    c2.get("a").push(5);
+                    send(c2, c1);
+                    send(c1, c2);
+                    assert.deepEqual(c1.getData(), {a: [{o: 2}, 5], b: [{o: 3}, {o: 1}]});
+                    assert.deepEqual(c2.getData(), c1.getData());
+                });
+
+                it("should not create an object from a stub", () => {
+                    const [c1, c2] = synced({a: [{o: 1}]});
+                    // a client goes back to an older saved state, after it let others know it received the changes
+                    const saved = json(c2.getChanges());
+                    c1.get("a").push({o: 2});
+                    send(c1, c2);
+                    send(c2, c1);
+                    c1.get("a").push(3);
+                    const restored = minisync.restore(saved);
+                    send(c1, restored);
+                    assert.deepEqual(restored.getData(), {a: [{o: 1}, 3]});
+                });
+
+                it("should not create an object from a stub inside of a changed object", () => {
+                    const [c1, c2] = synced({a: [{o: 1}]});
+                    const saved = json(c2.getChanges());
+                    c1.get("a").push({o: 2, l: [{x: 1}]});
+                    send(c1, c2);
+                    send(c2, c1);
+                    c1.get("a").push(3);
+                    c1.get("a[1]").set("o", 4);
+                    c1.get("a[1].l").push(5);
+                    const restored = minisync.restore(saved);
+                    send(c1, restored);
+                    assert.deepEqual(restored.getData(), {a: [{o: 1}, {o: 4, l: [5]}, 3]});
+                });
+
+                it("should send a moved array completely", () => {
+                    const [c1, c2] = synced({a: [[{x: 1}, 2], 3], b: {}});
+                    c2.get("a").splice(0, 1);
+                    c1.get("b").set("k", c1.get("a").shift());
+                    send(c1, c2);
+                    assert.deepEqual(c2.getData(), {a: [3], b: {k: [{x: 1}, 2]}});
+                });
+
+                it("should restore an array from a full snapshot in order", () => {
+                    const [c1] = synced({a: rows()});
+                    assert.deepEqual(minisync.restore(json(c1.getChanges())).getData(), c1.getData());
+                });
+            });
 
             it("should pass on the removal of an object", () => {
                 const [c1, c2] = synced({o: {x: 1}, p: {y: 1}});
@@ -785,43 +916,30 @@ describe("peer to peer", () => {
                 compareObjects(getData(c1), getData(c2));
             });
 
-            it("should merge intervals", () => {
-                const a = minisync.from({a: [{foo: "bar"}, "test", {foo: "baz"}]}).get("a");
-                const id1 = a.get(0).getID();
-                const id2 = a.get(2).getID();
-                const merged = a.mergeInterval(
-                    {after: id1, before: id2, values: ["test2", "test3"]}, ["test"], {clientID: "x"});
-                assert.deepEqual(merged, ["test2", "test3"]);
-            });
-
-            it("should extract intervals", () => {
+            it("should merge the values between objects", () => {
                 const c1 = minisync.from({a: [{o: 1}, {o: 2}, {o: 3}]});
                 const c2 = minisync.from(c1.getChanges());
                 c1.get("a").splice(2, 0, 3, 4);
                 c1.get("a").splice(1, 0, 1, 2);
                 c1.get("a").push(5);
-                // c1 = {a: [{o:1},1,2,{o:2},3,4,{o:3},5]}
-                // empty intervals are also merged (to remove values that were removed remotely)
-                const expectedIntervals = [
-                    {after: null, before: c2.get("a[0]").getID(), values: []},
-                    {after: c2.get("a[0]").getID(), before: c2.get("a[1]").getID(), values: [1, 2]},
-                    {after: c2.get("a[1]").getID(), before: c2.get("a[2]").getID(), values: [3, 4]},
-                    {after: c2.get("a[2]").getID(), before: null, values: [5]}
-                ];
-                let expectedIntervalIndex = 0;
-                const mergeInterval = mock.method(SyncableArray.prototype, "mergeInterval",
-                    (interval: Record<string, unknown>) => {
-                        const expectedInterval = expectedIntervals[expectedIntervalIndex++];
-                        compareObjects(interval, expectedInterval);
-                        return [];
-                    }
-                );
-                try {
-                    c2.applyChanges(c1.getChanges());
-                    assert.equal(expectedIntervalIndex, 4);
-                } finally {
-                    mergeInterval.mock.restore();
-                }
+                c2.applyChanges(c1.getChanges());
+                assert.deepEqual(c2.getData(), {a: [{o: 1}, 1, 2, {o: 2}, 3, 4, {o: 3}, 5]});
+            });
+
+            it("should replace the values between objects with the remote values", () => {
+                const c1 = minisync.from({a: [{o: 1}, "test", {o: 2}]});
+                const c2 = minisync.from(c1.getChanges());
+                c1.get("a").splice(1, 1, "test2", "test3");
+                c2.applyChanges(c1.getChanges());
+                assert.deepEqual(c2.getData(), {a: [{o: 1}, "test2", "test3", {o: 2}]});
+            });
+
+            it("should remove values between objects that were removed remotely", () => {
+                const c1 = minisync.from({a: [{o: 1}, "test", {o: 2}]});
+                const c2 = minisync.from(c1.getChanges());
+                c1.get("a").splice(1, 1);
+                c2.applyChanges(c1.getChanges());
+                assert.deepEqual(c2.getData(), {a: [{o: 1}, {o: 2}]});
             });
 
             it("should synchronize primitive values", () => {
@@ -1300,6 +1418,216 @@ describe("peer to peer", () => {
             p.a.push(p.a[0]);
             p.a[1].x = 2;
             assert.deepEqual(doc.getData(), {a: [{x: 1}, {x: 2}]});
+        });
+
+        describe("should behave like the plain value", () => {
+            const json = (o: unknown) => (o === undefined) ? o : JSON.parse(JSON.stringify(o));
+            const plain = () => [3, {o: 1}, "x", [1, 2], {o: 2}, null];
+            const hasO = (value: AnyValue) => value?.o !== undefined;
+            const hasOwnProperty = "hasOwnProperty";
+
+            const reads: Record<string, (a: AnyValue) => unknown> = {
+                "at": (a) => [a.at(1), a.at(-2), a.at(9)],
+                "concat": (a) => a.concat([7], 8),
+                "entries": (a) => [...a.entries()],
+                "every": (a) => [a.every(hasO), a.every((v: AnyValue) => v !== 7)],
+                "filter": (a) => a.filter(hasO),
+                "find": (a) => a.find(hasO),
+                "findIndex": (a) => a.findIndex(hasO),
+                "findLast": (a) => a.findLast(hasO),
+                "findLastIndex": (a) => a.findLastIndex(hasO),
+                "flat": (a) => a.flat(),
+                "flatMap": (a) => a.flatMap((v: AnyValue) => [v, 1]),
+                "forEach": (a) => { const seen: unknown[] = []; a.forEach((v: AnyValue, i: number) => seen.push(i, v)); return seen; },
+                "includes": (a) => [a.includes("x"), a.includes(null), a.includes(a[1]), a.includes({o: 1}), a.includes(7)],
+                "indexOf": (a) => [a.indexOf("x"), a.indexOf(a[4]), a.indexOf(a[1], 2), a.indexOf(7)],
+                "join": (a) => a.join("-"),
+                "keys": (a) => [...a.keys()],
+                "lastIndexOf": (a) => [a.lastIndexOf("x"), a.lastIndexOf(a[4]), a.lastIndexOf(a[4], 1)],
+                "map": (a) => a.map((v: AnyValue) => [v]),
+                "reduce": (a) => a.reduce((sum: unknown[], v: AnyValue) => [v, ...sum], []),
+                "reduceRight": (a) => a.reduceRight((sum: unknown[], v: AnyValue) => [v, ...sum], []),
+                "slice": (a) => [a.slice(), a.slice(1), a.slice(1, 3), a.slice(-2)],
+                "some": (a) => [a.some(hasO), a.some((v: AnyValue) => v === 7)],
+                "toReversed": (a) => a.toReversed(),
+                "toSorted": (a) => a.toSorted(),
+                "toSpliced": (a) => a.toSpliced(1, 2, 7),
+                "toString()": (a) => a.toString(),
+                "values": (a) => [...a.values()],
+                "with": (a) => a.with(1, 7),
+                "for..of": (a) => { const seen: unknown[] = []; for (const v of a) seen.push(v); return seen; },
+                "spread": (a) => [...a],
+                "Array.from": (a) => Array.from(a),
+                "Array.isArray": (a) => Array.isArray(a),
+                "destructuring": (a) => { const [first, second, ...rest] = a; return [first, second, rest]; },
+                "Object.keys": (a) => Object.keys(a),
+                "Object.entries": (a) => Object.entries(a),
+                "in": (a) => [0 in a, 9 in a, "length" in a, "_s" in a],
+                "JSON.stringify": (a) => JSON.stringify(a),
+                "[].concat": (a) => ([] as unknown[]).concat(a),
+                "hasOwnProperty()": (a) => [a[hasOwnProperty](0), a[hasOwnProperty](9), a[hasOwnProperty]("_s"), Object.hasOwn(a, "_s")],
+                "length": (a) => a.length
+            };
+            for (const [name, read] of Object.entries(reads)) {
+                it(`when reading: ${name}`, () => {
+                    const doc = minisync.from({a: plain()});
+                    const version = doc.getDocVersion();
+                    assert.deepEqual(json(read(doc.getProxy().a)), json(read(plain())));
+                    assert.equal(doc.getDocVersion(), version);
+                });
+            }
+
+            const writes: Record<string, (a: AnyValue) => unknown> = {
+                "push": (a) => a.push(7, {o: 3}),
+                "pop": (a) => a.pop(),
+                "shift": (a) => a.shift(),
+                "unshift": (a) => a.unshift(7, {o: 3}),
+                "splice(start, count, ...values)": (a) => a.splice(1, 2, 7, {o: 3}),
+                "splice(start)": (a) => a.splice(2),
+                "splice(negative start, count)": (a) => a.splice(-3, 2),
+                "splice(start, too many)": (a) => a.splice(4, 9),
+                "splice(start past the end, count, value)": (a) => a.splice(9, 1, 7),
+                "splice()": (a) => a.splice(),
+                "splice(start, undefined)": (a) => a.splice(1, undefined),
+                "reverse": (a) => a.reverse(),
+                "sort": (a) => a.sort(),
+                "sort(compare)": (a) => a.sort((x: AnyValue, y: AnyValue) => String(y?.o).localeCompare(String(x?.o))),
+                "fill": (a) => a.fill(0),
+                "fill(value, start, end)": (a) => a.fill(7, 1, 3),
+                "fill(object)": (a) => a.fill({f: 1}, 4),
+                "copyWithin": (a) => a.copyWithin(0, 3),
+                "copyWithin(target, start, end)": (a) => a.copyWithin(1, 0, 2),
+                "length = shorter": (a) => { a.length = 2; },
+                "length = 0": (a) => { a.length = 0; },
+                "length = same": (a) => { const {length} = a; a.length = length; },
+                "length = longer": (a) => { a.length = 8; },
+                "[i] = value": (a) => { a[0] = 7; },
+                "[i] = value over an object": (a) => { a[1] = 7; },
+                "[i] = object": (a) => { a[0] = {o: 3}; },
+                "[i] = object over an object": (a) => { a[1] = {o: 3}; },
+                "[length] = value": (a) => { a[a.length] = 7; },
+                "[past the end] = value": (a) => { a[8] = 7; },
+                "delete [i]": (a) => delete a[0],
+                "delete [i] of an object": (a) => delete a[1]
+            };
+            for (const [name, write] of Object.entries(writes)) {
+                it(`when writing, and synchronize it: ${name}`, () => {
+                    const doc = minisync.from({a: plain()});
+                    const peer = minisync.from(JSON.parse(JSON.stringify(doc.getChanges())));
+                    doc.applyChanges(JSON.parse(JSON.stringify(peer.getChanges())));
+                    const expected = plain();
+                    const expectedResult = write(expected);
+                    const p = doc.getProxy().a;
+                    assert.deepEqual(json(write(p)), json(expectedResult));
+                    assert.deepEqual(json(p), json(expected));
+                    // JSON has no holes in arrays
+                    assert.equal(Object.keys(doc.getData().a).length, json(expected).length);
+                    peer.applyChanges(JSON.parse(JSON.stringify(doc.getChangesForClient(peer.getClientID()))));
+                    assert.deepEqual(peer.getData(), doc.getData());
+                    doc.applyChanges(JSON.parse(JSON.stringify(peer.getChangesForClient(doc.getClientID()))));
+                    assert.deepEqual(doc.getData(), peer.getData());
+                });
+            }
+        });
+
+        it("should pass on objects removed by setting the length", () => {
+            const c1 = minisync.from({a: [{o: 1}, {o: 2}, {o: 3}]});
+            const c2 = minisync.from(JSON.parse(JSON.stringify(c1.getChanges())));
+            c1.getProxy().a.length = 1;
+            c2.getProxy().a.push(4);
+            c2.applyChanges(JSON.parse(JSON.stringify(c1.getChangesForClient(c2.getClientID()))));
+            c1.applyChanges(JSON.parse(JSON.stringify(c2.getChangesForClient(c1.getClientID()))));
+            assert.ok(!c1.getData().a.some((v: AnyValue) => (v?.o === 2) || (v?.o === 3)));
+            assert.deepEqual(c1.getData(), c2.getData());
+        });
+
+        it("should reject an invalid length", () => {
+            const p = minisync.from({a: [1]}).getProxy();
+            assert.throws(() => { p.a.length = -1; }, RangeError);
+            assert.throws(() => { p.a.length = 1.5; }, RangeError);
+        });
+
+        it("should reject properties on an array", () => {
+            const doc = minisync.from({a: [1]});
+            assert.throws(() => { doc.getProxy().a.foo = 1; });
+            assert.throws(() => doc.set("a.foo", 1));
+        });
+
+        it("should give tracked objects from read-only methods", () => {
+            const doc = minisync.from({a: [{x: 1}, {x: 2}, {x: 3}]});
+            const p = doc.getProxy();
+            assert.equal(p.a.find((v: AnyValue) => v.x === 2), p.a[1]);
+            assert.equal(p.a.filter((v: AnyValue) => v.x === 2)[0], p.a[1]);
+            assert.equal(p.a.slice(1)[0], p.a[1]);
+            assert.equal([...p.a][1], p.a[1]);
+            p.a.forEach((v: AnyValue, i: number, array: AnyValue) => assert.equal(array[i], v));
+            p.a.find((v: AnyValue) => v.x === 2).x = 5;
+            for (const v of p.a) if (v.x === 3) v.x = 6;
+            p.a.map((v: AnyValue) => v)[0].x = 4;
+            assert.deepEqual(doc.getData(), {a: [{x: 4}, {x: 5}, {x: 6}]});
+            assert.deepEqual(minisync.from(JSON.parse(JSON.stringify(doc.getChanges()))).getData(), doc.getData());
+        });
+
+        it("should move an object with the native way of moving it in an array", () => {
+            const doc = minisync.from({a: [{x: 1}, {x: 2}]});
+            const p = doc.getProxy();
+            const id = doc.get("a[0]").getID();
+            p.a.push(p.a.shift());
+            assert.equal(doc.get("a[1]").getID(), id);
+        });
+
+        it("should move an object that is inserted twice once, and copy it the second time", () => {
+            const doc = minisync.from({a: [{x: 1}], b: []});
+            const removed = doc.get("a").shift();
+            const id = removed.getID();
+            doc.get("b").push(removed, removed);
+            assert.deepEqual(doc.getData(), {a: [], b: [{x: 1}, {x: 1}]});
+            assert.equal(doc.get("b[0]").getID(), id);
+            assert.notEqual(doc.get("b[1]").getID(), id);
+        });
+
+        it("should give the sort callback objects as proxies, for both ways of sorting", () => {
+            const doc = minisync.from({a: [{x: 2}, {x: 1}]});
+            const byX = (a: AnyValue, b: AnyValue) => a.x - b.x;
+            assert.equal(doc.getProxy().a.sort(byX), doc.getProxy().a);
+            assert.deepEqual(doc.getData(), {a: [{x: 1}, {x: 2}]});
+            doc.get("a").sort((a: AnyValue, b: AnyValue) => b.x - a.x);
+            assert.deepEqual(doc.getData(), {a: [{x: 2}, {x: 1}]});
+        });
+
+        it("should not show or change the state", () => {
+            const doc = minisync.from({o: {x: 1}, a: [{x: 1}]});
+            const p = doc.getProxy();
+            const id = doc.get("o").getID();
+            assert.equal(p.o._s, undefined);
+            assert.equal(p.a.slice(0, 1)[0]._s, undefined);
+            assert.equal(Object.hasOwn(p.o, "_s"), false);
+            assert.equal(Object.prototype.hasOwnProperty.call(p.o, "_s"), false);
+            assert.equal(Object.prototype.hasOwnProperty.call(p.o, "x"), true);
+            assert.equal(Object.getOwnPropertyDescriptor(p.o, "_s"), undefined);
+            assert.equal(Object.getOwnPropertyDescriptor(p, "o")!.value, p.o);
+            assert.throws(() => { p.o._s = 1; }, TypeError);
+            delete p.o._s;
+            assert.equal(doc.get("o").getID(), id);
+        });
+
+        it("should not change the prototype of objects", () => {
+            const p = minisync.from({o: {x: 1}, a: [1]}).getProxy();
+            assert.equal(p.o.__proto__, Object.prototype);
+            assert.equal(p.a.__proto__, Array.prototype);
+            assert.equal(Object.hasOwn(Object.prototype, "_s"), false);
+            assert.equal(Object.hasOwn(Array.prototype, "_s"), false);
+        });
+
+        it("should use a key with special characters as a key, not as a path", () => {
+            const doc = minisync.from({"a.b": 1, "c[0]": 2, a: {b: 3}});
+            const p = doc.getProxy();
+            assert.equal(p["a.b"], 1);
+            assert.equal(p["c[0]"], 2);
+            p["a.b"] = 4;
+            delete p["c[0]"];
+            assert.deepEqual(doc.getData(), {"a.b": 4, a: {b: 3}});
+            assert.deepEqual(minisync.from(JSON.parse(JSON.stringify(doc.getChanges()))).getData(), doc.getData());
         });
 
         it("should support array methods", () => {

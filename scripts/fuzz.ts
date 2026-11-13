@@ -15,6 +15,7 @@
  */
 import { parseArgs } from "node:util";
 import type { Document } from "../src/document.ts";
+import type { AnyValue } from "../src/types.ts";
 import { setClientID } from "../src/test-utils.ts";
 
 const { values: args } = parseArgs({
@@ -79,10 +80,11 @@ const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
 
-/** Whether every value in a (sparse) value also occurs in the other value */
+/** Whether every value in a (sparse) value also occurs in the other value (the values of an array, in any position) */
 function isSubset(part: unknown, whole: unknown): boolean {
     if (!part || (typeof part !== "object")) return part === whole;
     if (!whole || (typeof whole !== "object")) return false;
+    if (Array.isArray(part)) return part.every((value) => (whole as unknown[]).some((other) => isSubset(value, other)));
     return Object.keys(part).every((key) =>
         Object.hasOwn(whole, key) && isSubset((part as Record<string, unknown>)[key], (whole as Record<string, unknown>)[key]));
 }
@@ -238,6 +240,19 @@ function randomEdit(clients: Document[], client: number): Step {
         const value = pick<unknown>([1, 2, "x", { o: Math.floor(random() * 9) }, { o: 1, f: { x: 2 } }]);
         const number = Math.floor(random() * 9);
         const replacement = pick<unknown>([5, "s", { x: 1 }, [1, { o: 2 }]]);
+        // changes through the proxy that only native arrays have
+        if (random() < 0.15) {
+            const length = Math.floor(random() * 40);
+            const other = Math.floor(random() * current.length());
+            const [description, run] = pick<[string, (proxy: AnyValue) => void]>([
+                [`length = ${length}`, (proxy) => { proxy.length = length; }],
+                [`fill(${JSON.stringify(value)}, ${index}, ${index + 2})`, (proxy) => proxy.fill(structuredClone(value), index, index + 2)],
+                [`copyWithin(${index}, ${other})`, (proxy) => proxy.copyWithin(index, other)],
+                [`delete [${index}]`, (proxy) => { delete proxy[index]; }],
+                ["sort()", (proxy) => proxy.sort()]
+            ]);
+            return edit(`get("${key}").getProxy().${description}`, (doc) => { const a = array(doc); if (a) run(a.getProxy()); });
+        }
         if (r < 0.05) {
             const values = Array.from({ length: 10 }, (_, i) => (i % 2) ? i : { o: i });
             return edit(`get("${key}").push(...${JSON.stringify(values)})`,
