@@ -1614,6 +1614,48 @@ describe("peer to peer", () => {
             assert.equal(a.reduceRight((x: number|string, y: number) => `${x}${y}`), "321");
         });
 
+        describe("__proto__ keys", () => {
+            // JSON with a key __proto__ in the object o, as JSON.parse makes it (an own key, not the prototype)
+            const withProto = (data: unknown) => JSON.parse(JSON.stringify(data).replace(`"o":{`, `"o":{"__proto__":{"polluted":1},`));
+            const isClean = (doc: Document) => {
+                assert.equal(({} as AnyValue).polluted, undefined);
+                assert.equal(Object.getPrototypeOf(doc.get("o").getInternalData()), Object.prototype);
+                assert.equal(Object.hasOwn(doc.getData().o, "__proto__"), false);
+            };
+
+            it("should not set __proto__ through a path or the proxy", () => {
+                const doc = minisync.from({o: {x: 1}});
+                assert.throws(() => doc.set("__proto__.polluted", 1));
+                assert.throws(() => doc.set("o.__proto__", {polluted: 1}));
+                assert.throws(() => { doc.getProxy().o.__proto__ = {polluted: 1}; });
+                assert.equal(doc.get("__proto__"), undefined);
+                assert.equal(doc.get("constructor"), undefined);
+                isClean(doc);
+            });
+
+            it("should drop __proto__ keys from data put in the document", () => {
+                const doc = minisync.from(withProto({o: {x: 1}}));
+                isClean(doc);
+                doc.set("p", withProto({o: {x: 1}}).o);
+                assert.equal(Object.getPrototypeOf(doc.get("p").getInternalData()), Object.prototype);
+            });
+
+            it("should ignore __proto__ keys in changes from a remote client", () => {
+                const remote = minisync.from({o: {x: 1}});
+                const changes = withProto(remote.getChanges());
+                const doc = minisync.from(changes);
+                isClean(doc);
+                const local = minisync.from(JSON.parse(JSON.stringify(remote.getChanges())));
+                local.applyChanges(changes);
+                isClean(local);
+            });
+
+            it("should ignore __proto__ keys when restoring", () => {
+                const doc = minisync.restore(withProto(minisync.from({o: {x: 1}}).getChanges()));
+                isClean(doc);
+            });
+        });
+
         it("should not show or change the state", () => {
             const doc = minisync.from({o: {x: 1}, a: [{x: 1}]});
             const p = doc.getProxy();

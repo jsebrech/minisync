@@ -207,6 +207,7 @@ export class Syncable {
      * @param value
      */
     protected setKey(key: string, value: unknown): boolean {
+        if (key === "__proto__") throw new Error("__proto__ can't be a key, it would change the prototype");
         const time = nextTime(keyTime(this.data, key));
         this.updateState();
         if (stateOf(this.data[key])) this.document.invalidateIndex();
@@ -273,7 +274,9 @@ export class Syncable {
             }
             key = index;
         }
-        let value = makeSyncable(this.document, parent?.getInternalData()?.[key]);
+        // only own keys, so a path can't reach a prototype
+        const data = parent?.getInternalData();
+        let value = makeSyncable(this.document, (data && Object.hasOwn(data, key)) ? data[key] : undefined);
         if (value && keyParts.length) {
             value = (value as Syncable).get(keyParts.join("."));
         }
@@ -368,6 +371,8 @@ export class Syncable {
         // the keys the remote sent, and the keys it removed
         const keys = new Set([...Object.keys(changes), ...Object.keys(changes._s.rk ?? {})]);
         keys.delete("_s");
+        // a remote key __proto__ would change the prototype of the local object
+        keys.delete("__proto__");
         // the keys that were changed by merging, with the time of their change, and whether they were removed
         const merged: [string, Timestamp, boolean][] = [];
         for (const key of keys) {
@@ -512,6 +517,8 @@ export class Syncable {
         if (this.data) {
             this.getState();
             if (restore) {
+                // a key __proto__ (from JSON.parse) would change the prototype when it is restored
+                if (Object.hasOwn(this.data, "__proto__")) delete this.data.__proto__;
                 for (const key in this.data) {
                     if (Object.hasOwn(this.data, key) && (key !== "_s")) {
                         const value = makeSyncable(this.document, this.data[key], true);
@@ -1118,10 +1125,11 @@ function replaceValues(array: unknown[], values: unknown[]): void {
 }
 
 /**
- * Returns a copy of JSON data, without any minisync state in it (the copy gets its own state)
+ * Returns a copy of JSON data, without any minisync state in it (the copy gets its own state),
+ * and without keys named __proto__ (they would change the prototype of the objects they are in)
  */
 export function copyData<T>(value: T): T {
-    return JSON.parse(JSON.stringify(value, (key, v: unknown) => (key === "_s") ? undefined : v));
+    return JSON.parse(JSON.stringify(value, (key, v: unknown) => ((key === "_s") || (key === "__proto__")) ? undefined : v));
 }
 
 /**
