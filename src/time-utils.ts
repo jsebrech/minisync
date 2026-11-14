@@ -23,8 +23,10 @@ export function dateToString(date: Date): Timestamp {
 export function nextTime(previous: Timestamp|undefined): Timestamp {
     const time = dateToString(new Date()) + ".0000";
     if (!previous || (previous < time)) return time;
-    const [second, count] = previous.split(".");
-    return second + "." + String(Number(count ?? 0) + 1).padStart(4, "0");
+    const [second, count = "0000"] = previous.split(".");
+    const next = String(Number(count) + 1).padStart(count.length, "0");
+    // times compare as strings, so a count that runs out of digits (9999) gets a new count appended (99990001)
+    return second + "." + ((next.length > count.length) ? count + "0001" : next);
 }
 
 /**
