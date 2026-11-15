@@ -150,7 +150,6 @@ describe("storage - remote sync", () => {
     });
 
     it("merges from remote clients", async () => {
-        store = new MemoryStore();
         const client1 = minisync.from({foo: ["A"]});
         await sync.saveRemote(client1);
 
@@ -201,8 +200,6 @@ describe("storage - remote sync", () => {
     });
 
     it("restores from a documentID and a store", async () => {
-        store = new MemoryStore();
-
         const client1 = minisync.from({foo: ["A"]});
         await sync.saveRemote(client1);
         client1.set("foo[1]", "B");
@@ -213,9 +210,38 @@ describe("storage - remote sync", () => {
         assert.deepEqual(client2.getData(), client1.getData());
     });
 
-    it("restores from a url", async () => {
-        store = new MemoryStore();
+    it("keeps the peers when restoring from a documentID and a store", async () => {
+        const peer1 ={ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" };
+        const peer2 = { url: "test://peer2/master-index.json", latestUpdate: null, label: "Carol" };
 
+        const client1 = minisync.from({foo: ["A"]});
+        client1.addPeer(peer1);
+        await sync.saveRemote(client1);
+        // a peer added after the first part, saved in another parts file
+        client1.addPeer(peer2);
+        client1.set("foo[1]", "B");
+        await sync.saveRemote(client1, { partSizeLimit: 1 });
+
+        // restored as the same client, and as a new client of the same user
+        const sameClient = await sync.createFromRemote(client1.getID(), client1.getClientID());
+        assert.deepEqual(sameClient.getPeers(), [peer1, peer2]);
+        const newClient = await sync.createFromRemote(client1.getID());
+        assert.deepEqual(newClient.getPeers(), [peer1, peer2]);
+        // saving the restored document doesn't drop the peers from the master index
+        await sync.saveRemote(newClient);
+        assert.deepEqual((await sync.getMasterIndex(client1.getID())).peers, [peer1, peer2]);
+    });
+
+    it("does not take over the peers of another user when restoring from a url", async () => {
+        const client1 = minisync.from({foo: ["A"]});
+        client1.addPeer({ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
+        const clientIndex = await sync.saveRemote(client1);
+        const client2 = await sync.createFromUrl(clientIndex!.masterIndexUrl!);
+        // only the peer it was created from
+        assert.deepEqual(client2.getPeers().map((p) => p.url), [clientIndex!.masterIndexUrl]);
+    });
+
+    it("restores from a url", async () => {
         const client1 = minisync.from({foo: ["A"]});
         await sync.saveRemote(client1);
         client1.set("foo[1]", "B");

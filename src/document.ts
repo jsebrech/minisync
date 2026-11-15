@@ -59,6 +59,7 @@ export class Document extends Syncable {
             this.setClientID(data.sentBy);
             this.setDocVersion(data.fromVersion);
             this.setClientStates(data.clientStates);
+            for (const peer of data.peers ?? []) this.addPeer(peer);
         } else { // first init from raw data
             // a copy, so the document doesn't share data with the caller
             this.setData(copyData(data));
@@ -233,8 +234,9 @@ export class Document extends Syncable {
      * @param peer The new peer info
      */
     public addPeer(peer: Peer) {
-        // clean up the data object (might be a master index)
-        peer = { url: peer.url, latestUpdate: peer.latestUpdate, label: peer.label};
+        // a copy of only the peer's info (the object might be a master index)
+        const {url, latestUpdate, label} = peer;
+        peer = structuredClone({url, latestUpdate, label});
         const peers = this.getPeers();
         const index = peers.findIndex((item) => item.url === peer.url);
         if (index >= 0) {
@@ -249,7 +251,7 @@ export class Document extends Syncable {
      * @param {String} [clientID] Unique ID string for the remote client to get a delta update.
      * Leave empty to generate a universal state object containing the whole document
      * that can be synchronized against any remote client (even if never synced before)
-     * @returns {*} data object to send
+     * @returns {*} data object to send (without the peers we sync with, those are not for other clients)
      */
     public getChangesForClient(clientID: ClientID): ChangesObject {
         let changesSince;
@@ -257,7 +259,9 @@ export class Document extends Syncable {
             const clientState: ClientState = this.getClientState(clientID);
             changesSince = clientState.lastAcknowledged;
         }
-        return this.getChanges(changesSince);
+        const changes = this.getChanges(changesSince);
+        delete changes.peers;
+        return changes;
     }
 
     /**
@@ -265,9 +269,12 @@ export class Document extends Syncable {
      * @param {String} [fromVersion] The version to generate a changes object from (for delta updates).
      * Leave empty to generate a universal state object containing the whole document
      * that can be synchronized against any remote client (even if never synced before)
-     * @returns {*} data object to send
+     * @returns {*} data object to send, or to save: a full one has the peers we sync with, to restore them
+     * (use getChangesForClient to send to another client without them)
      */
     public getChanges(fromVersion?: Version): ChangesObject {
+        // read without getPeers(), which would add an empty list to the document's state
+        const peers = this.getState().peers;
         return {
             _minisync: {
                 dataType: ObjectDataType.Changes,
@@ -278,7 +285,9 @@ export class Document extends Syncable {
             fromVersion: this.getDocVersion(),
             clientStates: this.getClientStates(),
             changesSince: fromVersion || null,
-            changes: this.getChangesSince(fromVersion)
+            changes: this.getChangesSince(fromVersion),
+            // only a full changes object can restore a document, so only it has the peers
+            ...(!fromVersion && peers?.length ? { peers: structuredClone(peers) } : {})
         };
     }
 

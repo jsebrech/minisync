@@ -1,6 +1,6 @@
 import { Document } from "../document.ts";
 import { defaultLogger, type Logger } from "../logging.ts";
-import { type ChangesObject, type ClientID, ObjectDataType, type ObjectID, type Peer } from "../types.ts";
+import { type ChangesObject, type ClientID, ObjectDataType, type ObjectID } from "../types.ts";
 import { dateToString } from "../time-utils.ts";
 import type {
     ClientIndex, FileData, FileHandle, MasterIndex, ProgressFunction,
@@ -134,10 +134,11 @@ export class RemoteSync {
             return file?.contents;
         }));
         // and reconstruct a document from those parts
-        return documentFromClientData({
-            clientIndex,
-            parts: files.filter((f) => !!f) as string[]
-        }, forClientID);
+        // (restored as that client if asked for, otherwise merged into a new client)
+        const document = documentFromParts(files.filter((f) => !!f) as string[], !!forClientID);
+        // the master index has this user's latest peers (later parts are deltas, which have none)
+        for (const peer of masterIndex.peers ?? []) document.addPeer(peer);
+        return document;
     }
 
     /**
@@ -164,12 +165,11 @@ export class RemoteSync {
         if (!clientIndex) throw new Error(`unable to parse client index at ${client.url}`);
         // fetch in parallel
         const files = await Promise.all(clientIndex.parts.map(async (part) => part.url ? store.downloadUrl(part.url) : null));
-        // for this client, we must merge these change parts
-        // and restore a document from those parts
-        return documentFromClientData({
-            clientIndex,
-            parts: files.filter((file) => file) as string[]
-        }, undefined, masterIndex);
+        // merge those parts into a new client of our own
+        const document = documentFromParts(files.filter((file) => file) as string[], false);
+        // sync with them from now on
+        document.addPeer(masterIndex);
+        return document;
     }
 
     /**
@@ -405,11 +405,6 @@ export class RemoteSync {
 
 }
 
-interface ClientData {
-    clientIndex: ClientIndex;
-    parts: string[];
-}
-
 interface SaveRemoteOptions {
     /** human-readable name of the client doing the syncing */
     clientName ?: string;
@@ -487,18 +482,15 @@ function newMasterIndex(): MasterIndex {
     };
 }
 
-function documentFromClientData(
-    changes: ClientData, forClientID ?: ObjectID, fromPeer ?: Peer
-): Document {
-    const parts = changes.parts.slice();
-    if (parts.length) {
-        const document = new Document(
-            JSON.parse(parts.shift()!), changes.clientIndex.clientID === forClientID);
-        for (const part of parts) {
-            document.applyChanges(JSON.parse(part));
-        }
-        if (fromPeer) document.addPeer(fromPeer);
-        return document;
-    }
-    throw new Error("unable to restore documents, no changes data to restore from");
+/**
+ * Create a document from a client's part files (changes objects, the first one full, the others deltas)
+ * @param parts The contents of the part files, in order
+ * @param restore If true, restore as the client that saved the parts, otherwise merge into a new client
+ */
+function documentFromParts(parts: string[], restore: boolean): Document {
+    const [first, ...rest] = parts;
+    if (first === undefined) throw new Error("unable to restore documents, no changes data to restore from");
+    const document = new Document(JSON.parse(first), restore);
+    for (const part of rest) document.applyChanges(JSON.parse(part));
+    return document;
 }

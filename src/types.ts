@@ -127,6 +127,8 @@ export interface ChangesObject {
     changesSince: Version|null;
     /** The changes themselves */
     changes: AnyWithState|null;
+    /** The peers the sending client syncs with, only in a full changes object */
+    peers?: Peer[];
 }
 
 /** version of the format of changes objects (other versions are rejected) */
