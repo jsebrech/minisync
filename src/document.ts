@@ -3,6 +3,7 @@ import {copyData, initState, Syncable} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
+import { dateToString } from "./time-utils.ts";
 import * as uid from "./uid.ts";
 
 /**
@@ -42,9 +43,7 @@ export class Document extends Syncable {
         this.setDocument(this);
         if (shouldMerge) {
             // initialize as same document, but empty (before first version)
-            this.setData({ _s: {
-                id: data.documentID, u: null, t: null
-            }});
+            this.setData({ _s: { id: data.documentID, u: null, t: "" } });
             // set the initial version
             this.getDocVersion();
             // merge all the remote changes into our blank document
@@ -62,10 +61,13 @@ export class Document extends Syncable {
             for (const peer of data.peers ?? []) this.addPeer(peer);
         } else { // first init from raw data
             // a copy, so the document doesn't share data with the caller
-            this.setData(copyData(data));
-            // ensure an initial state exists, for the document and all objects in it
-            this.getDocVersion();
-            initState(this, this.getInternalData());
+            const root = copyData(data) as AnyWithState;
+            // the document's state comes first, the document version is kept in it
+            root._s = { id: uid.next(), u: null, t: dateToString(new Date()) };
+            this.setData(root);
+            root._s.u = this.getDocVersion();
+            // and a state for all objects and arrays in it
+            initState(this, root);
         }
     }
 

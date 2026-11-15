@@ -59,7 +59,7 @@ function nextVersion(v: Version = "", minLength: number = 1): Version {
  * @param vNew
  * @param vOld
  */
-function isNewerVersion(vNew: Version|undefined, vOld: Version|undefined): boolean {
+function isNewerVersion(vNew: Version|null|undefined, vOld: Version|null|undefined): boolean {
     if (!vNew) {
         return false;
     } else if (vNew && !vOld) {

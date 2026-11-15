@@ -34,39 +34,44 @@ export interface Peer {
     label: string;
 }
 
-/** State of a Syncable object, array or Document */
+/** State of an object or array in a document (its `_s`) */
 export interface State {
     /** Unique id of this object as known to all peers */
     id: ObjectID;
-    /** version of last update */
-    u: Version;
-    /** timestamp of last change (iso string) */
+    /** version of last update, null if it was never changed on this client (created by merging) */
+    u: Version|null;
+    /** timestamp of last change ("" if none yet) */
     t: Timestamp;
-    /** for objects and arrays that were moved, their last move */
-    m?: Move;
-    /** true if this is the state for an array */
-    a?: boolean;
-    /** for arrays, list of removed objects */
-    ri?: ArrayRemovedObject[];
     /**
-     * version this object was created in (on this client),
+     * where this object was placed: when it was created (after the document) or moved to its place,
      * if not set it was created in the first version of the document
      */
-    c?: Version;
-    /** for objects, the time and version each key was last set (a key without one wasn't set since the object was created) */
+    p?: Placement;
+    /** for arrays, the objects removed from it */
+    ri?: RemovedItems;
+    /** for objects, the time and version each key was last set or removed (a key without one wasn't set since the object was created) */
     k?: KeyStates;
-    /** for objects, the time and version each removed key was removed */
-    rk?: KeyStates;
 }
 
-/** time of a move (decides between concurrent moves), and the version it was made in */
-export type Move = [Timestamp, Version];
+/**
+ * the version an object was placed in (on this client), and if it was moved there, the time of the move
+ * (which decides between concurrent moves)
+ */
+export type Placement = [Version, Timestamp?];
 
-/** time and version of the last change, by object key */
+/** time and version of the last change of a key, true as third value if the key was removed */
+export type KeyState = [Timestamp, Version, true?];
+
+/** the last change of each key of an object, by key */
 export interface KeyStates {
-    [key: string]: [Timestamp, Version];
+    [key: string]: KeyState;
 }
 
+/**
+ * State of the document (the `_s` of its root object): also the bookkeeping of the local client.
+ * It is kept in the data so the user's object doesn't get other keys, but it isn't sent as part of the `_s`
+ * (a changes object has it in its own fields)
+ */
 export interface DocumentState extends State {
     /** the document-level version */
     v?: Version;
@@ -78,9 +83,9 @@ export interface DocumentState extends State {
     peers?: Peer[];
 }
 
-export interface ArrayRemovedObject {
-    id: string; // object with this state object id
-    t: string; // the time it was put in the array, a later placement puts it back
+/** the objects removed from an array, by id: the time they were put in the array (a later placement puts them back) */
+export interface RemovedItems {
+    [id: ObjectID]: Timestamp;
 }
 
 export interface AnyWithState {
@@ -101,6 +106,29 @@ export interface ArrayWithState extends Array<unknown> {
     [index: string]: unknown;
     _s: State;
 }
+
+/**
+ * The `_s` of an object or array as it is sent in a changes object.
+ * Only the key states changed since the version the changes are sent since are included.
+ * An object or array in an array that didn't change is sent as a stub, with only its id.
+ */
+export type SentState = Partial<Omit<State, "id">> & {
+    id: ObjectID;
+    /** true for an array, which is sent as a SentArray */
+    a?: true;
+};
+
+/** An object as it is sent in a changes object: its keys that changed, and its state */
+export type SentObject = {
+    [key: string]: unknown;
+    _s: SentState;
+};
+
+/** An array as it is sent in a changes object: all of its values, or only the objects and arrays that changed in it */
+export type SentArray = {
+    _s: SentState;
+    v: unknown[];
+};
 
 /**
  * A value in a document as it is handed to the user: a JSON value, or a Syncable wrapping an object or array
@@ -126,7 +154,7 @@ export interface ChangesObject {
     /** The version starting from which changes are reported, null if starting from the beginning */
     changesSince: Version|null;
     /** The changes themselves */
-    changes: AnyWithState|null;
+    changes: SentObject|null;
     /** The peers the sending client syncs with, only in a full changes object */
     peers?: Peer[];
 }

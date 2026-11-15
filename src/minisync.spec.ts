@@ -86,8 +86,9 @@ describe("core", () => {
             o.get("rows").remove("r6");
             const changes: AnyValue = o.getChangesSince(version);
             assert.deepEqual(Object.keys(changes.rows).sort(), ["_s", "r5"]);
-            assert.deepEqual(Object.keys(changes.rows._s.k), ["r5"]);
-            assert.deepEqual(Object.keys(changes.rows._s.rk), ["r6"]);
+            assert.deepEqual(Object.keys(changes.rows._s.k), ["r5", "r6"]);
+            assert.equal(changes.rows._s.k.r5[2], undefined);
+            assert.equal(changes.rows._s.k.r6[2], true);
             // a peer applying the delta gets the same data
             const peer = minisync.from(JSON.parse(JSON.stringify(o.getChanges())));
             o.get("rows").set("r7", "again");
@@ -253,9 +254,7 @@ describe("core", () => {
             data.removeAt(0);
             assert.equal(data.getData().length, 1);
             assert.notEqual(data.getState().u, updatedAt);
-            assert.equal(typeOf(data.getRemoved()), "array");
-            assert.equal(data.getRemoved().length, 1);
-            assert.equal(data.getRemoved()[0].id, itemID);
+            assert.deepEqual(Object.keys(data.getRemoved()), [itemID]);
         });
 
         it("should implement concat", () => {

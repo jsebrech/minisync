@@ -932,7 +932,7 @@ describe("peer to peer", () => {
                 send(c3, c1);
                 const version = c2.getDocVersion();
                 send(c1, c2);
-                assert.equal(c2.get("a").getRemoved().length, 1);
+                assert.equal(Object.keys(c2.get("a").getRemoved()).length, 1);
                 assert.equal(c2.getDocVersion(), version);
             });
         });
@@ -1708,6 +1708,20 @@ describe("peer to peer", () => {
             it("should ignore __proto__ keys when restoring", () => {
                 const doc = minisync.restore(withProto(minisync.from({o: {x: 1}}).getChanges()));
                 isClean(doc);
+            });
+
+            it("should pass on the removal of an object with id __proto__ from an array", () => {
+                const original = minisync.from({a: [{x: 1}, {x: 2}]});
+                const id = original.get("a[0]").getID();
+                // the changes of a document in which that object has the id __proto__
+                const changes = () => JSON.parse(JSON.stringify(original.getChanges()).replaceAll(`"${id}"`, `"__proto__"`));
+                const doc = minisync.restore(changes());
+                const peer = minisync.from(changes());
+                doc.get("a").removeAt(0);
+                assert.equal(Object.hasOwn(doc.get("a").getRemoved(), "__proto__"), true);
+                assert.equal(Object.getPrototypeOf(doc.get("a").getRemoved()), null);
+                peer.applyChanges(JSON.parse(JSON.stringify(doc.getChangesForClient(peer.getClientID()))));
+                assert.deepEqual(peer.getData(), {a: [{x: 2}]});
             });
         });
 

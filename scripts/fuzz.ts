@@ -3,12 +3,15 @@
  * then synchronize without further edits until all of them should have the same data.
  *
  * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
+ *                         [--skew 90]
  *
  * --mode serial      every edit is synchronized to all clients before the next edit
  * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
  * --clock tick       every step happens a second later (timestamps have a resolution of one second)
  * --clock same       everything happens in the same second
  * --moves            the share of edits that move an object or array (to another place, or in the same array or object)
+ * --skew             the most seconds the clock of a client is ahead or behind (0: all clocks are the same).
+ *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
  *
  * The first diverging run is minimized to the shortest list of steps that still diverges, and printed.
  * Exits with an error code if any run diverged.
@@ -25,24 +28,44 @@ const { values: args } = parseArgs({
         steps: { type: "string", default: "40" },
         mode: { type: "string", default: "concurrent" },
         clock: { type: "string", default: "tick" },
-        moves: { type: "string", default: "0.2" }
+        moves: { type: "string", default: "0.2" },
+        skew: { type: "string", default: "90" }
     }
 });
 
-// fake clock, installed before loading minisync
+// fake clock, installed before loading minisync: the time of the client of the current step,
+// which is the time of the run plus the skew of that client's clock
 let now = Date.UTC(2026, 0, 1);
+let skew = [0, 0, 0];
+let clockOf = 0;
+const clientTime = () => now + skew[clockOf];
 const RealDate = Date;
 globalThis.Date = class extends RealDate {
     constructor(...dateArgs: unknown[]) {
-        if (dateArgs.length) super(...(dateArgs as [number])); else super(now);
+        if (dateArgs.length) super(...(dateArgs as [number])); else super(clientTime());
     }
-    public static now() { return now; }
+    public static now() { return clientTime(); }
 } as DateConstructor;
-const tick = () => { if (args.clock === "tick") now += 1000; };
+/** A step happens on a client (an edit, or merging a sync): it uses the clock of that client */
+const tick = (client: number) => {
+    if (args.clock === "tick") now += 1000;
+    clockOf = client;
+};
 // start the clock of a run or a replay of it, well after the previous one: like a real clock it never goes back,
 // object ids are made from the time, and the ids of a second must not be made again
-// (the times of a replay differ from the run, but only the differences between them decide conflicts)
-const startClock = () => { now += 100 * 1000; };
+// (the times of a replay differ from the run, but only the differences between them decide conflicts).
+// The skew of a client is fixed for a run (so its clock doesn't go back either), and made from the seed of the run,
+// so a replay has the same skew
+const MAX_SKEW = Number(args.skew) * 1000;
+const startClock = () => {
+    now += 100 * 1000 + 2 * MAX_SKEW;
+    clockOf = 0;
+    let n = lcg(runSeed ^ 0x5eed);
+    const next = () => (n = lcg(n)) / 2147483648;
+    const skewed = (MAX_SKEW > 0) && (next() < 2 / 3);
+    // whole seconds, so clients can also be exactly as fast
+    skew = [0, 1, 2].map((client) => (skewed && client) ? Math.round((next() * 2 - 1) * MAX_SKEW / 1000) * 1000 : 0);
+};
 
 // linear congruential generator of 31 bit numbers, in 32 bit integer math (larger numbers would lose precision,
 // and then the numbers can repeat in a short cycle, so making an unused object id never ends)
@@ -109,7 +132,7 @@ function syncStep(from: number, to: number): Step {
     return {
         description: `sync c${from} -> c${to}`,
         run: (clients) => {
-            tick();
+            tick(to);
             const changes = clients[from].getChangesForClient(clients[to].getClientID());
             // a delta never contains more than everything
             if (changes.changes && !isSubset(changes.changes, clients[from].getChanges().changes)) {
@@ -193,7 +216,7 @@ function randomMove(clients: Document[], client: number, from: string): Step | n
     return {
         description: `c${client}.${description}`,
         run: (cs) => {
-            tick();
+            tick(client);
             const d = cs[client];
             // when replaying, the move is skipped if the paths no longer resolve to an object or array
             const moved = d.get(from);
@@ -224,7 +247,7 @@ function randomEdit(clients: Document[], client: number): Step {
     const r = random();
     const edit = (description: string, run: (doc: Document) => void): Step => ({
         description: `c${client}.${description}`,
-        run: (cs) => { tick(); run(cs[client]); }
+        run: (cs) => { tick(client); run(cs[client]); }
     });
     // removing a value, object or array (afterwards it is set again with the edits below)
     if (current !== undefined && !key.endsWith("]") && random() < 0.1) {
@@ -418,11 +441,12 @@ for (let run = 0; run < runs; run++) {
         }
     }
 }
-console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}): ${diverged} diverged, ${crashed} crashed`);
+console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}, skew up to ${args.skew}s): ` +
+    `${diverged} diverged, ${crashed} crashed`);
 if (firstFailed) {
     runSeed = firstFailedSeed;
     const steps = minimize(firstFailed);
-    console.log("\nshortest failing steps of the first failing run:");
+    console.log(`\nshortest failing steps of the first failing run (clock skew of c0, c1, c2: ${skew.map((s) => s / 1000 + "s").join(", ")}):`);
     for (const step of steps) console.log("  " + step.description);
     console.log("result after synchronizing:");
     for (const data of diverges(steps) ?? []) console.log("  " + data);

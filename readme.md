@@ -298,8 +298,8 @@ See `ChangesObject` in `types.ts` to see the format of this structure.
 Changes objects carry a format version (`_minisync.version`, currently 2),
 changes objects in another format version are rejected.
 
-For objects, the state records per key the time and version it was last set or removed (`k` and `rk`),
-so a changes object only contains the keys that changed since the version it reports changes from,
+For objects, the state records per key the time and version it was last set or removed (`k`, with `true` as third
+value for a removal), so a changes object only contains the keys that changed since the version it reports changes from,
 and conflicting changes of a key are resolved by the time of the change.
 
 For arrays, the whole order is sent if the array changed since the version a changes object reports changes from:
@@ -307,9 +307,9 @@ all of its values, with the objects and arrays that didn't change as only their 
 only the objects and arrays that changed inside of it are sent. A large list whose order changes often is
 therefore cheaper as a map of objects with an order key, which only sends the rows that changed.
 
-Arrays record the objects removed from them, with the time they were put in the array (`ri`):
+Arrays record the objects removed from them, by id, with the time they were put in the array (`ri`):
 an object is only put back in an array by a later move.
-Objects and arrays that were moved record their last move (`m`): its time, which decides between concurrent
-moves of the object, and the version it was moved in.
-A moved object is sent completely to clients that didn't see the move yet,
+Objects and arrays record where they were placed (`p`): the version they were created in (if after the document)
+or moved in, and for a move its time, which decides between concurrent moves of the object.
+A created or moved object is sent completely to clients that didn't see it there yet,
 and merging matches objects by id in the whole document, so it ends up in one place on every client.

@@ -32,6 +32,6 @@ export function nextTime(previous: Timestamp|undefined): Timestamp {
 /**
  * Returns the latest of two times
  */
-export function latestTime(a: Timestamp|null, b: Timestamp): Timestamp {
-    return ((a !== null) && (a > b)) ? a : b;
+export function latestTime(a: Timestamp, b: Timestamp): Timestamp {
+    return (a > b) ? a : b;
 }
