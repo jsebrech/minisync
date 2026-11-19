@@ -1,0 +1,48 @@
+# AGENTS.md
+
+This file provides guidance to coding agents when working with code in this repository.
+
+minisync is a library, without dependencies, for P2P synchronization of a JSON document between clients, without a central server. It is built as a single ESM file (`dist/minisync.js`). 
+
+## Commands
+
+Development needs Node 22.6 or later. TypeScript runs directly through `--experimental-strip-types`, with no build step for tests.
+
+- `npm test`: all specs (`src/**/*.spec.ts`, `node:test` and `node:assert/strict`).
+- A single spec file: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test src/syncable.spec.ts`.
+  Add `--test-name-pattern="..."` for a single test.
+- `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:coverage`.
+- `npm run test:dropbox`: Dropbox store tests against a real account (`DROPBOX_ACCESS_TOKEN` in `.env`).
+- `npm run fuzz -- --runs 1000 --clock tick|same --mode serial|concurrent [--moves 0.2] [--skew 90] [--seed N]`: randomized convergence test with three clients. It minimizes and prints the first run that diverges.
+- `npm run bench`: delta sizes and merge times for outline-shaped documents (an array of rows, and a map of rows).
+
+**The gate for a change to merge or sync behaviour:** `npm test`, `npm run typecheck` and `npm run lint` are clean; `npm run fuzz -- --runs 1000` reports 0 diverged in all four combinations of `--clock tick|same` × `--mode serial|concurrent`; and `npm run bench` shows no regression.
+
+## Code conventions
+
+- `tsconfig` has `erasableSyntaxOnly`, so no enums, namespaces or parameter properties (use `as const` objects, as `ObjectDataType` does). Imports use `.ts` extensions.
+- Indentation is 4 spaces (2 for JSON and YAML).
+
+## Architecture
+
+**The document and its objects.**
+- `Document` (`src/document.ts`) holds the client's own bookkeeping:
+  - The document version, which counts up per client and is only meaningful to that client.
+  - The client id.
+  - `remote: ClientState[]`, with per remote client `lastReceived` (their version I have) and `lastAcknowledged` (my version they confirmed).
+  - Peers.
+- `getChanges(fromVersion?)` and `applyChanges(changes)` are the whole sync protocol. The changes object format is
+  versioned (`CHANGES_FORMAT_VERSION`), and other versions are rejected.
+- `Syncable` and `SyncableArray` (`src/syncable.ts`) wrap the plain data. Every object and array carries its state inline as `_s` (`State` in `src/types.ts`).
+
+**Storage** (`src/storage/`):
+- `LocalSync` saves to and restores from a device-local `Store` (localStorage, IndexedDB, memory).
+- `RemoteSync` saves to `RemoteStore`s (Dropbox, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files.
+
+**Tests.** Specs sit next to the code. `src/test-utils.ts` has helpers such as `setClientID`. The fuzzer
+(`scripts/fuzz.ts`) is the main protection against divergence: run it after any change to merging.
+
+## Working in this repo
+
+- `plans/` holds design plans for upcoming work. Read the relevant one before starting on a feature. Plan files should be named based on the feature they describe.
+- `docs/design.md` has the storage design and its gotchas. The readme documents the public API, the JSON limits and how conflicts resolve. Update both when behaviour changes.
