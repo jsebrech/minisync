@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import type { Document } from "./document.ts";
 import type { Syncable } from "./syncable.ts";
 import type { AnyWithState } from "./types.ts";
+import { applyOps, type PatchOp } from "./json/patch.ts";
+import { TreeIndex } from "./json/tree.ts";
 
 export function compareObjects(
     obj1: Record<string, unknown>|null, obj2: Record<string, unknown>|null, includeS?: boolean, path?: string
@@ -84,3 +86,20 @@ export class MemoryStorage implements Storage {
         this.items.set(key, String(value));
     }
 }
+
+/** Apply a batch of JSON Patch ops to a plain tree, returning the new tree */
+export function applyToTree(tree: unknown, ops: PatchOp[]): unknown {
+    return applyOps(tree, TreeIndex.of(tree), ops).root;
+}
+
+/** Freeze a value and everything in it, as a published tree is */
+export function deepFreeze<T>(value: T): T {
+    if (value && (typeof value === "object")) {
+        for (const v of Object.values(value)) deepFreeze(v);
+        Object.freeze(value);
+    }
+    return value;
+}
+
+/** A row of a published tree: an object with an id */
+export const row = (id: string, text: string, more: object = {}) => ({ _s: { id }, text, ...more });

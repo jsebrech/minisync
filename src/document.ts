@@ -1,5 +1,6 @@
 import * as base64 from "./base64.ts";
-import {copyData, initState, Syncable, syncableOf} from "./syncable.ts";
+import { copyData } from "./json/helpers.ts";
+import {initState, Syncable, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";

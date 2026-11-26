@@ -1,5 +1,7 @@
 import { isNewerVersion, nextVersion } from "./base64.ts";
 import {Document} from "./document.ts";
+import { copyData } from "./json/helpers.ts";
+import { parsePointer } from "./json/pointer.ts";
 import {
     type AnyValue, type AnyWithState, type ArrayWithState,
     type ClientState, type DataOptions, type KeyStates, type Located, type Placement, type ObjectID, type RemovedItems, type SentArray, type SentObject, type SentState, type State, type Timestamp, type Version,
@@ -1013,14 +1015,6 @@ function replaceValues(array: unknown[], values: unknown[]): void {
 }
 
 /**
- * Returns a copy of JSON data, without any minisync state in it (the copy gets its own state),
- * and without keys named __proto__ (they would change the prototype of the objects they are in)
- */
-export function copyData<T>(value: T): T {
-    return JSON.parse(JSON.stringify(value, (key, v: unknown) => ((key === "_s") || (key === "__proto__")) ? undefined : v));
-}
-
-/**
  * Create the state of all objects and arrays inside a value that don't have one yet,
  * so they are created in the current version of the document
  * @param document
@@ -1100,17 +1094,4 @@ function stateOf(value: unknown): State|undefined {
  */
 function sentStateOf(value: unknown): SentState|undefined {
     return (value && (typeof value === "object")) ? (value as Partial<SentObject>)._s : undefined;
-}
-
-/**
- * Parse a JSON Pointer (RFC 6901) into its reference tokens
- * @throws if it isn't a valid JSON Pointer
- * @internal
- */
-export function parsePointer(pointer: string): string[] {
-    if (pointer === "") return [];
-    if ((typeof pointer !== "string") || (pointer[0] !== "/") || /~([^01]|$)/.test(pointer)) {
-        throw new Error(`${JSON.stringify(pointer)} is not a JSON pointer (it must be "" or start with "/", with ~ escaped as ~0 and / as ~1)`);
-    }
-    return pointer.slice(1).split("/").map((token) => token.replaceAll("~1", "/").replaceAll("~0", "~"));
 }
