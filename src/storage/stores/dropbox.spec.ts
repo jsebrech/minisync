@@ -81,7 +81,7 @@ describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not 
     });
 
     it("should save and restore a document", { timeout: 5000 }, async () => {
-        const original = minisync.from({v: [1, 2, {foo: "bar"}, 4, 5]});
+        const original = minisync.create({v: [1, 2, {foo: "bar"}, 4, 5]});
         const sync = new storage.LocalSync(store);
         const documentID = await sync.saveLocal(original);
         const restored = await sync.restoreLocal(documentID);

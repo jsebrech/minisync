@@ -13,7 +13,8 @@ Version
 - 0.4.0 - add UMD builds, publish to npm
 - 0.5.0 - ESM-only single-file build, async/await storage API
 - 0.6.0 (in progress) - changes format v2 (not compatible with earlier versions), only changed keys are sent,
-  values are copied into the document, fast merging of large arrays, moving objects and arrays (removing then putting back) while preserving identity
+  values are copied into the document, fast merging of large arrays, moving objects and arrays (removing then putting back) while preserving identity,
+  `minisync.create()` replaces `minisync.from()`, paths are JSON Pointers now
 
 Usage
 -----
@@ -44,14 +45,14 @@ Client 1: Alice, making a document and sending to Bob
 
 ```js
     // create from scratch
-    const data = minisync.from({ foo: 'initial state goes here' });
+    const doc = minisync.create({ foo: 'initial state goes here' });
     // this client is known as 'alice'
-    data.setClientID('alice');
+    doc.setClientID('alice');
     // make changes
-    data.set('foo', {bar: ['baz']});
-    data.set('foo.bar[1]', 'quu');
+    doc.set('/foo', {bar: ['baz']});
+    doc.set('/foo/bar/1', 'quu');
     // get a changes object that contains everything (can be sent to any client)
-    const changes = data.getChanges();
+    const changes = doc.getChanges();
     // persist locally for later restore
     localStorage.setItem('mydocument', JSON.stringify(changes);
     // send this changes object to bob
@@ -61,14 +62,14 @@ Client 1: Alice, making a document and sending to Bob
 Client 2: Bob, opening the document, changing it, and sending to Alice
     
 ```js
-    // create document initially from master changes object received from alice
-    const data = minisync.from(changes);
+    // create document initially from master changes object received from alice (joins it as a new client)
+    const doc = minisync.create(changes);
     // this client is known as bob
-    data.setClientID('bob');
+    doc.setClientID('bob');
     // make a change
-    data.get('foo.bar').push('foo you too');
+    doc.get('/foo/bar').push('foo you too');
     // make delta object for alice
-    const bobsdelta = data.getChangesForClient('alice');
+    const bobsdelta = doc.getChangesForClient('alice');
     // send changes to alice
     ...
 ```
@@ -76,14 +77,14 @@ Client 2: Bob, opening the document, changing it, and sending to Alice
 Alice, receiving Bob's changes, making more changes
 
 ```js 
-    // restore from earlier saved state
-    const data = minisync.restore(JSON.parse(localStorage.getItem('mydocument'));
+    // restore from earlier saved state (as the same client)
+    const doc = minisync.restore(JSON.parse(localStorage.getItem('mydocument'));
     // receive changes from bob
-    data.applyChanges(bobsdelta);
+    doc.applyChanges(bobsdelta);
     // make a change
-    data.set('foo.bar', []);
+    doc.set('/foo/bar', []);
     // get a changes object for bob (delta containing only changes new to bob)
-    const alicesdelta = data.getChangesForClient('bob');
+    const alicesdelta = doc.getChangesForClient('bob');
     // send changes object to bob
     ...
 ```
@@ -92,7 +93,7 @@ Bob, receiving Alice's changes
 
 ```js
     // merge delta changes from alice
-    data.applyChanges(alicesdelta);
+    doc.applyChanges(alicesdelta);
 ```
 
 Clients can merge in any and all directions, they just need to have a shared ancestry
@@ -101,13 +102,18 @@ by initially creating an object from the result of getChanges of any other clien
 Client ID's can be auto-generated. Just call `getClientID()` to obtain the current client's id.
 
 Supported API's:
-- `set(path, value)` can be used to set any object's property, or specific entries in an array.
-- `get(arraypath)` returns an object with the array methods that change an array (`push()`, `pop()`, `shift()`,
-  `unshift()`, `splice()`, `reverse()`, `sort()`) and a few that read it. Their callbacks get objects and arrays
-  in the same form, with get() and set(). `getProxy()` gives the complete array API.
-- `get(objectpath)` returns an object that supports the get() and set() API's. 
+- `minisync.create(data)` makes a new document from plain data, or, given a changes object from `getChanges()`,
+  joins that document as a new client. `minisync.restore(changes)` resumes as the client that saved the changes object.
+- Paths are JSON Pointers ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901)), relative to the object or array
+  they are used on: `"/rows/2/text"`, with `~1` for a `/` and `~0` for a `~` in a key. `""` is the object itself.
+- `set(pointer, value)` sets any object's property, or an entry in an array (`"/rows/-"` appends).
+- `get(pointer)` returns the value, or for an object or array a Syncable, which has `get()`, `set()` and `remove()`
+  as well. `get("/rows/2/_s/id")` returns the id of an object.
+- An array's Syncable has the methods that change an array (`push()`, `pop()`, `shift()`, `unshift()`, `splice()`,
+  `reverse()`, `sort()`), a `length`, and iterates over its values (`for (const row of doc.get("/rows"))`, spread),
+  with objects and arrays as Syncables. For everything else, use `getProxy()`.
 Only properties set through these methods are synchronized.
-- Objects and arrays are copied when they are put in a document (by `from()`, `set()`, `push()`, ...),
+- Objects and arrays are copied when they are put in a document (by `create()`, `set()`, `push()`, ...),
   so changing the original afterwards doesn't change the document,
   and setting the same object in two places makes two independent copies.
 - `remove(key)`, and `splice()`, `pop()`, `shift()` of an array, return removed objects and arrays as a Syncable
@@ -118,12 +124,15 @@ Only properties set through these methods are synchronized.
   rows.splice(2, 0, ...rows.splice(0, 1));
   // move a row from one list into another, or into a key of an object
   done.push(todo.splice(i, 1)[0]);
-  page.set("pinned", rows.shift());
+  page.set("/pinned", rows.shift());
   ```
   Inserting an object that is still in the document (insert first, then remove) copies it.
   An object can't be put inside of itself. To refer to an object in another place, store its id (`getID()`),
   and look it up with `getByID()`.
-- `getData()` returns a cleaned up data object held inside the minisync object
+- `getData(pointer?)` returns a plain copy of the data, or of the value at a pointer (`undefined` if there is
+  none). `getData("", {ids: true})` gives every object its id as `_s: {id}` (arrays get none).
+- `idOf(value)` on the document returns the id of one of its objects or arrays, given its proxy or Syncable
+  (the proxy hides `_s`). It throws for anything else.
 - `getByID(id)` on the document returns the object or array with that id (from `getID()`), or null if it isn't in
   the document (anymore).
 - `getProxy()` returns a proxy that can be used like the plain object. The same object always returns the same

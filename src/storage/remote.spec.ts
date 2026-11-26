@@ -46,7 +46,7 @@ describe("storage - remote sync", () => {
     it("saves to a blank remote store", async () => {
         store = new MemoryStore();
         sync = new RemoteSync(store);
-        const document = minisync.from({foo: ["A"]});
+        const document = minisync.create({foo: ["A"]});
         await sync.saveRemote(document, { clientName: "Bob" });
         const masterIndex = await sync.getMasterIndex(document.getID());
         assert.equal(typeOf(masterIndex.clients), "object");
@@ -89,9 +89,9 @@ describe("storage - remote sync", () => {
     it("appends to an existing part if part is small", async () => {
         store = new MemoryStore();
         sync = new RemoteSync(store);
-        const document = minisync.from({foo: ["A"]});
+        const document = minisync.create({foo: ["A"]});
         await sync.saveRemote(document);
-        document.set("foo[1]", "B");
+        document.set("/foo/1", "B");
         await sync.saveRemote(document);
 
         const clientIndex = await sync.getClientIndex(document.getID(), document.getClientID());
@@ -118,10 +118,10 @@ describe("storage - remote sync", () => {
     it("starts a new part if the previous part was above the size limit", async () => {
         store = new MemoryStore();
         sync = new RemoteSync(store);
-        const document = minisync.from({foo: ["A"]});
+        const document = minisync.create({foo: ["A"]});
         const firstVersion = document.getDocVersion();
         await sync.saveRemote(document);
-        document.set("foo[1]", "B");
+        document.set("/foo/1", "B");
         const secondVersion = document.getDocVersion();
         await sync.saveRemote(document, { partSizeLimit: 1 });
 
@@ -150,36 +150,36 @@ describe("storage - remote sync", () => {
     });
 
     it("merges from remote clients", async () => {
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         await sync.saveRemote(client1);
 
         // should be identical
-        const client2 = minisync.from(client1.getChanges());
-        assert.deepEqual(client2.get("foo").getData(), ["A"]);
+        const client2 = minisync.create(client1.getChanges());
+        assert.deepEqual(client2.get("/foo").getData(), ["A"]);
 
-        client1.set("foo[1]", "B");
+        client1.set("/foo/1", "B");
         // vreates another parts file, containing only B
         await sync.saveRemote(client1, { partSizeLimit: 1 });
         // will merge the second part from client1
         await sync.mergeFromRemoteClients(client2);
-        assert.deepEqual(client2.get("foo").getData(), ["A", "B"]);
+        assert.deepEqual(client2.get("/foo").getData(), ["A", "B"]);
 
         // now reverse direction and add C from client2 into client1
-        client2.set("foo[2]", "C");
+        client2.set("/foo/2", "C");
         await sync.saveRemote(client2);
         await sync.mergeFromRemoteClients(client1);
-        assert.deepEqual(client1.get("foo").getData(), ["A", "B", "C"]);
+        assert.deepEqual(client1.get("/foo").getData(), ["A", "B", "C"]);
     });
 
     it("minimizes remote calls when merging from remote clients", async () => {
         store = new MemoryStore();
         sync = new RemoteSync(store);
 
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         await sync.saveRemote(client1);
-        const client2 = minisync.from(client1.getChanges());
+        const client2 = minisync.create(client1.getChanges());
         await sync.saveRemote(client2);
-        client1.set("foo[1]", "B");
+        client1.set("/foo/1", "B");
         await sync.saveRemote(client1);
 
         // merge all changes
@@ -200,9 +200,9 @@ describe("storage - remote sync", () => {
     });
 
     it("restores from a documentID and a store", async () => {
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         await sync.saveRemote(client1);
-        client1.set("foo[1]", "B");
+        client1.set("/foo/1", "B");
         // vreates another parts file, containing only B
         await sync.saveRemote(client1, { partSizeLimit: 1 });
 
@@ -214,12 +214,12 @@ describe("storage - remote sync", () => {
         const peer1 ={ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" };
         const peer2 = { url: "test://peer2/master-index.json", latestUpdate: null, label: "Carol" };
 
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         client1.addPeer(peer1);
         await sync.saveRemote(client1);
         // a peer added after the first part, saved in another parts file
         client1.addPeer(peer2);
-        client1.set("foo[1]", "B");
+        client1.set("/foo/1", "B");
         await sync.saveRemote(client1, { partSizeLimit: 1 });
 
         // restored as the same client, and as a new client of the same user
@@ -233,7 +233,7 @@ describe("storage - remote sync", () => {
     });
 
     it("does not take over the peers of another user when restoring from a url", async () => {
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         client1.addPeer({ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
         const clientIndex = await sync.saveRemote(client1);
         const client2 = await sync.createFromUrl(clientIndex!.masterIndexUrl!);
@@ -242,9 +242,9 @@ describe("storage - remote sync", () => {
     });
 
     it("restores from a url", async () => {
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         await sync.saveRemote(client1);
-        client1.set("foo[1]", "B");
+        client1.set("/foo/1", "B");
         // vreates another parts file, containing only B
         const clientIndex = await sync.saveRemote(client1, { partSizeLimit: 1 });
         assert.notEqual(clientIndex, null);
@@ -259,13 +259,13 @@ describe("storage - remote sync", () => {
         const sync1 = new RemoteSync(peer1);
         const sync2 = new RemoteSync(peer2);
 
-        const client1 = minisync.from({foo: ["A"]});
+        const client1 = minisync.create({foo: ["A"]});
         const published = await sync1.saveRemote(client1);
         assert.notEqual(published, null);
 
         // should be identical
         const client2 = await sync2.createFromUrl(published!.masterIndexUrl!);
-        assert.deepEqual(client2.get("foo").getData(), ["A"]);
+        assert.deepEqual(client2.get("/foo").getData(), ["A"]);
         const client2Index = await sync2.saveRemote(client2);
         const peer2Index = await sync2.getMasterIndex(client2.getID());
         assert.notEqual(client2Index, null);
@@ -277,17 +277,17 @@ describe("storage - remote sync", () => {
             label: peer2Index.label
         });
 
-        client1.set("foo[1]", "B");
+        client1.set("/foo/1", "B");
         await sync1.saveRemote(client1);
         // will merge the updated part data from peer1
         await sync2.mergeFromRemotePeers(client2);
-        assert.deepEqual(client2.get("foo").getData(), ["A", "B"]);
+        assert.deepEqual(client2.get("/foo").getData(), ["A", "B"]);
 
         // now reverse direction and add C from client2 into client1
-        client2.set("foo[2]", "C");
+        client2.set("/foo/2", "C");
         await sync2.saveRemote(client2);
         await sync1.mergeFromRemotePeers(client1);
-        assert.deepEqual(client1.get("foo").getData(), ["A", "B", "C"]);
+        assert.deepEqual(client1.get("/foo").getData(), ["A", "B", "C"]);
     });
 
 });

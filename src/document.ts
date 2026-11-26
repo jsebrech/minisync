@@ -1,5 +1,5 @@
 import * as base64 from "./base64.ts";
-import {copyData, initState, Syncable} from "./syncable.ts";
+import {copyData, initState, Syncable, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
@@ -82,6 +82,18 @@ export class Document extends Syncable {
     }
 
     /**
+     * Returns the id of an object or array of this document
+     * @param value its proxy (see getProxy) or its Syncable
+     * @throws for a value that isn't an object or array in this document
+     */
+    public idOf(value: unknown): ObjectID {
+        const syncable = syncableOf(this, value);
+        const id = syncable?.getID();
+        if ((id === undefined) || !this.locate(id)) throw new Error("not an object or array of this document");
+        return id;
+    }
+
+    /**
      * Returns where an object or array with an id is in the document.
      * While merging this is where it was before merging, also if the merge already took it out of there
      * @internal
@@ -116,7 +128,7 @@ export class Document extends Syncable {
             if (this.locate(data._s.id) || !this.locate(parent!._s.id) || (isObject && Object.hasOwn(parent!, key))) continue;
             this.takeOut(data, to.getInternalData());
             const oldParent = this.wrap(parent) as AnyValue;
-            if (isObject) oldParent.set(key, this.wrap(data));
+            if (isObject) oldParent.setKey(key, this.wrap(data));
             else oldParent.push(this.wrap(data));
         }
     }
@@ -165,6 +177,7 @@ export class Document extends Syncable {
 
     /**
      * Returns the synchronization state of this document
+     * @internal
      */
     public getState(): DocumentState {
         return super.getState();
@@ -182,7 +195,7 @@ export class Document extends Syncable {
 
     /**
      * Increment the document version and return it
-     * @returns {string}
+     * @internal
      */
     public nextDocVersion(): Version {
         return this.getState().v =

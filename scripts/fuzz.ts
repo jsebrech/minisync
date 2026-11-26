@@ -85,6 +85,7 @@ Object.defineProperty(globalThis.crypto, "getRandomValues", {
 });
 
 const minisync = await import("../src/minisync.ts");
+const { SyncableArray } = await import("../src/syncable.ts");
 minisync.defaultLogger().level = "none";
 
 /** A step in a run: an edit on one client, or a synchronization from one client to another */
@@ -113,7 +114,7 @@ function isSubset(part: unknown, whole: unknown): boolean {
 }
 
 function createClients(): Document[] {
-    const c0 = minisync.from({
+    const c0 = minisync.create({
         a: [1, { o: 0 }], b: { x: 0 }, c: 1,
         // a larger array, a map with many keys, and deeper nesting
         l: Array.from({ length: 30 }, (_, i) => (i % 3) ? i : { o: i }),
@@ -122,7 +123,7 @@ function createClients(): Document[] {
     });
     // fixed client ids, so conflicts are resolved the same way when replaying a run
     setClientID(c0, "c0");
-    const clients = [c0, minisync.from(json(c0.getChanges())), minisync.from(json(c0.getChanges()))];
+    const clients = [c0, minisync.create(json(c0.getChanges())), minisync.create(json(c0.getChanges()))];
     setClientID(clients[1], "c1");
     setClientID(clients[2], "c2");
     return clients;
@@ -145,52 +146,51 @@ function syncStep(from: number, to: number): Step {
 
 /** Pick a random path to edit: a top-level key, or a path to an object or array nested inside of it */
 function randomPath(doc: Document): string {
-    let path = pick(["a", "b", "c", "l", "m", "n"]);
+    let path = "/" + pick(["a", "b", "c", "l", "m", "n"]);
     let value = doc.get(path);
     for (let depth = 0; (depth < 4) && (random() < 0.4); depth++) {
         if (!value || (typeof value.get !== "function")) break;
-        const isArray = typeof value.length === "function";
-        const keys: string[] = isArray
-            ? Array.from({ length: value.length() }, (_, i) => String(i))
+        const keys: string[] = isArray(value)
+            ? Array.from({ length: value.length }, (_, i) => String(i))
             : Object.keys(value.getData());
         const nested = keys.filter((key) => {
-            const child = value.get(key);
+            const child = value.get(pointerTo(key));
             return child && (typeof child.get === "function");
         });
         if (!nested.length) break;
         const key = pick(nested);
-        path += isArray ? `[${key}]` : `.${key}`;
-        value = value.get(key);
+        path += pointerTo(key);
+        value = value.get(pointerTo(key));
     }
     return path;
 }
 
+/** Whether a value is a SyncableArray */
+const isArray = (value: AnyValue): boolean => value instanceof SyncableArray;
+
+/** The JSON Pointer of a key, relative to its object or array */
+const pointerTo = (key: string): string => "/" + key.replaceAll("~", "~0").replaceAll("/", "~1");
+
 /** Remove the value at a path (only for paths that end in an object key) */
 function removePath(doc: Document, path: string): void {
-    const dot = path.lastIndexOf(".");
-    if (dot === -1) {
-        doc.remove(path);
-    } else {
-        const parent = doc.get(path.slice(0, dot));
-        if (parent && (typeof parent.remove === "function") && (typeof parent.length !== "function")) {
-            parent.remove(path.slice(dot + 1));
-        }
+    const [parentPath, key] = splitPath(path);
+    const parent = doc.get(parentPath);
+    if (parent && (typeof parent.remove === "function") && !isArray(parent)) {
+        parent.remove(key);
     }
 }
 
 /** Split a path in the path of its parent ("" for the document) and its key or array index */
-function splitPath(path: string): [string, string, boolean] {
-    if (path.endsWith("]")) {
-        const open = path.lastIndexOf("[");
-        return [path.slice(0, open), path.slice(open + 1, -1), true];
-    }
-    const dot = path.lastIndexOf(".");
-    return (dot === -1) ? ["", path, false] : [path.slice(0, dot), path.slice(dot + 1), false];
+function splitPath(path: string): [string, string] {
+    const slash = path.lastIndexOf("/");
+    return [path.slice(0, slash), path.slice(slash + 1).replaceAll("~1", "/").replaceAll("~0", "~")];
 }
 
+/** Whether a path ends in an array index */
+const isIndexPath = (doc: Document, path: string): boolean => isArray(doc.get(splitPath(path)[0]));
+
 /** Whether a path is inside another path (or the same) */
-const isInside = (path: string, other: string) =>
-    (path === other) || path.startsWith(other + ".") || path.startsWith(other + "[");
+const isInside = (path: string, other: string) => (path === other) || path.startsWith(other + "/");
 
 /**
  * Make a random move of an object or array: in the same array or object, or into another one
@@ -209,10 +209,12 @@ function randomMove(clients: Document[], client: number, from: string): Step | n
     }
     if ((to !== "") && isInside(to, from)) return null;
     const target = (to === "") ? doc : doc.get(to);
-    const isArray = typeof target.length === "function";
-    const position = isArray ? Math.floor(random() * (target.length() + 1)) : 0;
-    const key = isArray ? "" : pick(["x", "y", "k" + Math.floor(random() * 15), "mv"]);
-    const description = isArray ? `move("${from}", "${to}", ${position})` : `move("${from}", "${to}", "${key}")`;
+    const toArray = isArray(target);
+    const position = toArray ? Math.floor(random() * (target.length + 1)) : 0;
+    const key = toArray ? "" : pick(["x", "y", "k" + Math.floor(random() * 15), "mv"]);
+    const description = toArray ? `move("${from}", "${to}", ${position})` : `move("${from}", "${to}", "${key}")`;
+    const [parentPath, last] = splitPath(from);
+    const inArray = isIndexPath(doc, from);
     return {
         description: `c${client}.${description}`,
         run: (cs) => {
@@ -222,15 +224,14 @@ function randomMove(clients: Document[], client: number, from: string): Step | n
             const moved = d.get(from);
             const destination = (to === "") ? d : d.get(to);
             if (!moved || (typeof moved.get !== "function") || !destination || (typeof destination.get !== "function")) return;
-            if ((typeof destination.length === "function") !== isArray) return;
-            const [parentPath, last, inArray] = splitPath(from);
-            const source = (parentPath === "") ? d : d.get(parentPath);
+            if (isArray(destination) !== toArray) return;
+            const source = d.get(parentPath);
             // remove it, then put it in the other place (which moves it)
             const removed = inArray ? source.splice(Number(last), 1)[0] : source.remove(last);
-            if (isArray) {
-                destination.splice(Math.min(position, destination.length()), 0, removed);
+            if (toArray) {
+                destination.splice(Math.min(position, destination.length), 0, removed);
             } else {
-                destination.set(key, removed);
+                destination.set(pointerTo(key), removed);
             }
         }
     };
@@ -250,23 +251,23 @@ function randomEdit(clients: Document[], client: number): Step {
         run: (cs) => { tick(client); run(cs[client]); }
     });
     // removing a value, object or array (afterwards it is set again with the edits below)
-    if (current !== undefined && !key.endsWith("]") && random() < 0.1) {
+    if (current !== undefined && !isIndexPath(clients[client], key) && random() < 0.1) {
         return edit(`remove("${key}")`, (doc) => removePath(doc, key));
     }
     // edits that refer to an index are skipped when replaying if the index no longer exists
     const array = (doc: Document) => {
         const value = doc.get(key);
-        return (value && typeof value.length === "function") ? value : null;
+        return isArray(value) ? value : null;
     };
-    if (current && (typeof current.length === "function")) {
-        const index = Math.floor(random() * current.length());
+    if (isArray(current)) {
+        const index = Math.floor(random() * current.length);
         const value = pick<unknown>([1, 2, "x", { o: Math.floor(random() * 9) }, { o: 1, f: { x: 2 } }]);
         const number = Math.floor(random() * 9);
         const replacement = pick<unknown>([5, "s", { x: 1 }, [1, { o: 2 }]]);
         // changes through the proxy that only native arrays have
         if (random() < 0.15) {
             const length = Math.floor(random() * 40);
-            const other = Math.floor(random() * current.length());
+            const other = Math.floor(random() * current.length);
             const [description, run] = pick<[string, (proxy: AnyValue) => void]>([
                 [`length = ${length}`, (proxy) => { proxy.length = length; }],
                 [`fill(${JSON.stringify(value)}, ${index}, ${index + 2})`, (proxy) => proxy.fill(structuredClone(value), index, index + 2)],
@@ -283,12 +284,12 @@ function randomEdit(clients: Document[], client: number): Step {
         } else if (r < 0.3) {
             return edit(`get("${key}").push(${JSON.stringify(value)})`,
                 (doc) => array(doc)?.push(structuredClone(value)));
-        } else if ((r < 0.5) && current.length()) {
+        } else if ((r < 0.5) && current.length) {
             return edit(`get("${key}").splice(${index}, 1)`,
-                (doc) => { if (index < (array(doc)?.length() ?? 0)) array(doc).splice(index, 1); });
-        } else if ((r < 0.7) && current.length()) {
-            return edit(`set("${key}[${index}]", ${number})`,
-                (doc) => { if (index < (array(doc)?.length() ?? 0)) doc.set(`${key}[${index}]`, number); });
+                (doc) => { if (index < (array(doc)?.length ?? 0)) array(doc).splice(index, 1); });
+        } else if ((r < 0.7) && current.length) {
+            return edit(`set("${key}/${index}", ${number})`,
+                (doc) => { if (index < (array(doc)?.length ?? 0)) doc.set(`${key}/${index}`, number); });
         } else if (r < 0.8) {
             return edit(`set("${key}", [])`, (doc) => doc.set(key, []));
         } else {
@@ -297,21 +298,21 @@ function randomEdit(clients: Document[], client: number): Step {
         }
     } else if (current && (typeof current.get === "function")) {
         // the map gets many keys, the other objects a few
-        const property = key.startsWith("m") ? "k" + Math.floor(random() * 15) : pick(["x", "y"]);
+        const property = key.startsWith("/m") ? "k" + Math.floor(random() * 15) : pick(["x", "y"]);
         const number = Math.floor(random() * 9);
         const nested = pick<unknown>([{ x: number }, { x: 1, y: { z: number } }, [number, { o: 1 }]]);
         const replacement = pick<unknown>([[1, 2], [{ o: 1 }, 3], 7]);
         // edits on the object are skipped when replaying if it is no longer an object
         const object = (doc: Document) => {
             const value = doc.get(key);
-            return (value && (typeof value.get === "function") && (typeof value.length !== "function")) ? value : null;
+            return (value && (typeof value.get === "function") && !isArray(value)) ? value : null;
         };
         if (r < 0.4) {
-            return edit(`set("${key}.${property}", ${number})`,
-                (doc) => { if (object(doc)) doc.set(`${key}.${property}`, number); });
+            return edit(`set("${key}/${property}", ${number})`,
+                (doc) => { if (object(doc)) doc.set(`${key}/${property}`, number); });
         } else if (r < 0.55) {
-            return edit(`set("${key}.${property}", ${JSON.stringify(nested)})`,
-                (doc) => { if (object(doc)) doc.set(`${key}.${property}`, structuredClone(nested)); });
+            return edit(`set("${key}/${property}", ${JSON.stringify(nested)})`,
+                (doc) => { if (object(doc)) doc.set(`${key}/${property}`, structuredClone(nested)); });
         } else if (r < 0.75) {
             return edit(`get("${key}").remove("${property}")`, (doc) => object(doc)?.remove(property));
         } else {

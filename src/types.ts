@@ -137,6 +137,12 @@ export type SentArray = {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the data is arbitrary JSON of the user
 export type AnyValue = any;
 
+/** Options of getData() */
+export interface DataOptions {
+    /** give every object its id, as `_s: {id}` (arrays get none, JSON can't hold it) */
+    ids?: boolean;
+}
+
 /**
  * JSON object that carries document changes between clients
  */

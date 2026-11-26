@@ -1,27 +1,18 @@
 import {Document} from "./document.ts";
 import { defaultLogger } from "./logging.ts";
 import * as storage from "./storage/index.ts";
-import type { ChangesObject, ClientID } from "./types.ts";
-import * as uid from "./uid.ts";
+import type { ChangesObject } from "./types.ts";
 
 // Public API
 
 /**
- * Create a minisync Document from a raw object or minisync changes object (bootstraps a new client)
- * @param data The changes object to reconstruct from, or the raw object to create a new Document for
- * @param restore For changes objects, if true retores the Document to memory (as the client that exported the changes)
+ * Create a minisync Document
+ * @param data The raw data to create a new Document for,
+ * or a changes object (made with getChanges) to join that Document as a new client
  * @return The minisync Document
  */
-export function from(data?: ChangesObject | object, restore?: boolean): Document {
-    return new Document(data || {}, restore);
-}
-
-/**
- * Create a unique client identifier.
- * @return The client identifier
- */
-export function createID(): ClientID {
-    return uid.next();
+export function create(data?: ChangesObject | object): Document {
+    return new Document(data ?? {});
 }
 
 /**
@@ -30,7 +21,7 @@ export function createID(): ClientID {
  * @return The minisync Document
  */
 export function restore(data: ChangesObject): Document {
-  return from(data, true);
+    return new Document(data, true);
 }
 
 // the local and remote storage api's, and the builtin logger (for reconfiguring)

@@ -2,7 +2,7 @@ import { isNewerVersion, nextVersion } from "./base64.ts";
 import {Document} from "./document.ts";
 import {
     type AnyValue, type AnyWithState, type ArrayWithState,
-    type ClientState, type KeyStates, type Located, type Placement, type ObjectID, type RemovedItems, type SentArray, type SentObject, type SentState, type State, type Timestamp, type Version,
+    type ClientState, type DataOptions, type KeyStates, type Located, type Placement, type ObjectID, type RemovedItems, type SentArray, type SentObject, type SentState, type State, type Timestamp, type Version,
 } from "./types.ts";
 import { dateToString, latestTime, nextTime } from "./time-utils.ts";
 import * as uid from "./uid.ts";
@@ -34,17 +34,23 @@ export class Syncable {
     }
 
     /**
-     * Return the raw data object inside this Syncable
-     * Is recursive, so the data object returned contains only the raw data
-     * @returns {Object|Array|Number|String|Boolean}
+     * Return a plain copy of the data at a JSON Pointer, without the minisync state
+     * @param path JSON Pointer (RFC 6901) relative to this object or array, "" (the default) is this one itself
+     * @param opts ids: give every object its id, as `_s: {id}` (arrays get none, JSON can't hold it)
+     * @returns the copy, a primitive as it is, undefined if there is nothing at the pointer
+     * @throws if the path isn't a JSON Pointer
      */
-    public getData(): AnyValue {
+    public getData(path: string = "", opts?: DataOptions): AnyValue {
+        if (path !== "") {
+            const value = this.get(path);
+            return (value instanceof Syncable) ? value.getData("", opts) : value;
+        }
         if (typeof this.data !== "object") return this.data;
-        const result: Record<string, unknown> = {};
+        const result: Record<string, unknown> = opts?.ids ? { _s: { id: this.getID() } } : {};
         for (const i in this.data) {
             if (Object.hasOwn(this.data, i) && (i !== "_s")) {
                 const v = makeSyncable(this.document, this.data[i]);
-                result[i] = (v instanceof Syncable) ? v.getData() : v;
+                result[i] = (v instanceof Syncable) ? v.getData("", opts) : v;
             }
         }
         return result;
@@ -68,6 +74,7 @@ export class Syncable {
 
     /**
      * Return the minisync state of this object or array (see State)
+     * @internal
      */
     public getState(): State {
         if (!this.data?._s) throw new Error("data has no minisync state");
@@ -76,7 +83,7 @@ export class Syncable {
 
     /**
      * Update the internal state object
-     * @returns {{id: string}|*|{id: *, u: string}}
+     * @internal
      */
     public updateState(): State {
         const state = this.getState();
@@ -95,7 +102,7 @@ export class Syncable {
 
     /**
      * Return the version the properties on this object were last updated
-     * @returns {string}
+     * @internal
      */
     public getVersion(): Version|null {
         return this.getState().u;
@@ -103,7 +110,7 @@ export class Syncable {
 
     /**
      * Return the timestamp this object was last updated
-     * @returns {String}
+     * @internal
      */
     public getTimeStamp(): string {
         return this.getState().t;
@@ -161,26 +168,25 @@ export class Syncable {
     }
 
     /**
-     * Set a property on the data object, incrementing the version marker
-     * @param key dot-separated property path
+     * Set a value in the data, incrementing the version marker
+     * @param pointer JSON Pointer (RFC 6901) of the key or array index to set, "-" appends to an array
      * @param value
+     * @throws if there is no object or array to set it in, or the pointer goes under _s
      */
-    public set(key: string, value: unknown): boolean {
-        const keyParts = String(key).split(".");
-        key = keyParts.pop() || '';
-        // foo.bar
-        if (keyParts.length) {
-            return this.get(keyParts.join(".")).set(key, value);
-        // foo[2], foo[2][1]
-        } else if (key.slice(-1) === "]") {
-            const index = key.slice(0, key.length - 1).split("[").pop();
-            key = key.split("[").slice(0, -1).join("[");
-            return this.get(key).set(index, value);
-        // bar, 2
-        } else if (key.length) {
-            return this.setKey(key, value);
+    public set(pointer: string, value: unknown): boolean {
+        const tokens = parsePointer(pointer);
+        const key = tokens.pop();
+        if (key === undefined) throw new Error("can't set the value at the pointer \"\", only a key or array index");
+        if ((key === "_s") || tokens.includes("_s")) throw new Error("can't write under _s, it is minisync's state");
+        const parent = this.resolve(tokens);
+        if (!(parent instanceof Syncable)) {
+            throw new Error(`can't set "${pointer}": there is no object or array to set it in`);
         }
-        return false;
+        if ((parent instanceof SyncableArray) && (key === "-")) {
+            parent.push(value);
+            return true;
+        }
+        return (parent as Syncable).setKey(key, value);
     }
 
     /**
@@ -229,37 +235,35 @@ export class Syncable {
     }
 
     /**
-     * Get a property from the data object
-     * @param key dot-separated property path
-     * @returns {Syncable|SyncableArray|any}
+     * Get a value from the data
+     * @param pointer JSON Pointer (RFC 6901), "" is this object or array itself, ".../_s/id" is the id of an object
+     * @returns a Syncable or SyncableArray for an object or array, other values as they are,
+     * undefined if there is nothing at the pointer
      */
-    public get(key: string|number): AnyValue {
-        const keyParts = String(key).split(".");
-        key = keyParts.shift() || '';
+    public get(pointer: string): AnyValue {
+        return this.resolve(parsePointer(pointer));
+    }
+
+    /**
+     * The value at a parsed pointer (only own keys, so a pointer can't reach a prototype)
+     */
+    private resolve(tokens: string[]): unknown {
         // eslint-disable-next-line @typescript-eslint/no-this-alias -- walks down the path, starting here
-        let parent: Syncable|null = this;
-        // [1], foo[1], foo[1][2]
-        if (key.includes("[")) {
-            // foo[1], foo[1][2]
-            if (key.indexOf("[") > 0) {
-                // strip off "foo", keep [1], [1][2]
-                parent = parent.get(key.split("[").shift()!);
-                key = key.slice(key.indexOf("["));
+        let value: unknown = this;
+        for (let i = 0; i < tokens.length; i++) {
+            if (!(value instanceof Syncable)) return undefined;
+            const token = tokens[i];
+            const isArray = value instanceof SyncableArray;
+            // _s exposes only the id of an object, as in getData("", {ids: true})
+            if (token === "_s") {
+                if (isArray) return undefined;
+                const rest = tokens.slice(i + 1);
+                if (!rest.length) return { id: value.getID() };
+                return ((rest.length === 1) && (rest[0] === "id")) ? value.getID() : undefined;
             }
-            // copy out last array index
-            const index = key.slice(0, key.length - 1).split("[").pop()!;
-            // if there are nested indices (e.g. [1][2])
-            if (key.split("[").length > 2) {
-                key = key.split("[").slice(0, -1).join("[");
-                parent = parent?.get(key);
-            }
-            key = index;
-        }
-        // only own keys, so a path can't reach a prototype
-        const data = parent?.getInternalData();
-        let value = makeSyncable(this.document, (data && Object.hasOwn(data, key)) ? data[key] : undefined);
-        if (value && keyParts.length) {
-            value = (value as Syncable).get(keyParts.join("."));
+            if (isArray && !/^(0|[1-9]\d*)$/.test(token)) return undefined;
+            const data = value.data;
+            value = this.wrap(Object.hasOwn(data, token) ? data[token] : undefined);
         }
         return value;
     }
@@ -285,6 +289,7 @@ export class Syncable {
      * Return a data object with all the changed objects since a version
      * @param version (string)
      * @returns {*} this object and all its changed properties (if any)
+     * @internal
      */
     public getChangesSince(version?: Version): SentObject|null {
         // an object that was created or moved since that version is sent completely
@@ -313,8 +318,8 @@ export class Syncable {
 
     /**
      * Returns an object containing an empty result object for this value object
-     * @protected
      * @param [version] the version changes are reported since (only key changes since then are included)
+     * @internal
      */
     public getChangesResultObject(version?: Version): SentObject {
         const result: SentObject = {
@@ -543,6 +548,16 @@ function toSyncable(value: unknown): Syncable|undefined {
 }
 
 /**
+ * Returns the Syncable for a Syncable or a proxy made by getProxy() of a document, undefined for other values
+ * @internal
+ */
+export function syncableOf(document: Document, value: unknown): Syncable|undefined {
+    const syncable = toSyncable(value);
+    // every Syncable of a document is in its cache of wrappers
+    return (syncable && (document.wrappers.get(syncable.getInternalData()) === syncable)) ? syncable : undefined;
+}
+
+/**
  * Returns the proxy for a Syncable (also inside an array), other values as they are
  */
 function toProxy(value: unknown): unknown {
@@ -580,10 +595,10 @@ export class SyncableArray extends Syncable {
 
     /**
      * Overridden getData() for the array subtype
-     * Converts the object back into a simple array (no added properties)
-     * @returns {Array}
+     * Converts the object back into a simple array (no added properties), the array itself gets no id
      */
-    public getData(): AnyValue[] {
+    public getData(path: string = "", opts?: DataOptions): AnyValue {
+        if (path !== "") return super.getData(path, opts);
         let result: unknown[] = [];
         if (Array.isArray(this.data)) {
             // make a copy, and recurse
@@ -591,7 +606,7 @@ export class SyncableArray extends Syncable {
             result.forEach((value, i) => {
                 const v = makeSyncable(this.document, value);
                 if (v instanceof Syncable) {
-                    result[i] = v.getData();
+                    result[i] = v.getData("", opts);
                 }
             });
         }
@@ -602,6 +617,7 @@ export class SyncableArray extends Syncable {
      * Return a data object with all the changed objects since a version
      * @param version (string)
      * @returns {*} this object and all its changed properties
+     * @internal
      */
     public getChangesSince(version?: Version): SentArray|null {
         if (placedSince(this.getState(), version)) version = undefined;
@@ -625,6 +641,7 @@ export class SyncableArray extends Syncable {
 
     /**
      * Overridden from parent, an array is sent as its state and its values (v)
+     * @internal
      */
     public getChangesResultObject(version?: Version): SentArray {
         const { _s } = super.getChangesResultObject(version);
@@ -640,6 +657,7 @@ export class SyncableArray extends Syncable {
      * @param changes
      * @param changesSince The version the remote client sent changes since (null for all data)
      * @param clientState
+     * @internal
      */
     public mergeChanges(changes: SentArray, changesSince: Version|null, clientState: ClientState): void {
         /*
@@ -793,6 +811,7 @@ export class SyncableArray extends Syncable {
      * Remove the item / object at the specified index
      * @param index
      * @result {*} The removed value (a Syncable for an object or array, which is moved when it is put back in the document)
+     * @internal
      */
     public removeAt(index: number): AnyValue {
         const [value] = this.data.splice(index, 1);
@@ -844,47 +863,24 @@ export class SyncableArray extends Syncable {
 
     /**
      * Returns the objects removed from this array, by id: the time they were put in the array when they were removed
+     * @internal
      */
     public getRemoved(): RemovedItems {
         return this.getState().ri ?? {};
     }
 
     /**
-     * Returns the length of the array
-     * @returns {number}
+     * The length of the array
      */
-    public length(): number {
+    public get length(): number {
         return this.data.length;
     }
 
-    /** The values, with objects and arrays as Syncables: what the callbacks of the methods that read the array get */
-    private toArray(): AnyValue[] {
-        return this.data.map((value) => this.wrap(value));
-    }
-
-    public forEach(callback: (value: AnyValue, index: number, array: AnyValue[]) => void, thisArg?: unknown): void {
-        this.toArray().forEach(callback, thisArg);
-    }
-
     /**
-     * Array.indexOf
-     * @param searchElement
-     * @param [fromIndex]
-     * @param [isObjectID] true if the searchElement is the ID of an object
-     * @returns {*}
+     * The values, with objects and arrays as Syncables (writes through them are tracked)
      */
-    public indexOf(searchElement: unknown, fromIndex?: number, isObjectID?: boolean): number {
-        if (isObjectID) {
-            return this.data.findIndex((value, i) => (i >= (fromIndex ?? 0)) && (stateOf(value)?.id === searchElement));
-        }
-        return this.data.indexOf(toSyncable(searchElement)?.getInternalData() ?? searchElement, fromIndex);
-    }
-
-    public lastIndexOf(searchElement: unknown, fromIndex?: number): number {
-        searchElement = toSyncable(searchElement)?.getInternalData() ?? searchElement;
-        return (fromIndex === undefined)
-            ? this.data.lastIndexOf(searchElement)
-            : this.data.lastIndexOf(searchElement, fromIndex);
+    public *[Symbol.iterator](): IterableIterator<AnyValue> {
+        for (const value of this.data) yield this.wrap(value);
     }
 
     public pop(): AnyValue {
@@ -930,98 +926,9 @@ export class SyncableArray extends Syncable {
         return removed;
     }
 
-    /**
-     * array.slice()
-     * @param begin
-     * @param [end]
-     * @returns {Array}
-     */
-    public slice(begin: number, end: number): AnyValue[] {
-        return this.data.slice(begin, end).map((value) => this.wrap(value));
-    }
-
     public unshift(...items: unknown[]): number {
         this.splice(0, 0, ...items);
         return this.data.length;
-    }
-
-    /**
-     * Determines whether the specified callback function returns true for any element of an array.
-     * @param callbackfn A function that accepts up to three arguments.
-     *        The some method calls the callbackfn function for each element in array1
-     *        until the callbackfn returns true, or until the end of the array.
-     * @param thisArg An object to which the this keyword can refer in the callbackfn function.
-     *        If thisArg is omitted, undefined is used as the this value.
-     */
-    public some(callbackfn: (value: AnyValue, index: number, array: AnyValue[]) => unknown, thisArg?: unknown): boolean {
-        return this.toArray().some(callbackfn, thisArg);
-    }
-
-    /**
-     * Calls the specified callback function for all the elements in an array, in descending order.
-     * The return value of the callback function is the accumulated result,
-     * and is provided as an argument in the next call to the callback function.
-     * @param callbackfn A function that accepts up to four arguments.
-     * The reduceRight method calls the callbackfn function one time for each element in the array.
-     * @param initialValue If initialValue is specified, it is used as the initial value to start the accumulation.
-     * The first call to the callbackfn function provides this value as an argument instead of an array value.
-     */
-    public reduceRight(callbackfn: ReduceCallback, ...initialValue: [AnyValue?]): AnyValue {
-        return this.toArray().reduceRight(callbackfn, ...initialValue);
-    }
-
-    /**
-     * Calls the specified callback function for all the elements in an array.
-     * The return value of the callback function is the accumulated result,
-     * and is provided as an argument in the next call to the callback function.
-     * @param callbackfn A function that accepts up to four arguments.
-     * The reduce method calls the callbackfn function one time for each element in the array.
-     * @param initialValue If initialValue is specified, it is used as the initial value to start the accumulation.
-     * The first call to the callbackfn function provides this value as an argument instead of an array value.
-     */
-    public reduce(callbackfn: ReduceCallback, ...initialValue: [AnyValue?]): AnyValue {
-        return this.toArray().reduce(callbackfn, ...initialValue);
-    }
-
-    /**
-     * Calls a defined callback function on each element of an array,
-     * and returns an array that contains the results.
-     * @param callbackfn A function that accepts up to three arguments.
-     * The map method calls the callbackfn function one time for each element in the array.
-     * @param thisArg An object to which the this keyword can refer in the callbackfn function.
-     * If thisArg is omitted, undefined is used as the this value.
-     */
-    public map<U>(callbackfn: (value: AnyValue, index: number, array: AnyValue[]) => U, thisArg?: unknown): U[] {
-        return this.toArray().map(callbackfn, thisArg);
-    }
-
-    /**
-     * Adds all the elements of an array separated by the specified separator string.
-     * @param separator A string used to separate one element of an array from the next in the resulting String.
-     * If omitted, the array elements are separated with a comma.
-     */
-    public join(separator?: string): string {
-        return this.getData().join(separator);
-    }
-
-    /**
-     * Determines whether all the members of an array satisfy the specified test.
-     * @param callbackfn A function that accepts up to three arguments.
-     * The every method calls the callbackfn function for each element in array1 until the callbackfn returns false,
-     * or until the end of the array.
-     * @param thisArg An object to which the this keyword can refer in the callbackfn function.
-     * If thisArg is omitted, undefined is used as the this value.
-     */
-    public every(callbackfn: (value: AnyValue, index: number, array: AnyValue[]) => unknown, thisArg?: unknown): boolean {
-        return this.toArray().every(callbackfn, thisArg);
-    }
-
-    /**
-     * Returns a string that contains the concatenation of two or more strings.
-     * @param items The strings to append to the end of the string.
-     */
-    public concat(...items: unknown[]): AnyValue[] {
-        return this.getData().concat(...items);
     }
 
     /**
@@ -1034,8 +941,6 @@ export class SyncableArray extends Syncable {
         return this;
     }
 }
-
-type ReduceCallback = (previousValue: AnyValue, currentValue: AnyValue, currentIndex: number, array: AnyValue[]) => AnyValue;
 
 /** the state of a local or sent object or array, as far as its placement is concerned */
 interface Placed {
@@ -1195,4 +1100,17 @@ function stateOf(value: unknown): State|undefined {
  */
 function sentStateOf(value: unknown): SentState|undefined {
     return (value && (typeof value === "object")) ? (value as Partial<SentObject>)._s : undefined;
+}
+
+/**
+ * Parse a JSON Pointer (RFC 6901) into its reference tokens
+ * @throws if it isn't a valid JSON Pointer
+ * @internal
+ */
+export function parsePointer(pointer: string): string[] {
+    if (pointer === "") return [];
+    if ((typeof pointer !== "string") || (pointer[0] !== "/") || /~([^01]|$)/.test(pointer)) {
+        throw new Error(`${JSON.stringify(pointer)} is not a JSON pointer (it must be "" or start with "/", with ~ escaped as ~0 and / as ~1)`);
+    }
+    return pointer.slice(1).split("/").map((token) => token.replaceAll("~1", "/").replaceAll("~0", "~"));
 }
