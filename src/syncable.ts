@@ -1,6 +1,6 @@
 import { isNewerVersion, nextVersion } from "./base64.ts";
 import {Document} from "./document.ts";
-import { copyData } from "./json/helpers.ts";
+import { copyData, plainData } from "./json/helpers.ts";
 import { parsePointer } from "./json/pointer.ts";
 import {
     type AnyValue, type AnyWithState, type ArrayWithState,
@@ -43,19 +43,8 @@ export class Syncable {
      * @throws if the path isn't a JSON Pointer
      */
     public getData(path: string = "", opts?: DataOptions): AnyValue {
-        if (path !== "") {
-            const value = this.get(path);
-            return (value instanceof Syncable) ? value.getData("", opts) : value;
-        }
-        if (typeof this.data !== "object") return this.data;
-        const result: Record<string, unknown> = opts?.ids ? { _s: { id: this.getID() } } : {};
-        for (const i in this.data) {
-            if (Object.hasOwn(this.data, i) && (i !== "_s")) {
-                const v = makeSyncable(this.document, this.data[i]);
-                result[i] = (v instanceof Syncable) ? v.getData("", opts) : v;
-            }
-        }
-        return result;
+        const value = (path === "") ? this : this.get(path);
+        return (value instanceof Syncable) ? plainData(value.data, opts?.ids) : value;
     }
 
     /**
@@ -204,6 +193,7 @@ export class Syncable {
         // the inserted value is created in the new version
         this.data[key] = this.insertValue(value);
         this.setKeyTime(key, time);
+        this.document.markChanged(this.data);
         return true;
     }
 
@@ -284,6 +274,7 @@ export class Syncable {
         if (stateOf(value)) this.document.invalidateIndex();
         delete this.data[key];
         this.setKeyTime(key, time, true);
+        this.document.markChanged(this.data);
         return this.wrap(value);
     }
 
@@ -361,6 +352,8 @@ export class Syncable {
         keys.delete("__proto__");
         // the keys that were changed by merging, with the time of their change, and whether they were removed
         const merged: [string, Timestamp, boolean][] = [];
+        // whether a value was set or removed (not only the time of a key, or the placement of an object, changed)
+        let written = false;
         for (const key of keys) {
             const remoteValue: unknown = Object.hasOwn(changes, key) ? changes[key] : undefined;
             const remoteState = sentStateOf(remoteValue);
@@ -384,15 +377,20 @@ export class Syncable {
             const staysElsewhere = !!known && !this.movesHere(known, remoteState, key);
             const shouldRemove = (remoteValue === undefined) || staysElsewhere;
             if (shouldRemove) {
+                // removing a key that isn't there changes no data (only the time of the key)
+                if (Object.hasOwn(this.data, key)) written = true;
                 delete this.data[key];
             } else if (remoteState) {
                 if (!known && !sentWithValues(remoteState, changesSince)) continue;
                 this.data[key] = this.createFromRemote(remoteValue, changesSince, clientState);
+                written = true;
             } else {
                 this.data[key] = remoteValue;
+                written = true;
             }
             merged.push([key, remoteTime, shouldRemove]);
         }
+        if (written) this.document.markChanged(this.data);
         if (merged.length) {
             // pass on the merged changes to other clients, with the time of the newest change
             this.adoptChange(merged.reduce((newest, [, time]) => latestTime(newest, time), this.getTimeStamp()));
@@ -596,26 +594,6 @@ export class SyncableArray extends Syncable {
     }
 
     /**
-     * Overridden getData() for the array subtype
-     * Converts the object back into a simple array (no added properties), the array itself gets no id
-     */
-    public getData(path: string = "", opts?: DataOptions): AnyValue {
-        if (path !== "") return super.getData(path, opts);
-        let result: unknown[] = [];
-        if (Array.isArray(this.data)) {
-            // make a copy, and recurse
-            result = this.data.slice();
-            result.forEach((value, i) => {
-                const v = makeSyncable(this.document, value);
-                if (v instanceof Syncable) {
-                    result[i] = v.getData("", opts);
-                }
-            });
-        }
-        return result;
-    }
-
-    /**
      * Return a data object with all the changed objects since a version
      * @param version (string)
      * @returns {*} this object and all its changed properties
@@ -799,8 +777,9 @@ export class SyncableArray extends Syncable {
 
             // pass on the merged array to other clients, with the time of the change that won
             // (also a newer remote change that didn't change the values here, so its time is passed on)
-            if (newRemovals.size || (before.length !== this.data.length) ||
-                before.some((value, i) => value !== this.data[i]) || (otherIsNewer && (remoteTime > localTime))) {
+            const valuesChanged = (before.length !== this.data.length) || before.some((value, i) => value !== this.data[i]);
+            if (valuesChanged) this.document.markChanged(this.data);
+            if (newRemovals.size || valuesChanged || (otherIsNewer && (remoteTime > localTime))) {
                 this.adoptChange(otherIsNewer ? remoteTime : localTime);
             }
             if (newRemovals.size) {
@@ -824,6 +803,7 @@ export class SyncableArray extends Syncable {
             writableRemoved(arrayState)[state.id] = placementTime(state);
             this.document.invalidateIndex();
         }
+        this.document.markChanged(this.data);
         return this.wrap(value);
     }
 
@@ -897,6 +877,7 @@ export class SyncableArray extends Syncable {
     public reverse(): this {
         this.updateState();
         this.data.reverse();
+        this.document.markChanged(this.data);
         return this;
     }
 
@@ -924,6 +905,7 @@ export class SyncableArray extends Syncable {
             this.updateState();
             // one by one: when the same removed object is inserted twice, it is moved and then copied
             elements.forEach((element, i) => this.data.splice(index + i, 0, this.insertValue(element)));
+            this.document.markChanged(this.data);
         }
         return removed;
     }
@@ -940,6 +922,7 @@ export class SyncableArray extends Syncable {
     public sort(comparefn?: (a: AnyValue, b: AnyValue) => number): this {
         this.data.sort(comparefn && ((a, b) => comparefn(this.wrap(a), this.wrap(b))));
         this.updateState();
+        this.document.markChanged(this.data);
         return this;
     }
 }

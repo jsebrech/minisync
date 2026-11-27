@@ -107,4 +107,14 @@ describe("Publisher", () => {
         publisher.stream({ signal: late.signal });
         assert.equal(publisher.streamCount, 0);
     });
+
+    it("keeps finding the objects inside an array that moved, after the place it came from was looked into", () => {
+        // the removed key a is looked into before a is found again by reference, under the moved object n
+        const prev = deepFreeze({ _s: { id: "root" }, a: [1, row("v", "V")], b: { _s: { id: "b" } }, n: { _s: { id: "n" } } });
+        const publisher = new Publisher("doc", prev, "v1");
+        const next = deepFreeze({ _s: { id: "root" }, b: { _s: { id: "b" }, y: { _s: { id: "n" }, y: prev.a } } });
+        publisher.publish(next, { version: "v2", source: "local" });
+        assert.equal(publisher.index.pathOf("v"), "/b/y/y/1");
+        assert.equal(publisher.index.pathOf("n"), "/b/y");
+    });
 });

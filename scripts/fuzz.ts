@@ -13,6 +13,9 @@
  * --skew             the most seconds the clock of a client is ahead or behind (0: all clocks are the same).
  *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
  *
+ * Every client keeps a stream open, and after every step its published tree (what its streams were sent) must be
+ * its data, so the changes the Document tracks for streams are checked against every merge.
+ *
  * The first diverging run is minimized to the shortest list of steps that still diverges, and printed.
  * Exits with an error code if any run diverged.
  */
@@ -375,6 +378,15 @@ function checkIndex(client: Document, seen: Set<string>): void {
 }
 
 /**
+ * Check that the published tree of a client (with a stream open) is its data
+ */
+function checkPublished(client: Document): void {
+    if (canonical(client.getSnapshot().data) !== canonical(client.getData("", { ids: true }))) {
+        throw new Error(`the published tree of ${client.getClientID()} is out of date`);
+    }
+}
+
+/**
  * Replay steps and synchronize all clients
  * @return null if they have the same data, otherwise their data or the error that occurred
  */
@@ -383,16 +395,24 @@ function diverges(steps: Step[]): string[] | null {
     idSeed = runSeed;
     try {
         const clients = createClients();
+        // streams that aren't read: only their published tree is checked
+        const streams = new AbortController();
+        for (const client of clients) client.stream({ signal: streams.signal });
         const seen = new Set<string>();
         for (const step of steps) {
             step.run(clients);
-            for (const client of clients) checkIndex(client, seen);
+            for (const client of clients) {
+                checkIndex(client, seen);
+                checkPublished(client);
+            }
         }
         for (let round = 0; round < 4; round++) {
             for (let from = 0; from < 3; from++) {
                 for (let to = 0; to < 3; to++) if (from !== to) syncStep(from, to).run(clients);
             }
         }
+        for (const client of clients) checkPublished(client);
+        streams.abort();
         const data = clients.map((client) => canonical(client.getData()));
         if ((data[0] !== data[1]) || (data[1] !== data[2])) return data;
         // a full snapshot must restore to the same data

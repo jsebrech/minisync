@@ -1,5 +1,8 @@
 import * as base64 from "./base64.ts";
-import { copyData } from "./json/helpers.ts";
+import { type Container, copyData, isContainer } from "./json/helpers.ts";
+import { formatPointer } from "./json/pointer.ts";
+import { nodeID } from "./json/tree.ts";
+import { Publisher, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import {initState, Syncable, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
@@ -25,6 +28,15 @@ export class Document extends Syncable {
     private index: Map<ObjectID, Located>|null = null;
     // while merging, the objects and arrays that moved to another place: their old place, and their new parent
     private moved: [Located, Syncable][] = [];
+    // Streams. Only while one is open there is a publisher, with the published tree, and changes are tracked
+    private publisher: Publisher|null = null;
+    // the objects and arrays whose data changed since the last publish
+    private readonly dirty = new Set<AnyWithState>();
+    // the node in the published tree of each object and array (it can be out of date, see buildTree)
+    private published = new WeakMap<AnyWithState, Container>();
+    // whether a merge changed anything since the last publish
+    private mergedSinceFlush = false;
+    private flushScheduled = false;
 
     /**
      * Document class constructor
@@ -92,6 +104,127 @@ export class Document extends Syncable {
         const id = syncable?.getID();
         if ((id === undefined) || !this.locate(id)) throw new Error("not an object or array of this document");
         return id;
+    }
+
+    /**
+     * Returns the current place of an object or array
+     * @param id its id
+     * @returns its JSON Pointer ("" for the document itself), null if it isn't in the document
+     */
+    public pathOf(id: ObjectID): string|null {
+        let located = this.locate(id);
+        if (!located) return null;
+        const tokens: string[] = [];
+        while (located.parent) {
+            const parent: AnyWithState = located.parent;
+            tokens.push(Array.isArray(parent) ? String(parent.indexOf(located.data)) : located.key);
+            located = this.locate(parent._s.id)!;
+        }
+        return formatPointer(tokens.reverse());
+    }
+
+    /**
+     * A stream of the document: a snapshot (getData('', {ids: true}) at the document's version), 
+     * then every change as JSON Patch operations.
+     * It ends when it is cancelled (or a for await loop over it is left) or the signal aborts.
+     * Changes are tracked only while a stream is open.
+     */
+    public stream(opts: { signal?: AbortSignal } = {}): ReadableStream<StreamMessage> {
+        if (this.publisher) {
+            // the edits made before it opened are a change for the streams already open
+            this.flush();
+        } else {
+            this.published = new WeakMap();
+            this.publisher = new Publisher(this.getID(), this.buildTree(null), this.getDocVersion(), {
+                onIdle: () => this.stopTracking(),
+            });
+        }
+        const stream = this.publisher.stream(opts);
+        // a stream with an aborted signal is closed at once
+        if (!this.publisher.streamCount) this.stopTracking();
+        return stream;
+    }
+
+    /**
+     * The snapshot message of the document (after the pending edits were sent on the open streams)
+     * @internal
+     */
+    public getSnapshot(): SnapshotMessage {
+        this.flush();
+        return this.publisher?.snapshot() ??
+            { type: "snapshot", docId: this.getID(), version: this.getDocVersion(), data: this.buildTree(null) };
+    }
+
+    /**
+     * The data of an object or array changed (only recorded while a stream is open)
+     * @internal
+     */
+    public markChanged(data: AnyWithState): void {
+        if (!this.publisher) return;
+        this.dirty.add(data);
+        this.scheduleFlush();
+    }
+
+    private scheduleFlush(): void {
+        if (this.flushScheduled) return;
+        this.flushScheduled = true;
+        queueMicrotask(() => {
+            this.flushScheduled = false;
+            this.flush();
+        });
+    }
+
+    /**
+     * Publish the changes since the last publish on the open streams, as one message
+     * (also when only the version moved, so the version chain holds). Nothing if nothing changed.
+     * @internal
+     */
+    public flush(): void {
+        const publisher = this.publisher;
+        if (!publisher) return;
+        const next = this.buildTree(publisher);
+        const source = this.mergedSinceFlush ? "remote" : "local";
+        this.dirty.clear();
+        this.mergedSinceFlush = false;
+        publisher.publish(next, { version: this.getDocVersion(), source });
+    }
+
+    private stopTracking(): void {
+        this.publisher = null;
+        this.dirty.clear();
+        this.mergedSinceFlush = false;
+    }
+
+    /**
+     * A published tree of the document: frozen plain JSON with `_s: {id}` on every object.
+     * With the publisher of the current tree, only the changed objects and arrays and everything above them get new
+     * nodes, every other node of the current tree is reused. Without one, the whole tree is built.
+     */
+    private buildTree(publisher: Publisher|null): Container {
+        const index = publisher?.index;
+        // whether a node is in the current tree: an object is the node of its id there, an array is in a node
+        // that is (nodes are frozen, so a node that was linked to a parent is still in that parent).
+        // A node that isn't current can be out of date: its data changed while it was out of the tree
+        const isCurrent = (node: Container): boolean => {
+            const id = nodeID(node);
+            if (id !== undefined) return index!.nodeOf(id) === node;
+            const link = index!.linkOf(node);
+            return !!link && isCurrent(link.parent);
+        };
+        // the nodes above the changed ones must be copied (above a node that isn't current, nothing is current)
+        const above = new Set<Container>();
+        for (const data of index ? this.dirty : []) {
+            const node = this.published.get(data);
+            for (let link = node && index!.linkOf(node); link && !above.has(link.parent); link = index!.linkOf(link.parent)) above.add(link.parent);
+        }
+        const build = (data: AnyWithState): Container => {
+            const previous = index && this.published.get(data);
+            if (previous && !this.dirty.has(data) && !above.has(previous) && isCurrent(previous)) return previous;
+            const node = publishedNode(data, build);
+            this.published.set(data, node);
+            return node;
+        };
+        return build(this.getInternalData());
     }
 
     /**
@@ -199,8 +332,10 @@ export class Document extends Syncable {
      * @internal
      */
     public nextDocVersion(): Version {
-        return this.getState().v =
-            base64.nextVersion(this.getState().v, 10);
+        const version = this.getState().v = base64.nextVersion(this.getState().v, 10);
+        // every version move is sent while streams are open
+        if (this.publisher) this.scheduleFlush();
+        return version;
     }
 
     /**
@@ -289,6 +424,8 @@ export class Document extends Syncable {
      * (use getChangesForClient to send to another client without them)
      */
     public getChanges(fromVersion?: Version): ChangesObject {
+        // the version of a saved document is that of the last message on the streams
+        this.flush();
         // read without getPeers(), which would add an empty list to the document's state
         const peers = this.getState().peers;
         return {
@@ -337,8 +474,11 @@ export class Document extends Syncable {
             if (data.changes) {
                 // the index stays as it is while merging, so objects can be found also if a removal is merged first
                 this.locate(this.getID());
+                const version = this.getDocVersion();
                 this.mergeChanges(data.changes, data.changesSince, clientState);
                 this.finishMerge();
+                // whatever a merge changes moves the version: then the next message is a remote change
+                if (this.publisher && (this.getDocVersion() !== version)) this.mergedSinceFlush = true;
             }
             clientState.lastReceived = data.fromVersion;
 
@@ -423,6 +563,18 @@ function indexObjects(
         }
     }
     return index;
+}
+
+/**
+ * A frozen node of a published tree for an object or array: its data, the state of an object reduced to `{id}`,
+ * with the node of each object or array in it made by `child`
+ */
+function publishedNode(data: AnyWithState, child: (data: AnyWithState) => Container): Container {
+    const value = (item: unknown) => isContainer(item) ? child(item as AnyWithState) : item;
+    if (Array.isArray(data)) return Object.freeze(data.map(value)) as Container;
+    const node: Record<string, unknown> = { _s: Object.freeze({ id: data._s.id }) };
+    for (const key of Object.keys(data)) if (key !== "_s") node[key] = value(data[key]);
+    return Object.freeze(node);
 }
 
 /** Throws if a changes object is in a different format version than this version of minisync supports */

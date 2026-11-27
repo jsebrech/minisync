@@ -71,5 +71,55 @@ function deltaAfter(doc: Document, edit: (doc: Document) => void): unknown {
     report("map: merge into peer", `${ms.toFixed(0)} ms`);
 }
 
+// streams: the time of an edit of one row, and of a merge of one row from a peer (with their flush),
+// without a stream and with one open (unread)
+{
+    const row = (i: number) => ({ text: `row number ${i}`, level: 1 + (i % 3), done: false });
+    const layouts: [string, () => object, (i: number) => string][] = [
+        ["flat array", () => ({ rows: Array.from({ length: rows }, (_, i) => row(i)) }), (i) => `/rows/${i % rows}/text`],
+        ["sections of 100", () => ({
+            sections: Array.from({ length: Math.ceil(rows / 100) }, (_, s) => ({
+                rows: Array.from({ length: Math.min(100, rows - s * 100) }, (_, i) => row(s * 100 + i)),
+            })),
+        }), (i) => `/sections/${(i * 7) % Math.ceil(rows / 100)}/rows/${i % Math.min(100, rows)}/text`],
+    ];
+    const edits = 50;
+    for (const [name, data, path] of layouts) {
+        for (const streaming of [false, true]) {
+            const doc = minisync.create(data());
+            const controller = new AbortController();
+            if (streaming) doc.stream({ signal: controller.signal });
+            // warm up
+            for (let i = 0; i < 5; i++) {
+                doc.set(path(i), "warm " + i);
+                doc.flush();
+            }
+            const [, ms] = time(() => {
+                for (let i = 0; i < edits; i++) {
+                    doc.set(path(i * 13), "edit " + i);
+                    doc.flush();
+                }
+            });
+            report(`${name}: edit 1 row, ${streaming ? "1 stream" : "no stream"}`, `${(ms / edits).toFixed(2)} ms`);
+            // a merge of one edited row from a peer that is up to date (with its flush)
+            const peer = minisync.create(json(doc.getChanges()));
+            doc.applyChanges(json(peer.getChangesForClient(doc.getClientID())));
+            doc.flush();
+            const merges = 20;
+            let mergeMs = 0;
+            for (let i = 0; i < merges; i++) {
+                peer.set(path(i * 17), "peer " + i);
+                const delta = json(peer.getChangesForClient(doc.getClientID()));
+                mergeMs += time(() => {
+                    doc.applyChanges(delta);
+                    doc.flush();
+                })[1];
+            }
+            controller.abort();
+            report(`${name}: merge 1 row, ${streaming ? "1 stream" : "no stream"}`, `${(mergeMs / merges).toFixed(2)} ms`);
+        }
+    }
+}
+
 console.log(`${rows} rows`);
-for (const [name, value] of results) console.log(`  ${name.padEnd(36)} ${value}`);
+for (const [name, value] of results) console.log(`  ${name.padEnd(40)} ${value}`);

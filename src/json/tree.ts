@@ -129,8 +129,29 @@ export class TreeIndex {
      * visited get their children linked, and the ids that left are dropped
      */
     update(next: unknown, scan: IndexUpdate): void {
+        // an object the diff only saw in the tree it started from can still be in the next tree: inside a container
+        // that moved by reference, which the diff looked into where it was before it found it again
+        const inMoved = new Map<Container, boolean>();
+        const isInMoved = (node: Container): boolean => {
+            const walked: Container[] = [];
+            let current = node;
+            let result: boolean|undefined;
+            while (result === undefined) {
+                if (scan.refMoved.has(current)) {
+                    result = true;
+                } else if (inMoved.has(current)) {
+                    result = inMoved.get(current)!;
+                } else {
+                    walked.push(current);
+                    const link = this.links.get(current);
+                    if (link) current = link.parent; else result = false;
+                }
+            }
+            for (const n of walked) inMoved.set(n, result);
+            return result;
+        };
         for (const [id, node] of scan.prevIds) {
-            if (!scan.nextIds.has(id) && (this.byId.get(id) === node)) this.byId.delete(id);
+            if (!scan.nextIds.has(id) && (this.byId.get(id) === node) && !isInMoved(node)) this.byId.delete(id);
         }
         for (const node of scan.nextVisited) {
             const id = nodeID(node);
@@ -159,5 +180,5 @@ export interface IndexUpdate {
     /** the containers of the next tree the diff visited: their children are linked again */
     nextVisited: Iterable<Container>;
     /** containers in both trees (===) at another place, not looked into */
-    refMoved: Iterable<Container>;
+    refMoved: ReadonlySet<Container>;
 }
