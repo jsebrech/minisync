@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import * as minisync from "./minisync.ts";
 import type { Document } from "./document.ts";
 import type { ChangeMessage, SnapshotMessage, StreamMessage } from "./publisher.ts";
+import { PatchError, type PatchOp } from "./json/patch.ts";
 import { applyToTree } from "./test-utils.ts";
 
 // the Document's side of streams: its published tree, the messages it sends, and its versions
@@ -439,6 +440,196 @@ describe("Document streams", () => {
             assert.equal(doc.pathOf(doc.get("/a/0/k~1~0").getID()), "/a/0/k~1~0");
             assert.equal(doc.pathOf(removed.getID()), null);
             assert.equal(doc.pathOf("unknown"), null);
+        });
+    });
+
+    describe("applyPatch", () => {
+        const failsWith = (reason: string) => (e: unknown) => (e instanceof PatchError) && (e.reason === reason);
+
+        it("applies a batch, enqueues its message before returning, and returns its version", async () => {
+            const doc = minisync.create({ rows: [{ text: "a" }, { text: "b" }], n: 1 });
+            const s = open(doc);
+            const rowId = doc.get("/rows/1").getID();
+            const { version } = doc.applyPatch([
+                { op: "replace", path: "/rows/0/text", value: "A" },
+                { op: "add", path: "/rows/-", value: { text: "c" } },
+                { op: "remove", path: "/n" },
+                { op: "add", path: "/rows/0", value: 0 },
+                { op: "copy", from: "/rows/3", path: "/copied" },
+                { op: "test", path: "/rows/2/_s/id", value: rowId },
+            ], { source: "tab-1", batchId: "b1" });
+            assert.equal(version, doc.getDocVersion());
+            await tick();
+            const changes = s.changes();
+            assert.equal(changes.length, 1);
+            assert.equal(changes[0].source, "tab-1");
+            assert.equal(changes[0].batchId, "b1");
+            assert.equal(changes[0].version, version);
+            assert.deepEqual(doc.getData(), {
+                rows: [0, { text: "A" }, { text: "b" }, { text: "c" }], copied: { text: "c" },
+            });
+            assert.notEqual(doc.get("/copied").getID(), doc.get("/rows/3").getID());
+            assertInStep(doc, s.messages);
+        });
+
+        it("enqueues its message before it returns, apart from edits made right after it", async () => {
+            const doc = minisync.create({ a: 1 });
+            const s = open(doc);
+            const { version } = doc.applyPatch([{ op: "replace", path: "/a", value: 2 }], { source: "tab" });
+            doc.getProxy().a = 3;
+            await tick();
+            assert.deepEqual(s.changes().map((m) => [m.source, m.version === version]), [["tab", true], ["local", false]]);
+            assertInStep(doc, s.messages);
+        });
+
+        it("is an ordinary local edit without options, synced to peers", async () => {
+            const [c1, c2] = synced({ rows: [{ text: "a" }] });
+            const s = open(c1);
+            c1.applyPatch([{ op: "add", path: "/rows/1", value: { text: "b" } }]);
+            await tick();
+            assert.equal(s.changes()[0].source, "local");
+            assert.equal(s.changes()[0].batchId, undefined);
+            send(c1, c2);
+            assert.deepEqual(c2.getData(), { rows: [{ text: "a" }, { text: "b" }] });
+        });
+
+        it("sends pending proxy edits as their own message first", async () => {
+            const doc = minisync.create({ a: 1, b: 1 });
+            const s = open(doc);
+            await tick();
+            doc.getProxy().a = 2;
+            doc.applyPatch([{ op: "replace", path: "/b", value: 2 }], { source: "tab", batchId: "x" });
+            await tick();
+            assert.deepEqual(s.changes().map((m) => [m.source, m.batchId, m.ops]), [
+                ["local", undefined, [{ op: "replace", path: "/a", value: 2 }]],
+                ["tab", "x", [{ op: "replace", path: "/b", value: 2 }]],
+            ]);
+            assertInStep(doc, s.messages);
+        });
+
+        it("leaves the document and its versions untouched on failure, and sends no message", async () => {
+            const doc = minisync.create({ rows: [{ text: "a" }] });
+            const s = open(doc);
+            await tick();
+            const before = json(doc.getChanges());
+            assert.throws(() => doc.applyPatch([
+                { op: "replace", path: "/rows/0/text", value: "b" },
+                { op: "test", path: "/rows/0/text", value: "a" },
+            ]), failsWith("test"));
+            assert.throws(() => doc.applyPatch([
+                { op: "add", path: "/x", value: 1 },
+                { op: "remove", path: "/rows/5" },
+            ]), (e) => failsWith("missing")(e) && ((e as PatchError).opIndex === 1));
+            assert.deepEqual(json(doc.getChanges()), before);
+            await quiet(s);
+            assert.equal(s.changes().length, 0);
+        });
+
+        it("validates all or nothing with no stream open", () => {
+            const doc = minisync.create({ a: 1, rows: [] });
+            const version = doc.getDocVersion();
+            assert.throws(() => doc.applyPatch([
+                { op: "replace", path: "/a", value: 2 },
+                { op: "add", path: "/rows/_s", value: 1 },
+            ]), failsWith("forbidden"));
+            assert.deepEqual(doc.getData(), { a: 1, rows: [] });
+            assert.equal(doc.getDocVersion(), version);
+            assert.equal(tracking(doc), false);
+            const result = doc.applyPatch([{ op: "replace", path: "/a", value: 2 }]);
+            assert.deepEqual(doc.getData(), { a: 2, rows: [] });
+            assert.equal(result.version, doc.getDocVersion());
+            assert.equal(tracking(doc), false);
+        });
+
+        it("resolves ids to the objects' current places", () => {
+            const doc = minisync.create({ rows: [{ text: "a" }, { text: "b" }] });
+            const id = doc.get("/rows/1").getID();
+            doc.get("/rows").unshift({ text: "new" });
+            doc.applyPatch([{ op: "replace", path: "/rows/1/text", value: "B", ids: { "/rows/1": id } }]);
+            assert.deepEqual(doc.getData(), { rows: [{ text: "new" }, { text: "a" }, { text: "B" }] });
+            assert.throws(() => doc.applyPatch([
+                { op: "remove", path: "/rows/1", ids: { "/rows/1": "unknown" } },
+            ]), failsWith("missing"));
+        });
+
+        it("copies through the document, so a copy and the objects in it are new objects", async () => {
+            const doc = minisync.create({ rows: [{ text: "a", more: { x: 1 } }] });
+            const s = open(doc);
+            doc.applyPatch([{ op: "copy", from: "/rows/0", path: "/rows/-" }]);
+            await tick();
+            assert.deepEqual(doc.getData(), { rows: [{ text: "a", more: { x: 1 } }, { text: "a", more: { x: 1 } }] });
+            assert.notEqual(doc.get("/rows/1").getID(), doc.get("/rows/0").getID());
+            assert.notEqual(doc.get("/rows/1/more").getID(), doc.get("/rows/0/more").getID());
+            assertInStep(doc, s.messages);
+        });
+
+        it("throws a PatchError for a malformed batch", () => {
+            const doc = minisync.create({ a: 1 });
+            for (const ops of [{ op: "add" }, [null], [42], [{ op: "add", path: "/b" }]]) {
+                assert.throws(() => doc.applyPatch(ops as PatchOp[]), failsWith("invalid"), JSON.stringify(ops));
+            }
+            assert.deepEqual(doc.getData(), { a: 1 });
+        });
+
+        it("keeps the id of a moved object, and other clients merge it as a move", async () => {
+            const [c1, c2] = synced({ a: [{ x: 1 }], b: [] });
+            const id = c1.get("/a/0").getID();
+            const s1 = open(c1);
+            const s2 = open(c2);
+            c1.applyPatch([{ op: "move", from: "/a/0", path: "/b/-" }]);
+            assert.equal(c1.pathOf(id), "/b/0");
+            await tick();
+            assert.deepEqual(s1.changes()[0].ops, [{ op: "move", from: "/a/0", path: "/b/0" }]);
+            send(c1, c2);
+            await tick();
+            assert.equal(c2.pathOf(id), "/b/0");
+            assert.deepEqual(s2.changes()[0].ops, [{ op: "move", from: "/a/0", path: "/b/0" }]);
+            assertInStep(c2, s2.messages);
+        });
+
+        it("moves a value between keys of an object and within an array", () => {
+            const doc = minisync.create({ o: { k: { y: 1 } }, a: [1, 2, 3], p: "s" });
+            const id = doc.get("/o/k").getID();
+            doc.applyPatch([
+                { op: "move", from: "/o/k", path: "/o/m" },
+                { op: "move", from: "/a/0", path: "/a/2" },
+                { op: "move", from: "/p", path: "/a/0" },
+            ]);
+            assert.deepEqual(doc.getData(), { o: { m: { y: 1 } }, a: ["s", 2, 3, 1] });
+            assert.equal(doc.pathOf(id), "/o/m");
+        });
+
+        it("ignores _s in added values: new objects get ids from the document", () => {
+            const doc = minisync.create({ rows: [{ text: "a" }] });
+            const existing = doc.get("/rows/0").getID();
+            doc.applyPatch([
+                { op: "add", path: "/rows/-", value: { _s: { id: existing }, text: "b", inner: { _s: { id: "x" } } } },
+                { op: "replace", path: "/rows/0", value: { _s: { id: "y" }, text: "c" } },
+            ]);
+            assert.deepEqual(doc.getData(), { rows: [{ text: "c" }, { text: "b", inner: {} }] });
+            const ids = [doc.get("/rows/0").getID(), doc.get("/rows/1").getID(), doc.get("/rows/1/inner").getID()];
+            for (const id of ids) assert.ok(![existing, "x", "y"].includes(id));
+        });
+
+        it("sends no message for a batch that changes nothing, and returns the current version", async () => {
+            const doc = minisync.create({ a: 1 });
+            const s = open(doc);
+            await tick();
+            const version = doc.getDocVersion();
+            assert.deepEqual(doc.applyPatch([]), { version });
+            assert.deepEqual(doc.applyPatch([{ op: "test", path: "/a", value: 1 }]), { version });
+            await quiet(s);
+            assert.equal(s.changes().length, 0);
+        });
+
+        it("sends the message of a patch in the same tick as opening a stream after the snapshot", async () => {
+            const doc = minisync.create({ a: 1 });
+            const s = open(doc);
+            doc.applyPatch([{ op: "replace", path: "/a", value: 2 }], { source: "tab" });
+            await tick();
+            assert.deepEqual(s.messages.map((m) => m.type), ["snapshot", "change"]);
+            assert.equal(s.changes()[0].source, "tab");
+            assertInStep(doc, s.messages);
         });
     });
 });

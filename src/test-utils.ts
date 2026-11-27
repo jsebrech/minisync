@@ -87,9 +87,9 @@ export class MemoryStorage implements Storage {
     }
 }
 
-/** Apply a batch of JSON Patch ops to a plain tree, returning the new tree */
+/** Apply a batch of JSON Patch ops to a plain tree, returning the new tree (ids included, as for a change message) */
 export function applyToTree(tree: unknown, ops: PatchOp[]): unknown {
-    return applyOps(tree, TreeIndex.of(tree), ops).root;
+    return applyOps(tree, TreeIndex.of(tree), ops, { withMeta: true }).root;
 }
 
 /** Freeze a value and everything in it, as a published tree is */

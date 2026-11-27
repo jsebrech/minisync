@@ -169,10 +169,14 @@ export interface ApplyResult {
 /**
  * Apply a batch of ops to a published tree, copy on write. All or nothing: the source is never written to.
  * Ops with ids resolve them against the state the ops before them left.
+ * @param opts withMeta: put the `_s` of the values that add and replace put in, their ids, in the tree too
+ * (for applying a change message). Without it `_s` is left out (for an edit: only the Document makes ids)
  * @throws PatchError, with the index of the op that failed
  */
-export function applyOps(tree: unknown, index: TreeIndex, ops: readonly PatchOp[]): ApplyResult {
-    const batch = new Batch(tree, index, false);
+export function applyOps(
+    tree: unknown, index: TreeIndex, ops: readonly PatchOp[], opts: { withMeta?: boolean } = {}
+): ApplyResult {
+    const batch = new Batch(tree, index, false, !!opts.withMeta);
     batch.run(ops);
     return { root: batch.root, resolved: batch.resolved };
 }
@@ -203,6 +207,8 @@ class Batch implements Locator {
     readonly annotated: PatchOp[] = [];
     private readonly base: TreeIndex;
     private readonly annotating: boolean;
+    /** put the _s of the values that add and replace put in in the tree (otherwise it is left out) */
+    private readonly withMeta: boolean;
     /** the containers made in this batch, which may be written to (and are frozen at the end) */
     private readonly owned = new Set<Container>();
     /** links and ids changed in this batch, on top of the base index */
@@ -212,10 +218,11 @@ class Batch implements Locator {
     private readonly copies = new Map<Container, Container>();
     private opIndex = 0;
 
-    constructor(tree: unknown, base: TreeIndex, annotating: boolean) {
+    constructor(tree: unknown, base: TreeIndex, annotating: boolean, withMeta = false) {
         this.root = tree;
         this.base = base;
         this.annotating = annotating;
+        this.withMeta = withMeta;
     }
 
     // --- locating: the source index, with this batch's changes on top ---
@@ -292,13 +299,13 @@ class Batch implements Locator {
     private applyOne(op: PatchOp, path: string[], from: string[]|undefined): void {
         switch (op.op) {
             case "add":
-                this.insert(path, this.importValue(op.value, false), false);
+                this.insert(path, this.importValue(op.value, !this.withMeta), false);
                 break;
             case "remove":
                 this.remove(path);
                 break;
             case "replace":
-                this.insert(path, this.importValue(op.value, false), true);
+                this.insert(path, this.importValue(op.value, !this.withMeta), true);
                 break;
             case "copy":
                 this.insert(path, this.importValue(this.read(from!), true), false);

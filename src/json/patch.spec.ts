@@ -166,6 +166,29 @@ describe("patch", () => {
             assert.deepEqual(next.other.copied, { text: "B", sub: { x: 1 } });
         });
 
+        it("leaves _s out of added values, also an id already in the tree, and keeps it withMeta", () => {
+            const tree = make();
+            const ops: PatchOp[] = [
+                { op: "add", path: "/rows/-", value: row("a", "copy of A", { sub: { _s: { id: "x" } } }) },
+                { op: "replace", path: "/other", value: { _s: { foo: 1 }, z: 1 } },
+                { op: "test", path: "/rows/0", value: row("a", "A") },
+            ];
+            const next = applyOps(tree, TreeIndex.of(tree), ops).root as AnyRow;
+            assert.deepEqual(next.rows[2], { text: "copy of A", sub: {} });
+            assert.deepEqual(next.other, { z: 1 });
+            // withMeta, _s is kept: an id that is already there fails, a new one is added with its id
+            const withMeta = (ops: PatchOp[]) => applyOps(tree, TreeIndex.of(tree), ops, { withMeta: true }).root;
+            assert.throws(() => withMeta(ops.slice(0, 1)), (e) => (e instanceof PatchError) && (e.reason === "invalid"));
+            const added = withMeta([{ op: "add", path: "/rows/-", value: row("c", "C") }]) as AnyRow;
+            assert.deepEqual(added.rows[2], row("c", "C"));
+            // what isn't JSON is still rejected
+            const reject = (value: unknown) => assert.throws(
+                () => applyOps(tree, TreeIndex.of(tree), [{ op: "add", path: "/n", value }]),
+                (e) => (e instanceof PatchError) && ["invalid", "forbidden"].includes(e.reason));
+            reject({ n: NaN });
+            reject(JSON.parse('{"__proto__": {}}'));
+        });
+
         it("returns the ops as they applied, with concrete pointers", () => {
             const tree = make();
             const ops: PatchOp[] = [

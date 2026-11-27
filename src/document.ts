@@ -1,9 +1,10 @@
 import * as base64 from "./base64.ts";
 import { type Container, copyData, isContainer } from "./json/helpers.ts";
-import { formatPointer } from "./json/pointer.ts";
-import { nodeID } from "./json/tree.ts";
+import { applyOps, type PatchOp } from "./json/patch.ts";
+import { formatPointer, parsePointer } from "./json/pointer.ts";
+import { nodeID, TreeIndex } from "./json/tree.ts";
 import { Publisher, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
-import {initState, Syncable, syncableOf} from "./syncable.ts";
+import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
@@ -146,6 +147,59 @@ export class Document extends Syncable {
     }
 
     /**
+     * Apply a JSON Patch (RFC 6902) to the document, all or nothing. Ops may carry `ids`: the id of the object at a
+     * prefix of their path or from, which is then resolved to that object's current place.
+     * `_s` in added values is ignored: new objects get their ids from the document, only a move keeps an object's id.
+     * The edits made before it are sent as a change of their own first, then the patch is sent as one change
+     * (on every open stream, before this returns). A patch that changes nothing sends nothing.
+     * @param ops the operations
+     * @param opts source: who made the change (default "local"), batchId: passed on in the change message
+     * @returns the document's version after the patch
+     * @throws PatchError, and then nothing changed
+     */
+    public applyPatch(ops: PatchOp[], opts: { source?: string; batchId?: string } = {}): { version: Version } {
+        // the edits before it are a change of their own
+        this.flush();
+        // check the patch on the published tree (with no stream open, on one built for this call),
+        // which gives the ops with concrete pointers, valid one after the other
+        const tree = this.publisher?.root ?? this.buildTree(null);
+        const { resolved } = applyOps(tree, this.publisher?.index ?? TreeIndex.of(tree), ops);
+        // then make the same edits to the document. The Syncables copy what is put in, with new ids,
+        // except an object or array taken out of the document, which they move (it keeps its id)
+        for (const op of resolved) {
+            if (op.op === "test") continue;
+            const value = (op.op === "move") ? this.takeAt(op.from!) : (op.op === "copy") ? this.get(op.from!) : op.value;
+            if (op.op === "remove") this.takeAt(op.path);
+            else this.putAt(op.path, value, op.op === "replace");
+        }
+        this.flush({ source: opts.source ?? "local", batchId: opts.batchId });
+        return { version: this.getDocVersion() };
+    }
+
+    /** Take the value at a pointer out of the document */
+    private takeAt(pointer: string): unknown {
+        const [parent, key] = this.parentOf(pointer);
+        return (parent instanceof SyncableArray) ? parent.splice(Number(key), 1)[0] : parent.remove(key);
+    }
+
+    /** Put a value at a pointer: inserted in an array (or replacing what is there), set in an object */
+    private putAt(pointer: string, value: unknown, replace: boolean): void {
+        const [parent, key] = this.parentOf(pointer);
+        if (parent instanceof SyncableArray) {
+            parent.splice((key === "-") ? parent.length : Number(key), replace ? 1 : 0, value);
+        } else {
+            parent.set(formatPointer([key]), value);
+        }
+    }
+
+    /** The object or array a pointer is in, and the pointer's last token */
+    private parentOf(pointer: string): [Syncable, string] {
+        const tokens = parsePointer(pointer);
+        const key = tokens.pop()!;
+        return [this.get(formatPointer(tokens)) as Syncable, key];
+    }
+
+    /**
      * The snapshot message of the document (after the pending edits were sent on the open streams)
      * @internal
      */
@@ -177,16 +231,17 @@ export class Document extends Syncable {
     /**
      * Publish the changes since the last publish on the open streams, as one message
      * (also when only the version moved, so the version chain holds). Nothing if nothing changed.
+     * @param meta the source and batch id of the message (by default "remote" after a merge, "local" otherwise)
      * @internal
      */
-    public flush(): void {
+    public flush(meta?: { source: string; batchId?: string }): void {
         const publisher = this.publisher;
         if (!publisher) return;
         const next = this.buildTree(publisher);
-        const source = this.mergedSinceFlush ? "remote" : "local";
+        const source = meta?.source ?? (this.mergedSinceFlush ? "remote" : "local");
         this.dirty.clear();
         this.mergedSinceFlush = false;
-        publisher.publish(next, { version: this.getDocVersion(), source });
+        publisher.publish(next, { version: this.getDocVersion(), source, batchId: meta?.batchId });
     }
 
     private stopTracking(): void {
