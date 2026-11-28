@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import * as minisync from "./minisync.ts";
-import type { Document } from "./document.ts";
-import type { ChangeMessage, SnapshotMessage, StreamMessage } from "./publisher.ts";
-import { PatchError, type PatchOp } from "./json/patch.ts";
+import * as minisync from "../minisync.ts";
+import type { Document } from "../document.ts";
+import type { ChangeMessage, SnapshotMessage, StreamMessage } from "../publisher.ts";
+import { PatchError, type PatchOp } from "../json/patch.ts";
 import { applyToTree } from "./test-utils.ts";
 
 // the Document's side of streams: its published tree, the messages it sends, and its versions

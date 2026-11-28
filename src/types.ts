@@ -1,3 +1,6 @@
+import type { PatchOp } from "./json/patch.ts";
+import type { StreamMessage } from "./publisher.ts";
+
 export type Version = string;
 export type ClientID = string;
 export type ObjectID = string;
@@ -182,4 +185,35 @@ export interface ChangesObjectVersion {
     dataType: ObjectDataType;
     /** format version, for future compatibility */
     version: number;
+}
+
+/** A batch of ops a mirror sends to its authority */
+export interface PatchBatch {
+    ops: PatchOp[];
+    /** made by the mirror per batch, reused when it is resent */
+    batchId: string;
+    /** made by the mirror once per tab session */
+    source: string;
+}
+
+/**
+ * The link between a mirror and the authority that holds its Document (a service worker, or a server).
+ * Minisync ships none: the app implements it for its wire (postMessage, WebSocket).
+ * The rules:
+ * 1. Messages come out in the order sent, unchanged, and none are lost silently: when any may have been lost,
+ *    the transport reconnects, and the authority sends a new snapshot.
+ * 2. A snapshot may come at any time, also without connect().
+ * 3. send() resolves when the authority accepted the batch, rejects with a PatchError when it refused it,
+ *    and with any other error when the outcome is unknown. It doesn't retry.
+ * 4. close() ends `messages` for good.
+ */
+export interface Transport {
+    /** every message the authority sends (from doc.stream()), over all reconnects */
+    readonly messages: ReadableStream<StreamMessage>;
+    /** ask the authority for a new stream, which starts with a snapshot on `messages` */
+    connect(): void;
+    /** the authority applies the batch: doc.applyPatch(ops, {source, batchId}) */
+    send(batch: PatchBatch): Promise<void>;
+    /** end `messages` */
+    close(): void;
 }

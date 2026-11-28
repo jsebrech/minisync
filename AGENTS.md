@@ -8,8 +8,8 @@ minisync is a library, without dependencies, for P2P synchronization of a JSON d
 
 Development needs Node 22.6 or later. TypeScript runs directly through `--experimental-strip-types`, with no build step for tests.
 
-- `npm test`: all specs (`src/**/*.spec.ts`, `node:test` and `node:assert/strict`).
-- A single spec file: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test src/syncable.spec.ts`.
+- `npm test`: all specs (`src/tests/**/*.spec.ts`, `node:test` and `node:assert/strict`).
+- A single spec file: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test src/tests/syncable.spec.ts`.
   Add `--test-name-pattern="..."` for a single test.
 - `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:coverage`.
 - `npm run test:dropbox`: Dropbox store tests against a real account (`DROPBOX_ACCESS_TOKEN` in `.env`).
@@ -39,7 +39,9 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
 - `LocalSync` saves to and restores from a device-local `Store` (localStorage, IndexedDB, memory).
 - `RemoteSync` saves to `RemoteStore`s (Dropbox, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files.
 
-**Tests.** Specs sit next to the code. `src/test-utils.ts` has helpers such as `setClientID`. The fuzzer
+**Tests.** Specs are in `src/tests/`, in the same folder layout as the code they test. `src/tests/test-utils.ts` has
+helpers such as `setClientID`. `src/tests/memory-transport.ts` has the in-memory authority, network and transport
+that the Mirror's specs and the fuzzer run against (its header explains how they fit together). The fuzzer
 (`scripts/fuzz.ts`) is the main protection against divergence: run it after any change to merging.
 
 ## Working in this repo

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { diffTrees } from "./diff.ts";
-import { PatchError, type PatchOp } from "./patch.ts";
-import { formatPointer, isPrefix, parsePointer } from "./pointer.ts";
+import { diffTrees } from "../../json/diff.ts";
+import { PatchError, type PatchOp } from "../../json/patch.ts";
+import { formatPointer, isPrefix, parsePointer } from "../../json/pointer.ts";
 import { applyToTree as apply, deepFreeze, row } from "../test-utils.ts";
 
 describe("diffTrees", () => {

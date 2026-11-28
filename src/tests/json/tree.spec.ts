@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { nodeID, TreeIndex } from "./tree.ts";
+import { nodeID, TreeIndex } from "../../json/tree.ts";
 
 describe("published trees", () => {
 

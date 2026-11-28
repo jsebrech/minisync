@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import type { Document } from "./document.ts";
-import type { Syncable } from "./syncable.ts";
-import type { AnyWithState } from "./types.ts";
-import { applyOps, type PatchOp } from "./json/patch.ts";
-import { TreeIndex } from "./json/tree.ts";
+import type { Document } from "../document.ts";
+import type { Syncable } from "../syncable.ts";
+import type { AnyWithState } from "../types.ts";
+import { applyOps, type PatchOp } from "../json/patch.ts";
+import { TreeIndex } from "../json/tree.ts";
 
 export function compareObjects(
     obj1: Record<string, unknown>|null, obj2: Record<string, unknown>|null, includeS?: boolean, path?: string

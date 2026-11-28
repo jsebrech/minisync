@@ -22,7 +22,7 @@
 import { parseArgs } from "node:util";
 import type { Document } from "../src/document.ts";
 import type { AnyValue } from "../src/types.ts";
-import { setClientID } from "../src/test-utils.ts";
+import { setClientID } from "../src/tests/test-utils.ts";
 
 const { values: args } = parseArgs({
     options: {

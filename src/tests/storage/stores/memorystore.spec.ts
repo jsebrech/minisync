@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach } from "node:test";
 import { typeOf } from "../../test-utils.ts";
-import * as storage from "../index.ts";
-import { MemoryStore } from "../index.ts";
+import * as storage from "../../../storage/index.ts";
+import { MemoryStore } from "../../../storage/index.ts";
 
 describe("storage - MemoryStore", () => {
 

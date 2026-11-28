@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatPointer, isPrefix, parsePointer } from "./pointer.ts";
+import { formatPointer, isPrefix, parsePointer } from "../../json/pointer.ts";
 
 describe("JSON Pointer", () => {
 

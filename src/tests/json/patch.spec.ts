@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { annotate, applyOps, PatchError, resolve, type PatchOp } from "./patch.ts";
-import { TreeIndex } from "./tree.ts";
+import { annotate, applyOps, PatchError, resolve, type PatchOp } from "../../json/patch.ts";
+import { TreeIndex } from "../../json/tree.ts";
 import { applyToTree as apply, deepFreeze, row } from "../test-utils.ts";
 
 /** the PatchError a batch throws */
