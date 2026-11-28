@@ -53,3 +53,12 @@ export function plainData(value: unknown, ids?: boolean): unknown {
     for (const key of Object.keys(value)) if (key !== "_s") result[key] = plainData(value[key], ids);
     return result;
 }
+
+/** Freeze a value and everything in it, as a published tree is */
+export function deepFreeze<T>(value: T): T {
+    if (isContainer(value) && !Object.isFrozen(value)) {
+        for (const item of Object.values(value)) deepFreeze(item);
+        Object.freeze(value);
+    }
+    return value;
+}

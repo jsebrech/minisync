@@ -5,7 +5,7 @@ import { formatPointer, parsePointer } from "./json/pointer.ts";
 import { nodeID, TreeIndex } from "./json/tree.ts";
 import { Publisher, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
-import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type ChangesObject, type ClientID, type ClientState,
+import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
 import { dateToString } from "./time-utils.ts";
@@ -18,7 +18,7 @@ import * as uid from "./uid.ts";
  * The Document is composed out of Syncable instances (wrappers around objects or arrays),
  * and primitive values. It can be nested arbitrarily deep, but all Syncables link back to the master Document.
  */
-export class Document extends Syncable {
+export class Document extends Syncable implements PatchTarget {
 
     /**
      * The Syncable wrapping each object and array in the document, so they are made once
@@ -157,7 +157,7 @@ export class Document extends Syncable {
      * @returns the document's version after the patch
      * @throws PatchError, and then nothing changed
      */
-    public applyPatch(ops: PatchOp[], opts: { source?: string; batchId?: string } = {}): { version: Version } {
+    public applyPatch(ops: PatchOp[], opts: PatchOptions = {}): { version: Version } {
         // the edits before it are a change of their own
         this.flush();
         // check the patch on the published tree (with no stream open, on one built for this call),

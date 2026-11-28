@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/minisync.d.ts",
       "default": "./dist/minisync.js"
+    },
+    "./mirror": {
+      "types": "./dist/mirror.d.ts",
+      "default": "./dist/minisync-mirror.js"
     }
   },
   "files": [
@@ -28,9 +32,10 @@
   },
   "scripts": {
     "clean": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\"",
-    "build": "npm run clean && npm run build:js && npm run build:min && npm run build:types",
+    "build": "npm run clean && npm run build:js && npm run build:min && npm run build:mirror && npm run build:types",
     "build:js": "esbuild src/minisync.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --outfile=dist/minisync.js",
     "build:min": "esbuild src/minisync.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --minify --outfile=dist/minisync.min.js",
+    "build:mirror": "esbuild src/mirror.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --outfile=dist/minisync-mirror.js && esbuild src/mirror.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --minify --outfile=dist/minisync-mirror.min.js",
     "build:types": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"src/tests/**/*.spec.ts\"",

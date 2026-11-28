@@ -26,3 +26,10 @@ export function restore(data: ChangesObject): Document {
 
 // the local and remote storage api's, and the builtin logger (for reconfiguring)
 export { storage, defaultLogger };
+
+// patches and streams: what an authority (a server, a service worker) and UI code need
+export { PatchError } from "./json/patch.ts";
+export type { PatchErrorReason, PatchOp } from "./json/patch.ts";
+export type { ChangeMessage, SnapshotMessage, StreamMessage } from "./publisher.ts";
+export type { PatchTarget } from "./types.ts";
+export type { Document } from "./document.ts";

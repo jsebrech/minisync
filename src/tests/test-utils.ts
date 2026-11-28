@@ -92,14 +92,7 @@ export function applyToTree(tree: unknown, ops: PatchOp[]): unknown {
     return applyOps(tree, TreeIndex.of(tree), ops, { withMeta: true }).root;
 }
 
-/** Freeze a value and everything in it, as a published tree is */
-export function deepFreeze<T>(value: T): T {
-    if (value && (typeof value === "object")) {
-        for (const v of Object.values(value)) deepFreeze(v);
-        Object.freeze(value);
-    }
-    return value;
-}
+export { deepFreeze } from "../json/helpers.ts";
 
 /** A row of a published tree: an object with an id */
 export const row = (id: string, text: string, more: object = {}) => ({ _s: { id }, text, ...more });

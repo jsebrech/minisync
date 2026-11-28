@@ -164,21 +164,24 @@ export interface ApplyResult {
     root: unknown;
     /** the ops with concrete pointers, as they applied in sequence */
     resolved: PatchOp[];
+    /** with the annotate option: the ops anchored by identity, as annotate gives them */
+    annotated?: PatchOp[];
 }
 
 /**
  * Apply a batch of ops to a published tree, copy on write. All or nothing: the source is never written to.
  * Ops with ids resolve them against the state the ops before them left.
  * @param opts withMeta: put the `_s` of the values that add and replace put in, their ids, in the tree too
- * (for applying a change message). Without it `_s` is left out (for an edit: only the Document makes ids)
+ * (for applying a change message). Without it `_s` is left out (for an edit: only the Document makes ids).
+ * annotate: also anchor the ops by identity, in the same pass (the Mirror's local edit)
  * @throws PatchError, with the index of the op that failed
  */
 export function applyOps(
-    tree: unknown, index: TreeIndex, ops: readonly PatchOp[], opts: { withMeta?: boolean } = {}
+    tree: unknown, index: TreeIndex, ops: readonly PatchOp[], opts: { withMeta?: boolean; annotate?: boolean } = {}
 ): ApplyResult {
-    const batch = new Batch(tree, index, false, !!opts.withMeta);
+    const batch = new Batch(tree, index, !!opts.annotate, !!opts.withMeta);
     batch.run(ops);
-    return { root: batch.root, resolved: batch.resolved };
+    return { root: batch.root, resolved: batch.resolved, ...(opts.annotate ? { annotated: batch.annotated } : {}) };
 }
 
 /**
@@ -187,9 +190,7 @@ export function applyOps(
  * @throws PatchError if the ops don't apply to the tree
  */
 export function annotate(tree: unknown, index: TreeIndex, ops: readonly PatchOp[]): PatchOp[] {
-    const batch = new Batch(tree, index, true);
-    batch.run(ops);
-    return batch.annotated;
+    return applyOps(tree, index, ops, { annotate: true }).annotated!;
 }
 
 /** How a pointer is anchored: at the value itself when it is an object with an id, or at what holds it */

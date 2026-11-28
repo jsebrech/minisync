@@ -217,3 +217,32 @@ export interface Transport {
     /** end `messages` */
     close(): void;
 }
+
+/** The options of Document.applyPatch: they only label its change message */
+export interface PatchOptions {
+    /** who made the change (default "local") */
+    source?: string;
+    /** passed on in the change message, so the mirror that sent the batch recognises it */
+    batchId?: string;
+}
+
+/**
+ * What the Document and the Mirror both offer, so UI code can work on either.
+ * getData differs on purpose: the Document returns a fresh plain copy (with `_s: {id}` only when asked),
+ * the Mirror its own frozen, shared nodes, which always carry `_s: {id}` (once confirmed).
+ */
+export interface PatchTarget {
+    /** the value at a JSON Pointer ("" for the whole document), undefined if there is nothing there */
+    getData(path?: string, opts?: DataOptions): AnyValue;
+    /** the current JSON Pointer of an object, null if it isn't there */
+    pathOf(id: ObjectID): string|null;
+    /** the id of an object of this document (the Mirror: null for one not confirmed yet) */
+    idOf(value: AnyValue): ObjectID|null;
+    /**
+     * apply JSON Patch ops, all or nothing (throws a PatchError). The Document takes options and returns its
+     * version; on the Mirror it is the tab's own edit, without options, and returns nothing
+     */
+    applyPatch(ops: PatchOp[], opts?: PatchOptions): { version: Version }|void;
+    /** a snapshot, then every change */
+    stream(opts?: { signal?: AbortSignal }): ReadableStream<StreamMessage>;
+}

@@ -2,7 +2,7 @@
 
 This file provides guidance to coding agents when working with code in this repository.
 
-minisync is a library, without dependencies, for P2P synchronization of a JSON document between clients, without a central server. It is built as a single ESM file (`dist/minisync.js`). 
+minisync is a library, without dependencies, for P2P synchronization of a JSON document between clients, without a central server. It is built as ESM bundles: `dist/minisync.js` (the Document, merging and storage) and `dist/minisync-mirror.js` (the Mirror, for tabs, without the merge code).
 
 ## Commands
 

@@ -46,6 +46,8 @@ export interface PublishMeta {
     version: Version;
     source: string;
     batchId?: string;
+    /** send nothing, and keep the version, when the next tree has no differences (the Mirror's streams) */
+    onlyIfChanged?: boolean;
 }
 
 export interface PublisherOptions {
@@ -110,7 +112,7 @@ export class Publisher {
             this.treeIndex.update(next, scan);
             this.tree = next;
         }
-        if (!ops.length && (meta.version === this.currentVersion)) return null;
+        if (!ops.length && (meta.onlyIfChanged || (meta.version === this.currentVersion))) return null;
         const message: ChangeMessage = {
             type: "change", docId: this.docId, prevVersion: this.currentVersion, version: meta.version,
             source: meta.source,
@@ -121,7 +123,7 @@ export class Publisher {
         for (const controller of [...this.streams]) {
             if ((controller.desiredSize ?? 1) <= 0) {
                 controller.error(new Error("lagging"));
-                this.unregister(controller);
+                this.release(controller);
             } else {
                 controller.enqueue(message);
             }
@@ -134,39 +136,47 @@ export class Publisher {
      * It ends when it is cancelled (or a for await loop over it is left) or the signal aborts.
      */
     stream(opts: { signal?: AbortSignal } = {}): ReadableStream<StreamMessage> {
-        const { signal } = opts;
         let controller: ReadableStreamDefaultController<StreamMessage>;
-        const stream = new ReadableStream<StreamMessage>({
+        return new ReadableStream<StreamMessage>({
             start: (c) => {
                 controller = c;
-                if (signal?.aborted) {
-                    c.close();
-                    return;
-                }
-                c.enqueue(this.snapshot());
-                this.streams.add(c);
+                this.adopt(c, opts.signal);
             },
             cancel: () => {
-                this.unregister(controller);
+                this.release(controller);
             },
         }, new CountQueuingStrategy({ highWaterMark: this.lagLimit }));
+    }
+
+    /**
+     * Start a stream that was made elsewhere, as stream() starts its own: the snapshot, then every change, until it
+     * is released or the signal aborts. The Mirror uses it for its streams opened before it had a tree (made with a
+     * CountQueuingStrategy of the same lagLimit, so they lag as the others do).
+     */
+    adopt(controller: ReadableStreamDefaultController<StreamMessage>, signal?: AbortSignal): void {
+        if (signal?.aborted) {
+            controller.close();
+            return;
+        }
+        controller.enqueue(this.snapshot());
+        this.streams.add(controller);
         signal?.addEventListener("abort", () => {
-            if (this.unregister(controller)) controller.close();
+            if (this.release(controller)) controller.close();
         }, { once: true });
-        return stream;
+    }
+
+    /** Stop sending to a stream (its reader cancelled it). Returns false when it wasn't registered */
+    release(controller: ReadableStreamDefaultController<StreamMessage>): boolean {
+        if (!this.streams.delete(controller)) return false;
+        if (!this.streams.size) this.onIdle?.();
+        return true;
     }
 
     /** end every stream */
     close(): void {
         for (const controller of [...this.streams]) {
-            this.unregister(controller);
+            this.release(controller);
             controller.close();
         }
-    }
-
-    private unregister(controller: ReadableStreamDefaultController<StreamMessage>): boolean {
-        if (!this.streams.delete(controller)) return false;
-        if (!this.streams.size) this.onIdle?.();
-        return true;
     }
 }
