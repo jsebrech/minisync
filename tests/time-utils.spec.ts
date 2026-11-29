@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { nextTime } from "../time-utils.ts";
+import { nextTime } from "../src/time-utils.ts";
 
 describe("nextTime", () => {
 

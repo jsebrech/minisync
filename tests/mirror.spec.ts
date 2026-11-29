@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import * as minisync from "../minisync.ts";
-import * as mirrorEntry from "../mirror.ts";
-import { createMirror, type RefreshDetail } from "../mirror.ts";
-import type { PatchOp } from "../json/patch.ts";
-import type { ChangeMessage, SnapshotMessage, StreamMessage } from "../publisher.ts";
-import type { PatchBatch, Transport } from "../types.ts";
-import { MemoryNetwork, memoryAuthority, memoryTransport, type MemoryTransport } from "./memory-transport.ts";
-import { applyToTree } from "./test-utils.ts";
+import * as minisync from "../src/minisync.ts";
+import * as mirrorEntry from "../src/mirror.ts";
+import { createMirror, type RefreshDetail } from "../src/mirror.ts";
+import type { PatchOp } from "../src/json/patch.ts";
+import type { ChangeMessage, SnapshotMessage, StreamMessage } from "../src/publisher.ts";
+import type { PatchBatch, Transport } from "../src/types.ts";
+import { MemoryNetwork, memoryAuthority, memoryTransport, type MemoryTransport } from "./support/memory-transport.ts";
+import { applyToTree } from "./support/test-utils.ts";
 
 // the Mirror, against the reference transport
 describe("Mirror", () => {

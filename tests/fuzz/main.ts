@@ -1,0 +1,299 @@
+/**
+ * Randomized convergence test: three clients make random edits and exchange changes,
+ * then synchronize without further edits until all of them should have the same data.
+ *
+ * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
+ *                         [--skew 90] [--print]
+ *
+ * --mode serial      every edit is synchronized to all clients before the next edit
+ * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
+ * --clock tick       every step happens a second later (timestamps have a resolution of one second)
+ * --clock same       everything happens in the same second
+ * --moves            the share of edits that move an object or array (to another place, or in the same array or object)
+ * --skew             the most seconds the clock of a client is ahead or behind (0: all clocks are the same).
+ *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
+ * --print            print every run: its seed, its steps and its data after synchronizing (to compare two versions
+ *                    of the fuzzer: the same seeds must give the same output)
+ *
+ * Every client keeps a stream open, and after every step its published tree (what its streams were sent) must be
+ * its data, so the changes the Document tracks for streams are checked against every merge.
+ *
+ * The first diverging run is minimized to the shortest list of steps that still diverges, and printed.
+ * Exits with an error code if any run diverged.
+ *
+ * This module has the CLI, the clock, the random generator, the runner, the minimizer and the checks.
+ * The peer actions (edits and syncs) are in peers.ts. No fuzz module imports the library statically: it is loaded
+ * below, once Date is patched.
+ *
+ * The runner is async: after every step, both when a run is generated and when it is replayed, it awaits a
+ * macrotask, so the Documents' flush and their stream deliveries have run before the next step is drawn or checked.
+ * Generating and replaying must wait the same way, or a replay could see another state than the run it replays;
+ * steps that wait for a network (the tabs of later phases) return a promise, which is awaited too.
+ */
+import { parseArgs } from "node:util";
+import type { Document } from "../../src/document.ts";
+import { setClientID } from "../support/test-utils.ts";
+import { peerActions, type Step } from "./peers.ts";
+
+const { values: args } = parseArgs({
+    options: {
+        runs: { type: "string", default: "1000" },
+        seed: { type: "string", default: "1" },
+        steps: { type: "string", default: "40" },
+        mode: { type: "string", default: "concurrent" },
+        clock: { type: "string", default: "tick" },
+        moves: { type: "string", default: "0.2" },
+        skew: { type: "string", default: "90" },
+        print: { type: "boolean", default: false }
+    }
+});
+
+// fake clock, installed before loading minisync: the time of the client of the current step,
+// which is the time of the run plus the skew of that client's clock
+let now = Date.UTC(2026, 0, 1);
+let skew = [0, 0, 0];
+let clockOf = 0;
+const clientTime = () => now + skew[clockOf];
+const RealDate = Date;
+globalThis.Date = class extends RealDate {
+    constructor(...dateArgs: unknown[]) {
+        if (dateArgs.length) super(...(dateArgs as [number])); else super(clientTime());
+    }
+    public static now() { return clientTime(); }
+} as DateConstructor;
+/** A step happens on a client (an edit, or merging a sync): it uses the clock of that client */
+const tick = (client: number) => {
+    if (args.clock === "tick") now += 1000;
+    clockOf = client;
+};
+// start the clock of a run or a replay of it, well after the previous one: like a real clock it never goes back,
+// object ids are made from the time, and the ids of a second must not be made again
+// (the times of a replay differ from the run, but only the differences between them decide conflicts).
+// The skew of a client is fixed for a run (so its clock doesn't go back either), and made from the seed of the run,
+// so a replay has the same skew
+const MAX_SKEW = Number(args.skew) * 1000;
+const startClock = () => {
+    now += 100 * 1000 + 2 * MAX_SKEW;
+    clockOf = 0;
+    let n = lcg(runSeed ^ 0x5eed);
+    const next = () => (n = lcg(n)) / 2147483648;
+    const skewed = (MAX_SKEW > 0) && (next() < 2 / 3);
+    // whole seconds, so clients can also be exactly as fast
+    skew = [0, 1, 2].map((client) => (skewed && client) ? Math.round((next() * 2 - 1) * MAX_SKEW / 1000) * 1000 : 0);
+};
+
+// linear congruential generator of 31 bit numbers, in 32 bit integer math (larger numbers would lose precision,
+// and then the numbers can repeat in a short cycle, so making an unused object id never ends)
+const lcg = (n: number) => ((Math.imul(n, 1103515245) + 12345) & 0x7fffffff);
+
+// deterministic object ids, so replaying a run gives the same ids
+let idSeed = 0;
+Object.defineProperty(globalThis.crypto, "getRandomValues", {
+    value: <T extends ArrayBufferView | null>(array: T): T => {
+        const values = array as unknown as Uint32Array;
+        for (let i = 0; i < values.length; i++) {
+            idSeed = lcg(idSeed);
+            values[i] = idSeed;
+        }
+        return array;
+    }
+});
+
+const minisync = await import("../../src/minisync.ts");
+const { SyncableArray } = await import("../../src/syncable.ts");
+minisync.defaultLogger().level = "none";
+
+let seed = 0;
+// the seed of the current run, also used for the object ids
+let runSeed = 0;
+const random = () => ((seed = lcg(seed)) / 2147483648);
+const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+// stringify with sorted keys, so key order doesn't count as a difference
+const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
+    ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
+/** Run a step, then let its async work run: the Documents' flush (a microtask), and what it enqueues on streams */
+const runStep = async (step: Step, clients: Document[]) => {
+    await step.run(clients);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+const { randomEdit, syncStep } = peerActions({
+    random,
+    tick,
+    moves: Number(args.moves),
+    isArray: (value) => value instanceof SyncableArray,
+});
+
+function createClients(): Document[] {
+    const c0 = minisync.create({
+        a: [1, { o: 0 }], b: { x: 0 }, c: 1,
+        // a larger array, a map with many keys, and deeper nesting
+        l: Array.from({ length: 30 }, (_, i) => (i % 3) ? i : { o: i }),
+        m: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["k" + i, (i % 2) ? i : { x: i }])),
+        n: { d: { e: [{ o: 1, f: { x: 1 } }], g: { x: 1 } } }
+    });
+    // fixed client ids, so conflicts are resolved the same way when replaying a run
+    setClientID(c0, "c0");
+    const clients = [c0, minisync.create(json(c0.getChanges())), minisync.create(json(c0.getChanges()))];
+    setClientID(clients[1], "c1");
+    setClientID(clients[2], "c2");
+    return clients;
+}
+
+/** Generate and run the steps of a random run (it ends early at a step that crashes) */
+async function generateRun(steps: number): Promise<Step[]> {
+    idSeed = runSeed;
+    const clients = createClients();
+    const result: Step[] = [];
+    const add = async (step: Step) => {
+        result.push(step);
+        await runStep(step, clients);
+    };
+    try {
+        for (let i = 0; i < steps; i++) {
+            if (args.mode === "serial") {
+                const client = Math.floor(random() * 3);
+                await add(randomEdit(clients, client));
+                for (let other = 0; other < 3; other++) if (other !== client) await add(syncStep(client, other));
+                for (let other = 0; other < 3; other++) if (other !== client) await add(syncStep(other, client));
+            } else if (random() < 0.5) {
+                await add(randomEdit(clients, Math.floor(random() * 3)));
+            } else {
+                const from = Math.floor(random() * 3);
+                await add(syncStep(from, (from + 1 + Math.floor(random() * 2)) % 3));
+            }
+        }
+    } catch {
+        // the run crashed, replaying it reports the error
+    }
+    return result;
+}
+
+/**
+ * Check that every object is in one place in the document,
+ * and that looking up objects by id finds every object in the document, and no others
+ * @param client
+ * @param seen The ids of all objects seen before (also those that were removed since)
+ */
+function checkIndex(client: Document, seen: Set<string>): void {
+    const present = new Map<string, unknown>();
+    const walk = (value: unknown): void => {
+        if (!value || (typeof value !== "object")) return;
+        const state = (value as { _s: { id: string } })._s;
+        if (present.has(state.id)) throw new Error(`${state.id} is in two places on ${client.getClientID()}`);
+        present.set(state.id, value);
+        for (const [key, child] of Object.entries(value)) if (key !== "_s") walk(child);
+    };
+    walk(client.getInternalData());
+    for (const id of present.keys()) seen.add(id);
+    for (const id of seen) {
+        const found = client.getByID(id)?.getInternalData() ?? null;
+        if (found !== (present.get(id) ?? null)) throw new Error(`getByID(${id}) on ${client.getClientID()} is out of date`);
+    }
+}
+
+/**
+ * Check that the published tree of a client (with a stream open) is its data
+ */
+function checkPublished(client: Document): void {
+    if (canonical(client.getSnapshot().data) !== canonical(client.getData("", { ids: true }))) {
+        throw new Error(`the published tree of ${client.getClientID()} is out of date`);
+    }
+}
+
+/** The data of the last run that converged */
+let lastData = "";
+
+/**
+ * Replay steps and synchronize all clients
+ * @return null if they have the same data, otherwise their data or the error that occurred
+ */
+async function diverges(steps: Step[]): Promise<string[] | null> {
+    startClock();
+    idSeed = runSeed;
+    try {
+        const clients = createClients();
+        // streams that aren't read: only their published tree is checked
+        const streams = new AbortController();
+        for (const client of clients) client.stream({ signal: streams.signal });
+        const seen = new Set<string>();
+        for (const step of steps) {
+            await runStep(step, clients);
+            for (const client of clients) {
+                checkIndex(client, seen);
+                checkPublished(client);
+            }
+        }
+        for (let round = 0; round < 4; round++) {
+            for (let from = 0; from < 3; from++) {
+                for (let to = 0; to < 3; to++) if (from !== to) await runStep(syncStep(from, to), clients);
+            }
+        }
+        for (const client of clients) checkPublished(client);
+        streams.abort();
+        const data = clients.map((client) => canonical(client.getData()));
+        if ((data[0] !== data[1]) || (data[1] !== data[2])) return data;
+        lastData = data[0];
+        // a full snapshot must restore to the same data
+        const restored = clients.map((client) => canonical(minisync.restore(json(client.getChanges())).getData()));
+        if (restored.some((r, i) => r !== data[i])) {
+            return [`same data: ${data[0]}`, ...restored.map((r, i) => `restored c${i}: ${r}`)];
+        }
+        return null;
+    } catch (e) {
+        return [`crashed: ${(e as Error).message}`];
+    }
+}
+
+/** How a run fails: "diverged", "crashed", or null if it doesn't fail */
+async function failure(steps: Step[]): Promise<string | null> {
+    const result = await diverges(steps);
+    return result && (result[0].startsWith("crashed") ? "crashed" : "diverged");
+}
+
+/** Remove steps while the run still fails in the same way */
+async function minimize(steps: Step[]): Promise<Step[]> {
+    const kind = await failure(steps);
+    for (let size = Math.ceil(steps.length / 2); size >= 1; size = Math.floor(size / 2)) {
+        for (let i = 0; i + size <= steps.length;) {
+            const candidate = [...steps.slice(0, i), ...steps.slice(i + size)];
+            if (await failure(candidate) === kind) steps = candidate; else i += size;
+        }
+    }
+    return steps;
+}
+
+const runs = Number(args.runs);
+let diverged = 0;
+let crashed = 0;
+let firstFailed: Step[] | null = null;
+let firstFailedSeed = 0;
+for (let run = 0; run < runs; run++) {
+    seed = runSeed = Number(args.seed) * 100003 + run;
+    startClock();
+    const steps = await generateRun(Number(args.steps));
+    const result = await diverges(steps);
+    if (args.print) {
+        console.log(`run ${runSeed}`);
+        for (const step of steps) console.log("  " + step.description);
+        for (const line of result ?? [lastData]) console.log("  = " + line);
+    }
+    if (result) {
+        if (result[0].startsWith("crashed")) crashed++; else diverged++;
+        if (!firstFailed) {
+            firstFailed = steps;
+            firstFailedSeed = runSeed;
+        }
+    }
+}
+console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}, skew up to ${args.skew}s): ` +
+    `${diverged} diverged, ${crashed} crashed`);
+if (firstFailed) {
+    runSeed = firstFailedSeed;
+    const steps = await minimize(firstFailed);
+    console.log(`\nshortest failing steps of the first failing run (clock skew of c0, c1, c2: ${skew.map((s) => s / 1000 + "s").join(", ")}):`);
+    for (const step of steps) console.log("  " + step.description);
+    console.log("result after synchronizing:");
+    for (const data of await diverges(steps) ?? []) console.log("  " + data);
+    process.exitCode = 1;
+}

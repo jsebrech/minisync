@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { copyData, deepEqual } from "../../json/helpers.ts";
+import { copyData, deepEqual } from "../../src/json/helpers.ts";
 
 describe("JSON helpers", () => {
 

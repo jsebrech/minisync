@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import * as base64 from "../base64.ts";
+import * as base64 from "../src/base64.ts";
 
 
 describe("version", () => {

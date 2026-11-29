@@ -9,6 +9,5 @@
         "rootDir": "src",
         "types": []
     },
-    "include": ["src/**/*.ts"],
-    "exclude": ["src/tests/**"]
+    "include": ["src/**/*.ts"]
 }

@@ -38,14 +38,14 @@
     "build:mirror": "esbuild src/mirror.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --outfile=dist/minisync-mirror.js && esbuild src/mirror.ts --bundle --format=esm --platform=neutral --target=es2022 --sourcemap --sources-content --minify --outfile=dist/minisync-mirror.min.js",
     "build:types": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"src/tests/**/*.spec.ts\"",
-    "test:coverage": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-coverage --test-coverage-exclude=\"src/tests/**\" \"src/tests/**/*.spec.ts\"",
-    "test:watch": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --watch \"src/tests/**/*.spec.ts\"",
-    "test:dropbox": "node --env-file-if-exists=.env --experimental-strip-types --disable-warning=ExperimentalWarning --test src/tests/storage/stores/dropbox.spec.ts",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test \"tests/**/*.spec.ts\"",
+    "test:coverage": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-coverage --test-coverage-exclude=\"tests/**\" \"tests/**/*.spec.ts\"",
+    "test:watch": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --watch \"tests/**/*.spec.ts\"",
+    "test:dropbox": "node --env-file-if-exists=.env --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/storage/stores/dropbox.spec.ts",
     "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
     "lint": "eslint .",
-    "fuzz": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/fuzz.ts",
-    "bench": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/bench.ts"
+    "fuzz": "node --experimental-strip-types --disable-warning=ExperimentalWarning tests/fuzz/main.ts",
+    "bench": "node --experimental-strip-types --disable-warning=ExperimentalWarning tests/bench/main.ts"
   },
   "repository": {
     "type": "git",

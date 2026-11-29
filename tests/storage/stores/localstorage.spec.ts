@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it, before, beforeEach } from "node:test";
 
-import * as minisync from "../../../minisync.ts";
-import { compareObjects, getData, MemoryStorage, typeOf } from "../../test-utils.ts";
-import * as storage from "../../../storage/index.ts";
-import type { Store } from "../../../storage/types.ts";
+import * as minisync from "../../../src/minisync.ts";
+import { compareObjects, getData, MemoryStorage, typeOf } from "../../support/test-utils.ts";
+import * as storage from "../../../src/storage/index.ts";
+import type { Store } from "../../../src/storage/types.ts";
 
 // load localstorage shim
 (globalThis as { window?: unknown }).window ??= globalThis;

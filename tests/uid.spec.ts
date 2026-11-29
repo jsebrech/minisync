@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
-import * as uid from "../uid.ts";
+import * as uid from "../src/uid.ts";
 
 
 describe("uid", () => {

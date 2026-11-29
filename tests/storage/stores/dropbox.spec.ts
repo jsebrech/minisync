@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it, before } from "node:test";
 import { Dropbox, type DropboxResponse, type files } from "dropbox";
 
-import * as minisync from "../../../minisync.ts";
-import { compareObjects, getData, typeOf } from "../../test-utils.ts";
-import * as storage from "../../../storage/index.ts";
-import { DropboxStore } from "../../../storage/index.ts";
+import * as minisync from "../../../src/minisync.ts";
+import { compareObjects, getData, typeOf } from "../../support/test-utils.ts";
+import * as storage from "../../../src/storage/index.ts";
+import { DropboxStore } from "../../../src/storage/index.ts";
 
 // to test, obtain an access token from dropbox
 // see https://www.dropbox.com/developers/reference/oauth-guide

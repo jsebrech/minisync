@@ -3,10 +3,10 @@ import { describe, it, before, beforeEach } from "node:test";
 // load indexeddb in node environment
 import "fake-indexeddb/auto";
 
-import * as minisync from "../../../minisync.ts";
-import { compareObjects, getData, typeOf } from "../../test-utils.ts";
-import * as storage from "../../../storage/index.ts";
-import { IndexedDBStore } from "../../../storage/index.ts";
+import * as minisync from "../../../src/minisync.ts";
+import { compareObjects, getData, typeOf } from "../../support/test-utils.ts";
+import * as storage from "../../../src/storage/index.ts";
+import { IndexedDBStore } from "../../../src/storage/index.ts";
 
 function requestResult<T>(req: IDBRequest<T>): Promise<T> {
     return new Promise((resolve, reject) => {

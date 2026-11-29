@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import type { Document } from "../document.ts";
-import type { Syncable } from "../syncable.ts";
-import type { AnyWithState } from "../types.ts";
-import { applyOps, type PatchOp } from "../json/patch.ts";
-import { TreeIndex } from "../json/tree.ts";
+import type { Document } from "../../src/document.ts";
+import type { Syncable } from "../../src/syncable.ts";
+import type { AnyWithState } from "../../src/types.ts";
+import { applyOps, type PatchOp } from "../../src/json/patch.ts";
+import { TreeIndex } from "../../src/json/tree.ts";
 
 export function compareObjects(
     obj1: Record<string, unknown>|null, obj2: Record<string, unknown>|null, includeS?: boolean, path?: string
@@ -92,7 +92,7 @@ export function applyToTree(tree: unknown, ops: PatchOp[]): unknown {
     return applyOps(tree, TreeIndex.of(tree), ops, { withMeta: true }).root;
 }
 
-export { deepFreeze } from "../json/helpers.ts";
+export { deepFreeze } from "../../src/json/helpers.ts";
 
 /** A row of a published tree: an object with an id */
 export const row = (id: string, text: string, more: object = {}) => ({ _s: { id }, text, ...more });

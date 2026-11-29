@@ -53,11 +53,11 @@
  *
  * Everything crosses the network as JSON, as on a real wire: no object is shared between the two ends.
  */
-import type { Document } from "../document.ts";
-import * as minisync from "../minisync.ts";
-import { PatchError } from "../json/patch.ts";
-import type { StreamMessage } from "../publisher.ts";
-import type { ChangesObject, PatchBatch, Transport } from "../types.ts";
+import type { Document } from "../../src/document.ts";
+import * as minisync from "../../src/minisync.ts";
+import { PatchError } from "../../src/json/patch.ts";
+import type { StreamMessage } from "../../src/publisher.ts";
+import type { ChangesObject, PatchBatch, Transport } from "../../src/types.ts";
 
 /** what goes over a wire is JSON */
 const overTheWire = <T>(value: T): T => JSON.parse(JSON.stringify(value));

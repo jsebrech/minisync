@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import * as minisync from "../minisync.ts";
-import type { Document } from "../document.ts";
-import { PatchError, type PatchOp } from "../json/patch.ts";
-import type { ChangeMessage, SnapshotMessage, StreamMessage } from "../publisher.ts";
+import * as minisync from "../../src/minisync.ts";
+import type { Document } from "../../src/document.ts";
+import { PatchError, type PatchOp } from "../../src/json/patch.ts";
+import type { ChangeMessage, SnapshotMessage, StreamMessage } from "../../src/publisher.ts";
 import { MemoryNetwork, memoryAuthority, memoryTransport, type MemoryTransport } from "./memory-transport.ts";
 import { applyToTree } from "./test-utils.ts";
 

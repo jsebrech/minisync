@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach, mock } from "node:test";
-import { typeOf } from "../test-utils.ts";
-import * as minisync from "../../minisync.ts";
-import { RemoteSync } from "../../storage/remote.ts";
-import { type MemoryFolder, MemoryStore } from "../../storage/stores/memorystore.ts";
-import type { FileData, RemoteFileHandle } from "../../storage/types.ts";
+import { typeOf } from "../support/test-utils.ts";
+import * as minisync from "../../src/minisync.ts";
+import { RemoteSync } from "../../src/storage/remote.ts";
+import { type MemoryFolder, MemoryStore } from "../../src/storage/stores/memorystore.ts";
+import type { FileData, RemoteFileHandle } from "../../src/storage/types.ts";
 
 describe("storage - remote sync", () => {
 

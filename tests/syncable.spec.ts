@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
-import * as minisync from "../minisync.ts";
-import type { Document } from "../document.ts";
-import type { AnyValue } from "../types.ts";
-import { compareObjects, getData, setClientID, typeOf } from "./test-utils.ts";
+import * as minisync from "../src/minisync.ts";
+import type { Document } from "../src/document.ts";
+import type { AnyValue } from "../src/types.ts";
+import { compareObjects, getData, setClientID, typeOf } from "./support/test-utils.ts";
 
-import { SyncableArray } from "../syncable.ts";
+import { SyncableArray } from "../src/syncable.ts";
 
 describe("peer to peer", () => {
 
