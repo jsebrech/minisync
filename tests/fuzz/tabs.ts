@@ -1,13 +1,14 @@
 /**
  * The tabs of the fuzzer (--tabs 2): client A (c0) is an authority with two mirrored browser tabs, so tab edits, change
- * messages and peer merges interleave in every run. The network is perfect: it delivers every message in order, and
- * the runner lets it deliver everything after every step, so every step ends at a quiescent point.
+ * messages and peer merges interleave in every run. The network is unreliable, and the authority and the tabs come and
+ * go: the network steps deliver what is due, hold messages back, drop connections and lose sends or replies, and the
+ * authority saves and restarts, and tabs close and new ones open. Steps don't end at a quiescent point anymore.
  *
  * - TabWorld is what a run sets up: A's Document served through the reference authority (memory-transport.ts), one
  *   transport and Mirror per tab, and the observers: A and B each get a passive Mirror fed their stream directly, at
  *   once and in order. C keeps no stream, so merging without recording stays covered.
- * - tabActions makes the tab steps: edits by the tabs (plain ops built from the tab's own state, mirror.applyPatch)
- *   and, between them, edits made directly on A, all before the network delivers anything.
+ * - tabActions makes the tab steps (edits by the tabs, plain ops built from the tab's own state, mirror.applyPatch,
+ *   and edits made directly on A between them) and the network steps (the faults, and delivering).
  * - TabWorld.check holds the invariants. A failure is a LayerError, naming the layer that went wrong first.
  *
  * Unlike peers.ts this module imports the library: main.ts imports it dynamically, once Date is patched.
@@ -17,7 +18,9 @@ import { createMirror, type Mirror, PatchError, type RefreshDetail } from "../..
 import type { PatchOp } from "../../src/json/patch.ts";
 import type { StreamMessage } from "../../src/publisher.ts";
 import type { AnyValue, Transport } from "../../src/types.ts";
-import { type MemoryAuthority, memoryAuthority, MemoryNetwork, memoryTransport } from "../support/memory-transport.ts";
+import {
+    type MemoryAuthority, memoryAuthority, MemoryNetwork, memoryTransport, type MemoryTransport,
+} from "../support/memory-transport.ts";
 import { applyToTree } from "../support/test-utils.ts";
 import type { Step } from "./peers.ts";
 
@@ -33,21 +36,27 @@ export class LayerError extends Error {
     }
 }
 
-/** The names of the tabs, which are also their client ids and their mirrors' source */
-export const TABS = ["tab1", "tab2"];
+/** The number of tabs open at once. A tab that closes is replaced by a new one, in the same slot */
+export const TAB_COUNT = 2;
+/** The most steps the network holds a message back */
+const MAX_DELAY = 20;
 
 // stringify with sorted keys, so key order doesn't count as a difference
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
+const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+// linear congruential generator of 31 bit numbers (as main.ts)
+const lcg = (n: number) => ((Math.imul(n, 1103515245) + 12345) & 0x7fffffff);
 
 /**
  * A transport that feeds a Document's stream to a Mirror directly, at once and in order (no network). It counts its
- * connects: an observer connects once, and connecting again means its chain broke.
+ * connects: an observer connects once, and once more per restart of the authority it follows (retarget); any other
+ * connect means its chain broke.
  */
 class DirectTransport implements Transport {
     readonly messages: ReadableStream<StreamMessage>;
     connects = 0;
-    private readonly doc: Document;
+    private doc: Document;
     private readonly tap: (message: StreamMessage) => void;
     private controller!: ReadableStreamDefaultController<StreamMessage>;
     private current: AbortController|null = null;
@@ -63,6 +72,12 @@ class DirectTransport implements Transport {
         this.current?.abort();
         const connection = this.current = new AbortController();
         void this.forward(this.doc.stream({ signal: connection.signal }), connection);
+    }
+
+    /** follow another Document (the authority's, after it restarted): a new stream, which starts with a snapshot */
+    retarget(doc: Document): void {
+        this.doc = doc;
+        this.connect();
     }
 
     send(): Promise<void> {
@@ -95,65 +110,85 @@ interface Observer {
     transport: DirectTransport;
     mirror: Mirror;
     refreshes: RefreshDetail[];
+    /** the authority restarts it followed, and those that lost changes (each one refresh, the others none) */
+    restarts: number;
+    lossyRestarts: number;
 }
 
-/** What the tabs did in a run (informative) */
+/** What a tab's own stream (mirror.stream(), what its UI reads) adds up to */
+interface View {
+    data: unknown;
+    version: string|null;
+    error: string|null;
+}
+
+/** A tab: its mirror and transport, and what the checks keep of it */
+interface Tab {
+    /** its client id, which is also its mirror's source */
+    id: string;
+    mirror: Mirror;
+    transport: MemoryTransport;
+    view: View;
+    /** its pending batches at the last look (see TabWorld.account) */
+    pending: Set<string>;
+}
+
+/** What the tabs and the network did in a run (informative) */
 export interface TabStats {
     edits: number;
     /** tab edits that didn't apply to the tab's own state when replayed (skipped) */
     skipped: number;
     refreshes: Record<string, number>;
     dropped: number;
+    /** the network steps, per kind */
+    network: Record<string, number>;
 }
 
-export const emptyStats = (): TabStats => ({ edits: 0, skipped: 0, refreshes: {}, dropped: 0 });
+export const emptyStats = (): TabStats => ({ edits: 0, skipped: 0, refreshes: {}, dropped: 0, network: {} });
 
 /** The authority, its tabs and the observers of a run */
 export class TabWorld {
     readonly network: MemoryNetwork;
     readonly authority: MemoryAuthority;
-    readonly tabs: Mirror[];
     readonly stats = emptyStats();
+    private readonly slots: Tab[];
+    /** the tabs that closed (their mirrors are closed at the end) */
+    private readonly gone: Tab[] = [];
+    /** the closed tabs the authority hasn't pruned yet, and how many change messages A had sent when they closed */
+    private unpruned: { id: string; after: number }[] = [];
+    /** the change messages A sent in the run (in all its lives) */
+    private changesA = 0;
+    private tabCount = 0;
     private readonly observers: Observer[];
-    private readonly tabRefreshes: RefreshDetail[][];
-    /** what each tab's own stream (mirror.stream(), what its UI reads) adds up to */
-    private readonly tabStreams: { data: unknown; version: string|null; error: string|null }[];
-    /** A's data (with ids) at each version it had after a step */
-    private readonly stateAt = new Map<string, string>();
-    /** what A's stream showed of the tabs' batches: their batch ids, and the markers of the rows they added */
-    private readonly appliedBatches = new Set<string>();
-    private readonly addedMarkers = new Set<string>();
-    /** the state each tab wrote its next batch against, when it edited with nothing pending (else none) */
+    /** A's data (with ids) at each version it published since it (re)started, built from its stream */
+    private stateAt = new Map<string, string>();
+    private treeA: { version: string|null; data: unknown } = { version: null, data: undefined };
+    /** what A's stream showed of the tabs' batches since it (re)started: their batch ids, the markers of the rows */
+    private appliedBatches = new Set<string>();
+    private addedMarkers = new Set<string>();
+    /** the same at the last save, and A's version then */
+    private saved = { version: "", batches: new Set<string>(), markers: new Set<string>() };
+    /** the tabs' batches the authority applied, in any of its lives ("tab/batchId") */
+    private readonly everApplied = new Set<string>();
+    /** the state each batch was written against, for a batch made when its tab had nothing pending ("tab/batchId") */
     private readonly bases = new Map<string, string>();
-    /** invariants broken while the network delivered: in A's stream as its messages pass, and in the batches */
+    /** invariants broken between the checks: in A's stream as its messages pass, in the batches, in the refreshes */
     private readonly errors: LayerError[] = [];
     /** the next marker of a row added in this run */
     private markers = 0;
-    /** the tabs' refreshes up to the last check */
-    private refreshesChecked = 0;
-    /**
-     * whether the step since the last check had edits of more than one actor (both tabs, or a tab and A) before the
-     * network delivered: only then may a tab drop edits ("conflict", "rejected"). Set by the tab steps
-     */
-    concurrent = false;
+    /** the network's delays, drawn from their own generator */
+    private delaySeed: number;
 
     constructor(clients: Document[], seed: number) {
         const [a, b] = clients;
-        this.network = new MemoryNetwork({ seed, maxDelay: 0 });
-        this.authority = memoryAuthority(a);
-        this.tabRefreshes = TABS.map(() => []);
-        this.tabs = TABS.map((clientId, i) => {
-            const transport = memoryTransport(this.authority, { network: this.network, clientId });
-            const mirror = createMirror({ transport, source: clientId });
-            mirror.addEventListener("refresh", (e) => {
-                const detail = (e as CustomEvent<RefreshDetail>).detail;
-                this.tabRefreshes[i].push(detail);
-                this.stats.refreshes[detail.reason] = (this.stats.refreshes[detail.reason] ?? 0) + 1;
-                this.stats.dropped += detail.dropped;
-            });
-            return mirror;
-        });
-        this.tabStreams = this.tabs.map((tab) => this.read(tab));
+        this.delaySeed = lcg(seed ^ 0xde1a);
+        this.network = new MemoryNetwork({ seed });
+        // half of what goes over the network arrives in the next step, the rest is held back up to MAX_DELAY steps
+        this.network.delay = () => (this.delayRandom() < 0.5) ? 0 : 1 + Math.floor(this.delayRandom() * MAX_DELAY);
+        this.authority = memoryAuthority(a, { liveClients: () => this.slots.map((tab) => tab.id) });
+        this.saved.version = a.getDocVersion();
+        this.slots = [];
+        for (let i = 0; i < TAB_COUNT; i++) this.slots.push(this.openTab(i));
         this.observers = [
             this.observe("A", a, (message) => this.tapA(message)),
             this.observe("B", b),
@@ -161,28 +196,44 @@ export class TabWorld {
         // a batch that arrives at the very state its tab wrote it against must apply: its tab applied it there
         const send = this.authority.send.bind(this.authority);
         this.authority.send = (client, batch) => {
-            const base = this.bases.get(client);
-            this.bases.delete(client);
+            const key = `${client}/${batch.batchId}`;
+            const base = this.bases.get(key);
             const atBase = (base !== undefined) && (base === canonical(this.authority.doc.getData("", { ids: true })));
             const result = send(client, batch);
-            if (atBase) {
-                result.catch((e: Error) => this.errors.push(new LayerError("tab",
-                    `${client}'s batch ${batch.batchId} was refused by the state it was written against: ${e.message}`)));
-            }
+            result.then(() => this.everApplied.add(key), (e: unknown) => {
+                // a plain error isn't a refusal: the client had no open stream (the authority restarted)
+                if (atBase && (e instanceof PatchError)) {
+                    this.errors.push(new LayerError("tab",
+                        `${client}'s batch ${batch.batchId} was refused by the state it was written against: ${e.message}`));
+                }
+            });
             return result;
         };
     }
 
+    /** The mirrors of the open tabs, by slot */
+    get tabs(): Mirror[] {
+        return this.slots.map((tab) => tab.mirror);
+    }
+
+    /** The client id of the tab in a slot */
+    tabId(slot: number): string {
+        return this.slots[slot].id;
+    }
+
     /**
-     * A tab's edit (mirror.applyPatch). When the tab had nothing pending, its batch is written against its visible
-     * state, which is remembered for the check in authority.send
+     * A tab's edit (mirror.applyPatch). A batch made when its tab had nothing pending is written against the tab's
+     * visible state, which is remembered for the check in authority.send
      * @throws PatchError when the ops don't apply to the tab's state
      */
-    edit(tab: number, ops: PatchOp[]): void {
-        const mirror = this.tabs[tab];
-        const base = (mirror.state.pending || mirror.state.inFlight) ? null : canonical(mirror.getData());
+    edit(slot: number, ops: PatchOp[]): void {
+        const tab = this.slots[slot];
+        const { mirror } = tab;
+        const base = mirror.state.pending ? null : canonical(mirror.getData());
         mirror.applyPatch(ops);
-        if ((base !== null) && mirror.state.pending) this.bases.set(TABS[tab], base);
+        const batchId = mirror.state.batchIds.at(-1);
+        if ((base !== null) && (batchId !== undefined)) this.bases.set(`${tab.id}/${batchId}`, base);
+        this.account(tab, 0);
     }
 
     /** a unique marker for a row added in this run */
@@ -190,87 +241,212 @@ export class TabWorld {
         return prefix + (++this.markers);
     }
 
+    // =================================================================================================================
+    // The network steps
+    // =================================================================================================================
+
+    /** Let the network deliver for a number of steps (what is due in them arrives) */
+    async deliver(steps: number): Promise<void> {
+        await this.network.settle({ steps });
+    }
+
     /**
-     * Let the network deliver everything (the observers are fed by the Documents' streams, in the same pass).
-     * Bounded, so a protocol bug that keeps the network busy (a reconnect loop) fails the run instead of hanging it
+     * Let the network deliver everything, to a quiescent point. Bounded, so a protocol bug that keeps the network busy
+     * (a reconnect loop) fails the run instead of hanging it
      */
     async settle(): Promise<void> {
         await this.network.settle({ steps: 1000 });
         if (this.network.inFlight.length) this.errors.push(new LayerError("tab", "the network didn't settle in 1000 steps"));
     }
 
+    /** A tab's connection drops: what it has in flight is lost, and it reconnects */
+    drop(slot: number): void {
+        this.slots[slot].transport.drop();
+    }
+
+    /** The network loses the first send or reply in flight of a tab (if there is one) */
+    lose(slot: number, kind: "send" | "reply"): void {
+        this.network.lose(this.slots[slot].id, kind);
+    }
+
+    save(): void {
+        this.authority.save();
+        this.saved = {
+            version: this.authority.doc.getDocVersion(),
+            batches: new Set(this.appliedBatches),
+            markers: new Set(this.addedMarkers),
+        };
+    }
+
     /**
-     * The invariants after every step (which ends at a quiescent point): the observers, then the tabs
+     * The authority restarts from its last save. The peers go on with the restored Document (clients[0]), which may
+     * have lost changes they already received. A's observer follows it, and must not refresh when nothing was lost
+     */
+    restart(clients: Document[]): void {
+        const lossless = this.authority.doc.getDocVersion() === this.saved.version;
+        this.authority.restart();
+        clients[0] = this.authority.doc;
+        // A's history starts again at the save
+        this.stateAt = new Map();
+        this.treeA = { version: null, data: undefined };
+        this.appliedBatches = new Set(this.saved.batches);
+        this.addedMarkers = new Set(this.saved.markers);
+        // A's observer follows the authority. It is always up to date, so it checks at every restart that lost nothing
+        // that an up-to-date mirror doesn't refresh (the snapshot is of the state it has)
+        const [observer] = this.observers;
+        observer.restarts++;
+        if (!lossless) observer.lossyRestarts++;
+        observer.doc = this.authority.doc;
+        observer.transport.retarget(this.authority.doc);
+    }
+
+    /** A tab closes, without a word to the authority (which prunes it later), and a new tab opens in its slot */
+    reopen(slot: number): void {
+        const tab = this.slots[slot];
+        tab.transport.vanish();
+        this.gone.push(tab);
+        this.unpruned.push({ id: tab.id, after: this.changesA });
+        this.slots[slot] = this.openTab(slot);
+    }
+
+    // =================================================================================================================
+    // The invariants
+    // =================================================================================================================
+
+    /** Whether the run is at a quiescent point: nothing in flight on the network (then no batch may be waiting) */
+    get quiescent(): boolean {
+        return !this.network.inFlight.length;
+    }
+
+    /**
+     * The invariants after every step: the observers and the tabs' own streams always, the tabs against A at a
+     * quiescent point
      * @param clients the peers' Documents (A first)
      */
     check(clients: Document[]): void {
         const a = clients[0];
         if (this.errors.length) throw this.errors[0];
         for (const observer of this.observers) {
-            if (observer.transport.connects !== 1 || observer.refreshes.length) {
+            if (observer.transport.connects !== 1 + observer.restarts) {
                 throw new LayerError("observer", `the chain of observer ${observer.name} broke`);
+            }
+            // one refresh per restart that lost changes (it takes the older snapshot, with nothing to drop), and none
+            // for the others: the snapshot is of the state it has
+            if ((observer.refreshes.length !== observer.lossyRestarts) || observer.refreshes.some((r) => r.dropped)) {
+                throw new LayerError("observer", `observer ${observer.name} refreshed ${observer.refreshes.length} times ` +
+                    `in ${observer.restarts} restarts of which ${observer.lossyRestarts} lost changes`);
             }
             if (canonical(observer.mirror.getData()) !== canonical(observer.doc.getData("", { ids: true }))) {
                 throw new LayerError("observer", `observer ${observer.name} differs from its Document`);
             }
         }
         const data = canonical(a.getData("", { ids: true }));
-        this.stateAt.set(a.getDocVersion(), data);
-        // a perfect network never breaks a chain, and without concurrent edits nothing can conflict or be refused
-        const refreshes = this.tabRefreshes.flat();
-        const recent = refreshes.slice(this.refreshesChecked);
-        const concurrent = this.concurrent;
-        this.refreshesChecked = refreshes.length;
-        this.concurrent = false;
-        for (const refresh of recent) {
-            if ((refresh.reason === "transport") || !concurrent) {
-                throw new LayerError("tab", `a tab refreshed ("${refresh.reason}", ${refresh.dropped} dropped) in a step ` +
-                    (concurrent ? "on a perfect network" : "without concurrent edits"));
+        if (this.stateAt.get(a.getDocVersion()) !== data) {
+            throw new LayerError("observer", `A's stream doesn't add up to A at its version ${a.getDocVersion()}`);
+        }
+        for (const tab of this.slots) {
+            this.account(tab, 0);
+            const shown = tab.mirror.getData();
+            const twice = nodeInTwoPlaces(shown);
+            if (twice) throw new LayerError("tab", `${tab.id} has one node in two places: ${twice}`);
+            if (tab.view.error) throw new LayerError("tab", `${tab.id}'s own stream: ${tab.view.error}`);
+            if (canonical(tab.view.data) !== canonical(shown)) {
+                throw new LayerError("tab", `${tab.id}'s own stream differs from what it shows`);
             }
         }
-        this.tabs.forEach((tab, i) => {
-            if (canonical(tab.getData()) !== data) throw new LayerError("tab", `${TABS[i]} differs from A`);
-            const twice = nodeInTwoPlaces(tab.getData());
-            if (twice) throw new LayerError("tab", `${TABS[i]} has one node in two places: ${twice}`);
-            const stream = this.tabStreams[i];
-            if (stream.error) throw new LayerError("tab", `${TABS[i]}'s own stream: ${stream.error}`);
-            if (canonical(stream.data) !== data) throw new LayerError("tab", `${TABS[i]}'s own stream differs from what it shows`);
-            const { confirmed, confirmedVersion } = tab.state;
+        // a closed tab is pruned at A's next change message (liveClients), and no later
+        const connected = this.authority.clients();
+        for (const gone of this.unpruned.filter((g) => this.changesA > g.after)) {
+            if (connected.includes(gone.id)) {
+                throw new LayerError("tab", `${gone.id} closed, but A's next change message didn't prune it`);
+            }
+        }
+        this.unpruned = this.unpruned.filter((g) => this.changesA <= g.after);
+        if (!this.quiescent) return;
+        for (const tab of this.slots) {
+            if (!connected.includes(tab.id)) throw new LayerError("tab", `${tab.id} has no stream at the authority`);
+            const { confirmed, confirmedVersion, pending, inFlight } = tab.mirror.state;
+            if (pending || inFlight) {
+                throw new LayerError("tab", `${tab.id} has a batch pending, with nothing in flight on the network`);
+            }
+            if (canonical(tab.mirror.getData()) !== data) throw new LayerError("tab", `${tab.id} differs from A`);
             const expected = (confirmedVersion === null) ? undefined : this.stateAt.get(confirmedVersion);
             if (expected === undefined) {
-                throw new LayerError("tab", `${TABS[i]} is at version ${confirmedVersion}, which A never had after a step`);
+                throw new LayerError("tab", `${tab.id} is at version ${confirmedVersion}, which A didn't publish since it started`);
             }
             if (canonical(confirmed) !== expected) {
-                throw new LayerError("tab", `${TABS[i]}'s confirmed state differs from A's at version ${confirmedVersion}`);
+                throw new LayerError("tab", `${tab.id}'s confirmed state differs from A's at version ${confirmedVersion}`);
             }
-        });
+        }
     }
 
-    /** The invariants at the end, after a full peer sync: check(), and no batch is pending */
+    /** The invariants at the end, after delivering everything and a full peer sync: check(), at a quiescent point */
     checkEnd(clients: Document[]): void {
+        if (!this.quiescent) throw new LayerError("tab", "the network still has messages in flight at the end");
         this.check(clients);
-        this.tabs.forEach((tab, i) => {
-            if (tab.state.pending || tab.state.inFlight) throw new LayerError("tab", `${TABS[i]} still has a batch pending`);
-        });
     }
 
     close(): void {
-        for (const tab of this.tabs) tab.close();
+        for (const tab of [...this.slots, ...this.gone]) tab.mirror.close();
         for (const observer of this.observers) observer.mirror.close();
     }
 
+    // =================================================================================================================
+    // Setting up, and watching
+    // =================================================================================================================
+
+    private delayRandom(): number {
+        return (this.delaySeed = lcg(this.delaySeed)) / 2147483648;
+    }
+
+    /** a new tab in a slot: its transport, its mirror (which connects at once), and what the checks watch */
+    private openTab(slot: number): Tab {
+        const id = `tab${++this.tabCount}`;
+        const transport = memoryTransport(this.authority, { network: this.network, clientId: id });
+        const mirror = createMirror({ transport, source: id });
+        const tab: Tab = { id, mirror, transport, view: this.read(mirror), pending: new Set() };
+        mirror.addEventListener("refresh", (e) => {
+            // a tab that closed is gone: what it still does doesn't count
+            if (this.slots[slot] !== tab) return;
+            const detail = (e as CustomEvent<RefreshDetail>).detail;
+            this.stats.refreshes[detail.reason] = (this.stats.refreshes[detail.reason] ?? 0) + 1;
+            this.stats.dropped += detail.dropped;
+            this.account(tab, detail.dropped);
+        });
+        return tab;
+    }
+
+    /**
+     * Every tab batch is confirmed or counted as dropped: of the batches that left the tab's pending since the last
+     * look, those the authority never applied must be counted in `dropped` (the refresh that ends the look), and
+     * `dropped` can't count more batches than left. Called after every edit, refresh and check, so a batch is seen
+     * pending before it leaves.
+     */
+    private account(tab: Tab, dropped: number): void {
+        const now = new Set(tab.mirror.state.batchIds);
+        const left = [...tab.pending].filter((batchId) => !now.has(batchId));
+        const lost = left.filter((batchId) => !this.everApplied.has(`${tab.id}/${batchId}`));
+        tab.pending = now;
+        if (lost.length > dropped) {
+            this.errors.push(new LayerError("tab", `${tab.id} gave up on batch ${lost.join(", ")} without counting it ` +
+                `in a refresh (${dropped} dropped)`));
+        } else if (dropped > left.length) {
+            this.errors.push(new LayerError("tab", `${tab.id} counted ${dropped} batches dropped, but only ${left.length} left`));
+        }
+    }
+
     /** read a tab's own stream, applying its changes to its snapshot (as JSON, as a UI on the other side of a wire) */
-    private read(tab: Mirror): { data: unknown; version: string|null; error: string|null } {
-        const view = { data: undefined as unknown, version: null as string|null, error: null as string|null };
+    private read(tab: Mirror): View {
+        const view: View = { data: undefined, version: null, error: null };
         void (async () => {
             for await (const message of tab.stream()) {
                 if (message.type === "snapshot") {
-                    view.data = JSON.parse(JSON.stringify(message.data));
+                    view.data = json(message.data);
                 } else if (message.prevVersion !== view.version) {
                     view.error ??= `its chain broke at ${message.prevVersion} (expected ${view.version})`;
                 } else {
                     try {
-                        view.data = applyToTree(view.data, JSON.parse(JSON.stringify(message.ops)) as PatchOp[]);
+                        view.data = applyToTree(view.data, json<PatchOp[]>(message.ops));
                     } catch (e) {
                         view.error ??= `a change didn't apply: ${(e as Error).message}`;
                     }
@@ -284,14 +460,27 @@ export class TabWorld {
     private observe(name: string, doc: Document, tap?: (message: StreamMessage) => void): Observer {
         const transport = new DirectTransport(doc, tap);
         const mirror = createMirror({ transport, source: `observer-${name}` });
-        const observer: Observer = { name, doc, transport, mirror, refreshes: [] };
+        const observer: Observer = { name, doc, transport, mirror, refreshes: [], restarts: 0, lossyRestarts: 0 };
         mirror.addEventListener("refresh", (e) => observer.refreshes.push((e as CustomEvent<RefreshDetail>).detail));
         return observer;
     }
 
-    /** A's stream: no tab batch is applied twice, by its batch id and by the markers of the rows it added */
+    /**
+     * A's stream: A's state at every version it publishes (its snapshot, with each change applied to the state of its
+     * prevVersion), and no tab batch is applied twice, by its batch id and by the markers of the rows it added
+     */
     private tapA(message: StreamMessage): void {
-        if ((message.type !== "change") || !TABS.includes(message.source)) return;
+        if (message.type === "snapshot") {
+            this.treeA = { version: message.version, data: json(message.data) };
+        } else {
+            if (message.prevVersion !== this.treeA.version) {
+                this.errors.push(new LayerError("observer", `A's stream broke its chain at ${message.prevVersion}`));
+            }
+            this.treeA = { version: message.version, data: applyToTree(this.treeA.data, json<PatchOp[]>(message.ops)) };
+            this.changesA++;
+        }
+        this.stateAt.set(message.version, canonical(this.treeA.data));
+        if ((message.type !== "change") || !message.source.startsWith("tab")) return;
         const batch = `${message.source}/${message.batchId}`;
         if (this.appliedBatches.has(batch)) {
             this.errors.push(new LayerError("tab", `batch ${batch} was applied twice`));
@@ -372,8 +561,8 @@ function containers(value: unknown, pointer = ""): { pointer: string; node: obje
         .flatMap(([key, child]) => containers(child, `${pointer}/${escape(key)}`))];
 }
 
-/** Make the tab actions of a run */
-export function tabActions(fuzz: TabContext): { tabStep: () => Step } {
+/** Make the tab steps and the network steps of a run */
+export function tabActions(fuzz: TabContext): { tabStep: () => Step; networkStep: () => Step } {
     const { random, tick, isArray } = fuzz;
     const pick = <T>(values: T[]): T => values[Math.floor(random() * values.length)];
     const int = (below: number) => Math.floor(random() * below);
@@ -436,21 +625,27 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step } {
     }
 
     const describe = (action: Action) => (action.kind === "tab")
-        ? `${TABS[action.tab]}.applyPatch(${JSON.stringify(action.ops)})`
+        ? `tabs[${action.tab}].applyPatch(${JSON.stringify(action.ops)})`
         : action.insert ? `c0.get("${action.array}").splice(${action.index}, 0, {"mk":"${action.insert}"})`
             : `c0.get("${action.array}").splice(${action.index}, 1)`;
 
     function perform(action: Action, clients: Document[], world: TabWorld): void {
         if (action.kind === "tab") {
             world.stats.edits++;
-            const state = canonical(world.tabs[action.tab].getData());
+            const data = world.tabs[action.tab].getData();
+            // when replaying, the tab in the slot may not have its first snapshot yet
+            if (data === undefined) {
+                world.stats.skipped++;
+                return;
+            }
+            const state = canonical(data);
             try {
                 world.edit(action.tab, action.ops);
             } catch (e) {
                 if (!(e instanceof PatchError)) throw e;
                 // ops drawn from this very state must apply to it
                 if (state === action.drawnOn) {
-                    throw new LayerError("tab", `${TABS[action.tab]} refused an edit drawn from its own state: ${e.message}`);
+                    throw new LayerError("tab", `${world.tabId(action.tab)} refused an edit drawn from its own state: ${e.message}`);
                 }
                 // when replaying a shorter run, the ops may not apply to the tab's state anymore
                 world.stats.skipped++;
@@ -463,9 +658,6 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step } {
             else array.splice(action.index, 1);
         }
     }
-
-    /** whether actions come from more than one actor (a tab, the other tab, A), so their edits are concurrent */
-    const concurrent = (actions: Action[]) => new Set(actions.map((a) => (a.kind === "tab") ? a.tab : "a")).size > 1;
 
     /**
      * A tab step: one to three actions (a tab's edit, or an edit directly on A), made back to back before the network
@@ -486,7 +678,6 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step } {
                 if (!world) throw new Error("a tab step needs the tabs");
                 tick(0);
                 if (actions) {
-                    world.concurrent = concurrent(actions);
                     for (const action of actions) perform(action, clients, world);
                     return;
                 }
@@ -494,17 +685,61 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step } {
                 for (let count = 1 + int(3); count > 0; count--) {
                     const action: Action|null = (random() < 0.2) ? drawDirect(clients[0], world) : ((tab) => {
                         const data = world.tabs[tab].getData();
-                        const ops = drawEdit(data, world);
+                        // a new tab has no data until its first snapshot
+                        const ops = (data === undefined) ? null : drawEdit(data, world);
                         return ops && { kind: "tab" as const, tab, ops, drawnOn: canonical(data) };
-                    })(int(TABS.length));
+                    })(int(TAB_COUNT));
                     if (!action) continue;
                     actions.push(action);
-                    world.concurrent = concurrent(actions);
                     perform(action, clients, world);
                 }
             }
         };
     }
 
-    return { tabStep };
+    /**
+     * A network step, drawn when it is made: the network delivers for 1 to 20 steps (what it held back arrives then),
+     * or everything (a quiescent point); a tab's connection drops, or the network loses a send or a reply; the authority
+     * saves, or (rarely) restarts from its last save (half of the time right after saving); (rarely) a tab closes, and
+     * a new one opens (what it sent before is on the wire, and still arrives).
+     */
+    function networkStep(): Step {
+        const r = random();
+        const slot = int(TAB_COUNT);
+        const step = (kind: string, description: string, run: (clients: Document[], world: TabWorld) => unknown): Step => ({
+            layer: "network",
+            description,
+            run: async (clients, world) => {
+                if (!world) throw new Error("a network step needs the tabs");
+                world.stats.network[kind] = (world.stats.network[kind] ?? 0) + 1;
+                await run(clients, world);
+            },
+        });
+        if (r < 0.45) {
+            const steps = 1 + int(MAX_DELAY);
+            return step("deliver", `network.deliver(${steps})`, (_, world) => world.deliver(steps));
+        } else if (r < 0.7) {
+            return step("settle", "network.settle()", (_, world) => world.settle());
+        } else if (r < 0.79) {
+            return step("drop", `tabs[${slot}].drop()`, (_, world) => world.drop(slot));
+        } else if (r < 0.85) {
+            const kind = (random() < 0.5) ? "send" : "reply";
+            return step("lose", `network.lose(tabs[${slot}], "${kind}")`, (_, world) => world.lose(slot, kind));
+        } else if (r < 0.94) {
+            return step("save", "authority.save()", (_, world) => world.save());
+        } else if (r < 0.97) {
+            // half of the restarts come right after a save, so they lose nothing (and an up-to-date tab sees nothing)
+            if (random() < 0.5) {
+                return step("save+restart", "authority.save(); authority.restart()", (clients, world) => {
+                    world.save();
+                    world.restart(clients);
+                });
+            }
+            return step("restart", "authority.restart()", (clients, world) => world.restart(clients));
+        } else {
+            return step("reopen", `tabs[${slot}] closes, a new tab opens`, (_, world) => world.reopen(slot));
+        }
+    }
+
+    return { tabStep, networkStep };
 }

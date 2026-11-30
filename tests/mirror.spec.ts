@@ -215,6 +215,18 @@ describe("Mirror", () => {
             await network.settle();
             assert.equal(tab.spy.batches.length, 0);
         });
+
+        it("state.batchIds lists the pending batches in order, until each is confirmed (for the fuzzer)", async () => {
+            const { network, tabs: [tab] } = await setup();
+            tab.mirror.applyPatch([add("C")]);
+            tab.mirror.applyPatch([add("D")]);
+            tab.mirror.applyPatch([add("E")]);
+            // the first one in flight, the next two edits in one queued batch
+            assert.deepEqual(tab.mirror.state.batchIds, ["b1", "b2"]);
+            await network.settle();
+            assert.deepEqual(tab.mirror.state.batchIds, []);
+            assert.deepEqual(tab.spy.batches.map((b) => b.batchId), ["b1", "b2"]);
+        });
     });
 
     describe("its stream", () => {
@@ -769,6 +781,25 @@ describe("Mirror", () => {
             await network.settle();
             assert.deepEqual(tab.refreshes, [{ reason: "transport", dropped: 0 }]);
             assert.deepEqual(texts(tab.mirror), ["A", "B"]);
+            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
+        });
+
+        it("takes the snapshot after a lossy restart that reused its version for other data", async () => {
+            const { network, authority, tabs: [tab] } = await setup();
+            tab.mirror.applyPatch([add("C")]);
+            await network.settle();
+            const lostVersion = tab.mirror.state.confirmedVersion;
+            authority.restart();
+            // before the tab reconnects, the authority counts up through the version it lost, with other data
+            authority.doc.getProxy().rows.push({ text: "D" });
+            assert.equal(authority.doc.getDocVersion(), lostVersion);
+            await network.settle();
+            assert.deepEqual(texts(tab.mirror), ["A", "B", "D"]);
+            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
+            assert.deepEqual(tab.refreshes, [{ reason: "transport", dropped: 0 }]);
+            // and the chain goes on from there
+            authority.doc.getProxy().rows.push({ text: "E" });
+            await network.settle();
             assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
         });
     });

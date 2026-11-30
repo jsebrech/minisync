@@ -142,3 +142,17 @@ Strategy 3: publish the document to two stores as different clients
   Store lastReceived in later synced stores so remote clients on update resolution can detect the earlier synced stores as a duplicate of the later synced accounts. Don't store lastReceived in earlier synced accounts for later ones, because there is no guarantee the syncing will complete.
 
   > Caveat: increases syncing effort because this creates more peers to sync with.
+
+**Restarting from a save**
+
+A Document restored with `minisync.restore` resumes as the client that saved it, at the version of the save. 
+Whatever it did after that save is gone, and its version counts up again through numbers it already used, 
+now with other content.
+
+- **Peers:** if a peer had already received one of those lost versions, or had sent changes that the lost state merged
+  and acknowledged, the peers' bookkeeping (`lastReceived`, `lastAcknowledged`) is ahead of the restored Document. The
+  peer then skips the new content under the reused versions, and never sends again what the restored Document lost.
+  The two don't converge. **Rule: save after every exchange with a peer** (after `applyChanges`, and before sending
+  what `getChanges` gave), so a restart only loses what no peer has seen. The fuzzer's authority follows this rule.
+- **Mirrors:** a mirror can't tell a reused version by its number, so on a snapshot of the version it has, it also
+  compares the data. Only a snapshot with the same version and the same data means nothing changed.

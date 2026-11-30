@@ -290,6 +290,32 @@ describe("memory transport", () => {
             void network.settle();
             await assert.rejects(sent, plainError(/no open stream/));
         });
+
+        it("a tab that vanishes gets nothing more and sends nothing new, and keeps its stream until it is pruned", async () => {
+            const live = new Set(["tab-0", "tab-1"]);
+            const { network, authority, transports: [t0], tabs: [tab0] } =
+                setup({ clients: 2, liveClients: () => live, maxDelay: 2 });
+            t0.connect();
+            await network.settle();
+            authority.doc.getProxy().rows.push({ text: "a" });
+            await tick(); // the change is in flight
+            const sent = t0.send(batch("b1", add("b")));
+            t0.vanish();
+            live.delete("tab-0");
+            assert.deepEqual(authority.clients(), ["tab-0"]); // the authority wasn't told
+            t0.connect();
+            await assert.rejects(t0.send(batch("b2", add("c"))), plainError(/closed/));
+            // what it sent before it vanished is on the wire: it arrives, and applies (its stream isn't pruned yet)
+            await network.settle();
+            await sent;
+            assert.deepEqual(texts(authority.doc), ["a", "b"]);
+            assert.deepEqual(authority.clients(), []); // pruned at that change
+            authority.doc.getProxy().rows.push({ text: "d" });
+            await network.settle();
+            assert.deepEqual(texts(authority.doc), ["a", "b", "d"]);
+            assert.deepEqual(tab0.messages.map((m) => m.type), ["snapshot"]); // nothing reached it after vanishing
+            assert.ok(!tab0.ended); // a vanished tab's messages don't end: nothing reads them anymore
+        });
     });
 
     describe("the network", () => {

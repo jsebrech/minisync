@@ -48,6 +48,7 @@
  *   transport.connect();
  *   await network.settle();                     // deliver everything (or network.step() for one step at a time)
  *   transport.drop();                           // a dropped connection: it reconnects and gets a new snapshot
+ *   transport.vanish();                         // a closed tab: silent, the authority prunes it later (liveClients)
  *   network.lose("tab-1", "reply");             // a send that applied, but whose answer never arrived
  *   authority.save(); authority.restart();      // a server restart: every client reconnects
  *
@@ -250,6 +251,17 @@ export class MemoryTransport implements Transport {
         for (const kind of ["send", "reply"] as const) while (this.network.lose(this.clientId, kind));
         this.hangUp();
         this.connect();
+    }
+
+    /**
+     * The tab is gone without closing its transport (a closed tab says nothing): it sends nothing more, and nothing
+     * reaches it anymore. What it sent before is on the wire and still arrives. The authority isn't told, so its stream
+     * stays open until it is pruned (liveClients)
+     */
+    vanish(): void {
+        this.closed = true;
+        // not cancelled: the authority goes on sending until it prunes this client, and those messages are lost
+        this.reader = null;
     }
 
     /** the connect request arrived: a new connection, which ends the previous one */

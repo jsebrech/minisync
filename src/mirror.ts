@@ -21,7 +21,7 @@
  * and dispatches "refresh".
  */
 import { diff } from "./json/diff.ts";
-import { child, type Container, copyData, deepFreeze, isContainer, isObject } from "./json/helpers.ts";
+import { child, type Container, copyData, deepEqual, deepFreeze, isContainer, isObject } from "./json/helpers.ts";
 import { applyOps, PatchError, type PatchOp } from "./json/patch.ts";
 import { ARRAY_INDEX, parsePointer } from "./json/pointer.ts";
 import { nodeID, TreeIndex } from "./json/tree.ts";
@@ -241,10 +241,12 @@ export class Mirror extends EventTarget implements PatchTarget {
     }
 
     /** @internal the bookkeeping, for the fuzzer and the specs */
-    get state(): { confirmed: unknown; confirmedVersion: Version|null; pending: number; inFlight: boolean } {
+    get state(): {
+        confirmed: unknown; confirmedVersion: Version|null; pending: number; inFlight: boolean; batchIds: string[];
+    } {
         return {
             confirmed: this.confirmed, confirmedVersion: this.confirmedVersion,
-            pending: this.pending.length, inFlight: !!this.inFlight,
+            pending: this.pending.length, inFlight: !!this.inFlight, batchIds: this.pending.map((b) => b.batchId),
         };
     }
 
@@ -306,7 +308,9 @@ export class Mirror extends EventTarget implements PatchTarget {
         const reason = this.snapshotReason ?? "transport";
         this.snapshotReason = null;
         const inFlight = (this.inFlight && this.pending.includes(this.inFlight)) ? this.inFlight : null;
-        if (this.publisher && (version === this.confirmedVersion)) {
+        // the same version with other data: the authority restarted, lost the changes up to this version, and counted
+        // up through it again. Then it moved on, like any other snapshot of another version
+        if (this.publisher && (version === this.confirmedVersion) && deepEqual(message.data, this.confirmed)) {
             // nothing changed. A send that failed can't have applied: the authority didn't move
             if (inFlight?.status === "failed") this.send(inFlight);
             return;

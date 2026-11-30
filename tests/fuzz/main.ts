@@ -3,7 +3,7 @@
  * then synchronize without further edits until all of them should have the same data.
  *
  * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
- *                         [--skew 90] [--tabs 0|2] [--print]
+ *                         [--skew 90] [--tabs 0|2] [--run N] [--print]
  *
  * --mode serial      every edit is synchronized to all clients before the next edit
  * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
@@ -14,8 +14,12 @@
  *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
  * --tabs 2           (the default) c0 is an authority with two mirrored tabs, and A and B have observers (tabs.ts).
  *                    Tab steps are added on top of the peer steps, which keep their count: in concurrent mode after
- *                    any step, in serial mode after an edit of c0 (before it is synchronized)
+ *                    any step, in serial mode after an edit of c0 (before it is synchronized). Network steps (delivering,
+ *                    and the faults: dropped connections, lost sends and replies, saves and restarts of the authority,
+ *                    tabs closing) are added after any step, so steps don't end at a quiescent point
  * --tabs 0           no tabs and no observers: the runs of before the tabs, so old seeds replay
+ * --run N            only run N of the seed's runs (0 is the first), as it is in a longer series: to replay a failing
+ *                    run of the gate on its own, with the same options (the summary of a failure names it)
  * --print            print every run: its seed, its steps and its data after synchronizing (to compare two versions
  *                    of the fuzzer: the same seeds must give the same output)
  *
@@ -23,8 +27,8 @@
  * its published tree (what its streams were sent) after every step, so the changes the Document tracks for streams
  * are checked against every merge. With tabs, the tabs' and observers' invariants are checked after every step too.
  *
- * The first diverging run is minimized to the shortest list of steps that still diverges (removing tab steps first,
- * then any step), and printed with the layer that diverged first: an observer (the recorder), a tab (the mirror or
+ * The first diverging run is minimized to the shortest list of steps that still diverges (removing network steps
+ * first, then tab steps, then any step), and printed with the layer that diverged first: an observer (the recorder), a tab (the mirror or
  * the transport), or the peers (merging). Exits with an error code if any run diverged.
  *
  * This module has the CLI, the clock, the random generator, the runner, the minimizer and the checks.
@@ -34,7 +38,7 @@
  * The runner is async: after every step, both when a run is generated and when it is replayed, it awaits a
  * macrotask, so the Documents' flush and their stream deliveries have run before the next step is drawn or checked.
  * Generating and replaying must wait the same way, or a replay could see another state than the run it replays;
- * steps that wait for a network (the tabs of later phases) return a promise, which is awaited too.
+ * steps that wait for the network (the network steps) return a promise, which is awaited too.
  */
 import { parseArgs } from "node:util";
 import type { Document } from "../../src/document.ts";
@@ -51,6 +55,7 @@ const { values: args } = parseArgs({
         moves: { type: "string", default: "0.2" },
         skew: { type: "string", default: "90" },
         tabs: { type: "string", default: "2" },
+        run: { type: "string" },
         print: { type: "boolean", default: false }
     }
 });
@@ -127,12 +132,13 @@ const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
 /**
  * Run a step, then let its async work run: the Documents' flush (a microtask), and what it enqueues on streams.
- * With tabs, the network then delivers everything, so the step ends at a quiescent point.
+ * With tabs, what goes over the network waits for a network step, and the authority saves after every peer exchange
+ * of A (so a restart only loses what no peer has seen: see "Restarting from a save" in docs/design.md).
  */
 const runStep = async (step: Step, clients: Document[], tabs: TabWorld|null) => {
     await step.run(clients, tabs);
+    if (tabs && step.sync && ((step.sync.from === 0) || (step.sync.to === 0))) tabs.save();
     await new Promise<void>((resolve) => setImmediate(resolve));
-    await tabs?.settle();
 };
 
 const { randomEdit, syncStep } = peerActions({
@@ -141,7 +147,7 @@ const { randomEdit, syncStep } = peerActions({
     moves: Number(args.moves),
     isArray: (value) => value instanceof SyncableArray,
 });
-const { tabStep } = tabActions({ random: tabRandom, tick, isArray: (value) => value instanceof SyncableArray });
+const { tabStep, networkStep } = tabActions({ random: tabRandom, tick, isArray: (value) => value instanceof SyncableArray });
 
 /** The tabs and observers of a run, on its clients (null without --tabs), once they have their first snapshot */
 const createTabs = async (clients: Document[]): Promise<TabWorld|null> => {
@@ -186,9 +192,14 @@ async function generateRun(steps: number): Promise<Step[]> {
         result.push(step);
         await runStep(step, clients, tabs);
     };
+    // with tabs, a network step after a step, more often than not
+    const maybeNetwork = async () => {
+        if (tabs && (tabRandom() < 0.6)) await add(networkStep());
+    };
     // with tabs, a tab step after a step (in concurrent mode), half of the time
     const maybeTabs = async () => {
         if (tabs && (tabRandom() < 0.5)) await add(tabStep());
+        await maybeNetwork();
     };
     try {
         for (let i = 0; i < steps; i++) {
@@ -197,8 +208,11 @@ async function generateRun(steps: number): Promise<Step[]> {
                 await add(randomEdit(clients, client));
                 // the tabs edit A along with its edit, before it is synchronized
                 if (tabs && (client === 0)) await add(tabStep());
+                await maybeNetwork();
                 for (let other = 0; other < 3; other++) if (other !== client) await add(syncStep(client, other));
+                await maybeNetwork();
                 for (let other = 0; other < 3; other++) if (other !== client) await add(syncStep(other, client));
+                await maybeNetwork();
             } else if (random() < 0.5) {
                 await add(randomEdit(clients, Math.floor(random() * 3)));
                 await maybeTabs();
@@ -278,11 +292,15 @@ async function diverges(steps: Step[]): Promise<string[] | null> {
             for (const client of streamed) checkPublished(client);
             tabs?.check(clients);
         }
+        // the network delivers everything, then the peers sync (and the network delivers what each sync sends)
+        await tabs?.settle();
+        tabs?.check(clients);
         for (let round = 0; round < 4; round++) {
             for (let from = 0; from < 3; from++) {
                 for (let to = 0; to < 3; to++) {
                     if (from === to) continue;
                     await runStep(syncStep(from, to), clients, tabs);
+                    await tabs?.settle();
                     tabs?.check(clients);
                 }
             }
@@ -316,6 +334,9 @@ function addStats(stats: typeof tabStats): void {
     tabStats.dropped += stats.dropped;
     for (const [reason, count] of Object.entries(stats.refreshes)) {
         tabStats.refreshes[reason] = (tabStats.refreshes[reason] ?? 0) + count;
+    }
+    for (const [kind, count] of Object.entries(stats.network)) {
+        tabStats.network[kind] = (tabStats.network[kind] ?? 0) + count;
     }
 }
 
@@ -365,22 +386,30 @@ async function shrinkSteps(steps: Step[], kind: string | null): Promise<Step[]> 
     return steps;
 }
 
-/** Remove steps while the run still fails in the same way: tab steps first, then the actions in them, then any step */
+/**
+ * Remove steps while the run still fails in the same way: network steps first, then tab steps, then the actions in
+ * those, then any step
+ */
 async function minimize(steps: Step[]): Promise<Step[]> {
     const kind = await failure(steps);
     if (withTabs) {
+        steps = await shrink(steps, kind, (step) => step.layer === "network");
         steps = await shrink(steps, kind, (step) => step.layer === "tab");
         steps = await shrinkSteps(steps, kind);
     }
     return shrink(steps, kind, () => true);
 }
 
-const runs = Number(args.runs);
+// with --run, only that run of the series (it has the same seed as in the series)
+const first = (args.run === undefined) ? 0 : Number(args.run);
+if (!Number.isInteger(first) || (first < 0)) throw new Error("--run is a run number: 0 or more");
+const runs = (args.run === undefined) ? Number(args.runs) : 1;
 let diverged = 0;
 let crashed = 0;
 let firstFailed: Step[] | null = null;
 let firstFailedSeed = 0;
-for (let run = 0; run < runs; run++) {
+let firstFailedRun = 0;
+for (let run = first; run < first + runs; run++) {
     seed = runSeed = Number(args.seed) * 100003 + run;
     startClock();
     const steps = await generateRun(Number(args.steps));
@@ -397,6 +426,7 @@ for (let run = 0; run < runs; run++) {
         if (!firstFailed) {
             firstFailed = steps;
             firstFailedSeed = runSeed;
+            firstFailedRun = run;
         }
     }
 }
@@ -406,8 +436,12 @@ if (withTabs) {
     const reasons = Object.entries(tabStats.refreshes).map(([reason, count]) => `${reason} ${count}`).join(", ");
     console.log(`tabs: ${tabStats.edits} edits (${tabStats.skipped} skipped), refreshes: ${reasons || "none"}, ` +
         `${tabStats.dropped} batches dropped`);
+    const network = Object.entries(tabStats.network).map(([kind, count]) => `${kind} ${count}`).join(", ");
+    console.log(`network steps: ${network || "none"}`);
 }
 if (firstFailed) {
+    console.log(`\nthe first failing run is run ${firstFailedRun}: replay it alone with --seed ${args.seed} ` +
+        `--run ${firstFailedRun} (and the same other options)`);
     runSeed = firstFailedSeed;
     const steps = await minimize(firstFailed);
     console.log(`\nshortest failing steps of the first failing run (clock skew of c0, c1, c2: ${skew.map((s) => s / 1000 + "s").join(", ")}):`);

@@ -11,12 +11,14 @@ import type { TabWorld } from "./tabs.ts";
 
 /**
  * A step in a run: an edit on one client, a synchronization from one client to another, or (with --tabs) a tab step
- * (tabs.ts), which is given the run's tabs
+ * or a network step (tabs.ts), which are given the run's tabs
  */
 export interface Step {
     description: string;
-    /** "tab" for a tab step: minimizing removes those first */
-    layer?: "tab";
+    /** "network" for a network step, "tab" for a tab step: minimizing removes those first, in that order */
+    layer?: "network" | "tab";
+    /** for a synchronization: the clients it goes from and to */
+    sync?: { from: number; to: number };
     /** smaller versions of the step (a tab step without one of its actions), which the minimizer tries */
     variants?: () => Step[];
     run: (clients: Document[], tabs: TabWorld|null) => void | Promise<void>;
@@ -61,6 +63,7 @@ export function peerActions(fuzz: PeerContext): PeerActions {
     function syncStep(from: number, to: number): Step {
         return {
             description: `sync c${from} -> c${to}`,
+            sync: { from, to },
             run: (clients) => {
                 tick(to);
                 const changes = clients[from].getChangesForClient(clients[to].getClientID());
