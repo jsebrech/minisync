@@ -7,11 +7,19 @@
  */
 import type { Document } from "../../src/document.ts";
 import type { AnyValue } from "../../src/types.ts";
+import type { TabWorld } from "./tabs.ts";
 
-/** A step in a run: an edit on one client, or a synchronization from one client to another */
+/**
+ * A step in a run: an edit on one client, a synchronization from one client to another, or (with --tabs) a tab step
+ * (tabs.ts), which is given the run's tabs
+ */
 export interface Step {
     description: string;
-    run: (clients: Document[]) => void | Promise<void>;
+    /** "tab" for a tab step: minimizing removes those first */
+    layer?: "tab";
+    /** smaller versions of the step (a tab step without one of its actions), which the minimizer tries */
+    variants?: () => Step[];
+    run: (clients: Document[], tabs: TabWorld|null) => void | Promise<void>;
 }
 
 /** What the peer actions take from the run */

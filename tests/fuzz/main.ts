@@ -3,7 +3,7 @@
  * then synchronize without further edits until all of them should have the same data.
  *
  * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
- *                         [--skew 90] [--print]
+ *                         [--skew 90] [--tabs 0|2] [--print]
  *
  * --mode serial      every edit is synchronized to all clients before the next edit
  * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
@@ -12,18 +12,24 @@
  * --moves            the share of edits that move an object or array (to another place, or in the same array or object)
  * --skew             the most seconds the clock of a client is ahead or behind (0: all clocks are the same).
  *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
+ * --tabs 2           (the default) c0 is an authority with two mirrored tabs, and A and B have observers (tabs.ts).
+ *                    Tab steps are added on top of the peer steps, which keep their count: in concurrent mode after
+ *                    any step, in serial mode after an edit of c0 (before it is synchronized)
+ * --tabs 0           no tabs and no observers: the runs of before the tabs, so old seeds replay
  * --print            print every run: its seed, its steps and its data after synchronizing (to compare two versions
  *                    of the fuzzer: the same seeds must give the same output)
  *
- * Every client keeps a stream open, and after every step its published tree (what its streams were sent) must be
- * its data, so the changes the Document tracks for streams are checked against every merge.
+ * Every client with a stream open (all of them with --tabs 0; A and B with tabs, C keeps none) must have its data as
+ * its published tree (what its streams were sent) after every step, so the changes the Document tracks for streams
+ * are checked against every merge. With tabs, the tabs' and observers' invariants are checked after every step too.
  *
- * The first diverging run is minimized to the shortest list of steps that still diverges, and printed.
- * Exits with an error code if any run diverged.
+ * The first diverging run is minimized to the shortest list of steps that still diverges (removing tab steps first,
+ * then any step), and printed with the layer that diverged first: an observer (the recorder), a tab (the mirror or
+ * the transport), or the peers (merging). Exits with an error code if any run diverged.
  *
  * This module has the CLI, the clock, the random generator, the runner, the minimizer and the checks.
- * The peer actions (edits and syncs) are in peers.ts. No fuzz module imports the library statically: it is loaded
- * below, once Date is patched.
+ * The peer actions (edits and syncs) are in peers.ts, the tabs and their invariants in tabs.ts. The library is loaded
+ * below, once Date is patched: no fuzz module imports it statically, except tabs.ts, which is itself loaded then.
  *
  * The runner is async: after every step, both when a run is generated and when it is replayed, it awaits a
  * macrotask, so the Documents' flush and their stream deliveries have run before the next step is drawn or checked.
@@ -44,6 +50,7 @@ const { values: args } = parseArgs({
         clock: { type: "string", default: "tick" },
         moves: { type: "string", default: "0.2" },
         skew: { type: "string", default: "90" },
+        tabs: { type: "string", default: "2" },
         print: { type: "boolean", default: false }
     }
 });
@@ -101,20 +108,31 @@ Object.defineProperty(globalThis.crypto, "getRandomValues", {
 
 const minisync = await import("../../src/minisync.ts");
 const { SyncableArray } = await import("../../src/syncable.ts");
+const { TabWorld, LayerError, tabActions, emptyStats } = await import("./tabs.ts");
+type TabWorld = InstanceType<typeof TabWorld>;
 minisync.defaultLogger().level = "none";
+if (!["0", "2"].includes(args.tabs)) throw new Error("--tabs is 0 or 2");
+const withTabs = args.tabs === "2";
 
 let seed = 0;
 // the seed of the current run, also used for the object ids
 let runSeed = 0;
 const random = () => ((seed = lcg(seed)) / 2147483648);
+// the tab steps draw from their own generator, so they don't shift the draws of the peer steps
+let tabSeed = 0;
+const tabRandom = () => ((tabSeed = lcg(tabSeed)) / 2147483648);
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 // stringify with sorted keys, so key order doesn't count as a difference
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
-/** Run a step, then let its async work run: the Documents' flush (a microtask), and what it enqueues on streams */
-const runStep = async (step: Step, clients: Document[]) => {
-    await step.run(clients);
+/**
+ * Run a step, then let its async work run: the Documents' flush (a microtask), and what it enqueues on streams.
+ * With tabs, the network then delivers everything, so the step ends at a quiescent point.
+ */
+const runStep = async (step: Step, clients: Document[], tabs: TabWorld|null) => {
+    await step.run(clients, tabs);
     await new Promise<void>((resolve) => setImmediate(resolve));
+    await tabs?.settle();
 };
 
 const { randomEdit, syncStep } = peerActions({
@@ -122,6 +140,23 @@ const { randomEdit, syncStep } = peerActions({
     tick,
     moves: Number(args.moves),
     isArray: (value) => value instanceof SyncableArray,
+});
+const { tabStep } = tabActions({ random: tabRandom, tick, isArray: (value) => value instanceof SyncableArray });
+
+/** The tabs and observers of a run, on its clients (null without --tabs), once they have their first snapshot */
+const createTabs = async (clients: Document[]): Promise<TabWorld|null> => {
+    if (!withTabs) return null;
+    const tabs = new TabWorld(clients, runSeed);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await tabs.settle();
+    return tabs;
+};
+
+// the tabs run the library's async code (the Mirror reading its transport): an error nothing handles there is a
+// failure, not something to lose
+process.on("unhandledRejection", (e) => {
+    console.error(`unhandled rejection (a bug in the library or the fuzzer):\n${(e instanceof Error) ? e.stack : String(e)}`);
+    process.exit(1);
 });
 
 function createClients(): Document[] {
@@ -143,28 +178,40 @@ function createClients(): Document[] {
 /** Generate and run the steps of a random run (it ends early at a step that crashes) */
 async function generateRun(steps: number): Promise<Step[]> {
     idSeed = runSeed;
+    tabSeed = lcg(runSeed ^ 0x7ab5);
     const clients = createClients();
+    const tabs = await createTabs(clients);
     const result: Step[] = [];
     const add = async (step: Step) => {
         result.push(step);
-        await runStep(step, clients);
+        await runStep(step, clients, tabs);
+    };
+    // with tabs, a tab step after a step (in concurrent mode), half of the time
+    const maybeTabs = async () => {
+        if (tabs && (tabRandom() < 0.5)) await add(tabStep());
     };
     try {
         for (let i = 0; i < steps; i++) {
             if (args.mode === "serial") {
                 const client = Math.floor(random() * 3);
                 await add(randomEdit(clients, client));
+                // the tabs edit A along with its edit, before it is synchronized
+                if (tabs && (client === 0)) await add(tabStep());
                 for (let other = 0; other < 3; other++) if (other !== client) await add(syncStep(client, other));
                 for (let other = 0; other < 3; other++) if (other !== client) await add(syncStep(other, client));
             } else if (random() < 0.5) {
                 await add(randomEdit(clients, Math.floor(random() * 3)));
+                await maybeTabs();
             } else {
                 const from = Math.floor(random() * 3);
                 await add(syncStep(from, (from + 1 + Math.floor(random() * 2)) % 3));
+                await maybeTabs();
             }
         }
     } catch {
         // the run crashed, replaying it reports the error
+    } finally {
+        tabs?.close();
     }
     return result;
 }
@@ -203,6 +250,9 @@ function checkPublished(client: Document): void {
 
 /** The data of the last run that converged */
 let lastData = "";
+/** What the tabs did in the runs (not in the minimizer's replays) */
+const tabStats = emptyStats();
+let countTabs = false;
 
 /**
  * Replay steps and synchronize all clients
@@ -211,25 +261,34 @@ let lastData = "";
 async function diverges(steps: Step[]): Promise<string[] | null> {
     startClock();
     idSeed = runSeed;
+    let tabs: TabWorld|null = null;
     try {
         const clients = createClients();
-        // streams that aren't read: only their published tree is checked
+        tabs = await createTabs(clients);
+        // streams that aren't read: only their published tree is checked. With tabs, A and B are streamed by their
+        // observers (and A by the tabs), and C keeps none
         const streams = new AbortController();
-        for (const client of clients) client.stream({ signal: streams.signal });
+        if (!tabs) for (const client of clients) client.stream({ signal: streams.signal });
+        const streamed = tabs ? clients.slice(0, 2) : clients;
         const seen = new Set<string>();
+        tabs?.check(clients);
         for (const step of steps) {
-            await runStep(step, clients);
-            for (const client of clients) {
-                checkIndex(client, seen);
-                checkPublished(client);
-            }
+            await runStep(step, clients, tabs);
+            for (const client of clients) checkIndex(client, seen);
+            for (const client of streamed) checkPublished(client);
+            tabs?.check(clients);
         }
         for (let round = 0; round < 4; round++) {
             for (let from = 0; from < 3; from++) {
-                for (let to = 0; to < 3; to++) if (from !== to) await runStep(syncStep(from, to), clients);
+                for (let to = 0; to < 3; to++) {
+                    if (from === to) continue;
+                    await runStep(syncStep(from, to), clients, tabs);
+                    tabs?.check(clients);
+                }
             }
         }
-        for (const client of clients) checkPublished(client);
+        for (const client of streamed) checkPublished(client);
+        tabs?.checkEnd(clients);
         streams.abort();
         const data = clients.map((client) => canonical(client.getData()));
         if ((data[0] !== data[1]) || (data[1] !== data[2])) return data;
@@ -241,26 +300,79 @@ async function diverges(steps: Step[]): Promise<string[] | null> {
         }
         return null;
     } catch (e) {
+        if (e instanceof LayerError) return [`diverged in ${e.layer}: ${e.message}`];
         return [`crashed: ${(e as Error).message}`];
+    } finally {
+        if (tabs) {
+            tabs.close();
+            if (countTabs) addStats(tabs.stats);
+        }
     }
 }
 
-/** How a run fails: "diverged", "crashed", or null if it doesn't fail */
-async function failure(steps: Step[]): Promise<string | null> {
-    const result = await diverges(steps);
-    return result && (result[0].startsWith("crashed") ? "crashed" : "diverged");
+function addStats(stats: typeof tabStats): void {
+    tabStats.edits += stats.edits;
+    tabStats.skipped += stats.skipped;
+    tabStats.dropped += stats.dropped;
+    for (const [reason, count] of Object.entries(stats.refreshes)) {
+        tabStats.refreshes[reason] = (tabStats.refreshes[reason] ?? 0) + count;
+    }
 }
 
-/** Remove steps while the run still fails in the same way */
-async function minimize(steps: Step[]): Promise<Step[]> {
-    const kind = await failure(steps);
-    for (let size = Math.ceil(steps.length / 2); size >= 1; size = Math.floor(size / 2)) {
-        for (let i = 0; i + size <= steps.length;) {
-            const candidate = [...steps.slice(0, i), ...steps.slice(i + size)];
-            if (await failure(candidate) === kind) steps = candidate; else i += size;
+/** The layer a failed run diverged in first: an observer, a tab, or the peers (or null if it didn't diverge) */
+const layerOf = (result: string[] | null): string | null => result && (result[0].startsWith("crashed") ? null
+    : (/^diverged in (\w+):/.exec(result[0])?.[1] ?? "peers"));
+
+/** How a run fails: "diverged" in a layer, "crashed", or null if it doesn't fail */
+async function failure(steps: Step[]): Promise<string | null> {
+    const result = await diverges(steps);
+    return result && (result[0].startsWith("crashed") ? "crashed" : `diverged in ${layerOf(result)}`);
+}
+
+/** Remove steps (only those that are removable) while the run still fails in the same way */
+async function shrink(steps: Step[], kind: string | null, removable: (step: Step) => boolean): Promise<Step[]> {
+    let positions = steps.flatMap((step, i) => removable(step) ? [i] : []);
+    for (let size = Math.ceil(positions.length / 2); size >= 1; size = Math.floor(size / 2)) {
+        for (let i = 0; i + size <= positions.length;) {
+            const removed = new Set(positions.slice(i, i + size));
+            const candidate = steps.filter((_, at) => !removed.has(at));
+            if (await failure(candidate) === kind) {
+                steps = candidate;
+                positions = steps.flatMap((step, at) => removable(step) ? [at] : []);
+            } else {
+                i += size;
+            }
         }
     }
     return steps;
+}
+
+/** Replace steps with smaller variants of them (a tab step without one of its actions) while the run still fails */
+async function shrinkSteps(steps: Step[], kind: string | null): Promise<Step[]> {
+    for (let i = 0; i < steps.length; i++) {
+        for (let smaller = true; smaller;) {
+            smaller = false;
+            for (const variant of steps[i].variants?.() ?? []) {
+                const candidate = [...steps.slice(0, i), variant, ...steps.slice(i + 1)];
+                if (await failure(candidate) === kind) {
+                    steps = candidate;
+                    smaller = true;
+                    break;
+                }
+            }
+        }
+    }
+    return steps;
+}
+
+/** Remove steps while the run still fails in the same way: tab steps first, then the actions in them, then any step */
+async function minimize(steps: Step[]): Promise<Step[]> {
+    const kind = await failure(steps);
+    if (withTabs) {
+        steps = await shrink(steps, kind, (step) => step.layer === "tab");
+        steps = await shrinkSteps(steps, kind);
+    }
+    return shrink(steps, kind, () => true);
 }
 
 const runs = Number(args.runs);
@@ -272,7 +384,9 @@ for (let run = 0; run < runs; run++) {
     seed = runSeed = Number(args.seed) * 100003 + run;
     startClock();
     const steps = await generateRun(Number(args.steps));
+    countTabs = true;
     const result = await diverges(steps);
+    countTabs = false;
     if (args.print) {
         console.log(`run ${runSeed}`);
         for (const step of steps) console.log("  " + step.description);
@@ -286,14 +400,21 @@ for (let run = 0; run < runs; run++) {
         }
     }
 }
-console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}, skew up to ${args.skew}s): ` +
-    `${diverged} diverged, ${crashed} crashed`);
+console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}, skew up to ${args.skew}s` +
+    `${withTabs ? ", 2 tabs" : ""}): ${diverged} diverged, ${crashed} crashed`);
+if (withTabs) {
+    const reasons = Object.entries(tabStats.refreshes).map(([reason, count]) => `${reason} ${count}`).join(", ");
+    console.log(`tabs: ${tabStats.edits} edits (${tabStats.skipped} skipped), refreshes: ${reasons || "none"}, ` +
+        `${tabStats.dropped} batches dropped`);
+}
 if (firstFailed) {
     runSeed = firstFailedSeed;
     const steps = await minimize(firstFailed);
     console.log(`\nshortest failing steps of the first failing run (clock skew of c0, c1, c2: ${skew.map((s) => s / 1000 + "s").join(", ")}):`);
     for (const step of steps) console.log("  " + step.description);
+    const result = await diverges(steps);
+    if (withTabs && layerOf(result)) console.log(`diverged first in: ${layerOf(result)}`);
     console.log("result after synchronizing:");
-    for (const data of await diverges(steps) ?? []) console.log("  " + data);
+    for (const data of result ?? []) console.log("  " + data);
     process.exitCode = 1;
 }

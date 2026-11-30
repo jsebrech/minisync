@@ -265,8 +265,12 @@ class Batch implements Locator {
                 this.checkPointer(from!, true);
                 if (this.annotating) this.anchor(ids, from!, "self");
                 const value = this.read(from!);
+                // a path anchored at the moved value itself (a move to its own place, or into itself) resolves to
+                // where that value is now: once it is removed, it is nowhere
+                const ownPlace = (parsed.pathAnchor !== undefined) && (nodeID(value) === parsed.pathAnchor[1])
+                    ? substitute(parsed.path, parsed.pathAnchor, this.opIndex, locate) : null;
                 this.remove(from!);
-                path = substitute(parsed.path, parsed.pathAnchor, this.opIndex, locate);
+                path = ownPlace ?? substitute(parsed.path, parsed.pathAnchor, this.opIndex, locate);
                 this.checkPointer(path, true);
                 if ((from!.length < path.length) && isPrefix(from!, path)) {
                     this.fail("invalid", "an object or array can't be moved into itself");

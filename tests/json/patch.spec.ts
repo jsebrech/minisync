@@ -249,6 +249,18 @@ describe("patch", () => {
             assert.deepEqual(next.sections[0].rows, []);
         });
 
+        it("moves an object to its own place, where it is when the move applies", () => {
+            const [op] = annotate(tree, TreeIndex.of(tree), [{ op: "move", from: "/rows/1", path: "/rows/1" }]);
+            // the path's longest anchored prefix is the from: the path is anchored at the moved object itself
+            assert.deepEqual(op.ids, { "/rows/1": "b" });
+            assert.deepEqual((apply(tree, [op]) as AnyRow).rows, [row("a", "A"), row("b", "B")]);
+            // and after it moved elsewhere, it stays where it is now
+            const moved = apply(tree, [{ op: "move", from: "/rows/1", path: "/parked" }]);
+            const next = apply(moved, [op]) as AnyRow;
+            assert.deepEqual(next.parked, row("b", "B"));
+            assert.deepEqual(next.rows, [row("a", "A")]);
+        });
+
         it("fails only when the object is gone or the index no longer exists", () => {
             const [edit, insert] = annotate(tree, TreeIndex.of(tree), [
                 { op: "replace", path: "/rows/1/text", value: "x" },

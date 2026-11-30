@@ -13,10 +13,10 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
   Add `--test-name-pattern="..."` for a single test.
 - `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:coverage`.
 - `npm run test:dropbox`: Dropbox store tests against a real account (`DROPBOX_ACCESS_TOKEN` in `.env`).
-- `npm run fuzz -- --runs 1000 --clock tick|same --mode serial|concurrent [--moves 0.2] [--skew 90] [--seed N] [--print]`: randomized convergence test with three clients. It minimizes and prints the first run that diverges.
+- `npm run fuzz -- --runs 1000 --clock tick|same --mode serial|concurrent [--tabs 0|2] [--moves 0.2] [--skew 90] [--seed N] [--print]`: randomized convergence test with three clients. With `--tabs 2` (the default) client A is an authority with two mirrored tabs, and A and B have observer mirrors; `--tabs 0` runs without them and replays seeds recorded before the tabs. It minimizes and prints the first run that diverges, and the layer it diverged in (observer, tab or peers).
 - `npm run bench`: delta sizes and merge times for outline-shaped documents (an array of rows, and a map of rows), and the cost of streams on a Document and a Mirror (none, one, and one fanned out to 1000 subscribers).
 
-**The gate for a change to merge or sync behaviour:** `npm test`, `npm run typecheck` and `npm run lint` are clean; `npm run fuzz -- --runs 1000` reports 0 diverged in all four combinations of `--clock tick|same` × `--mode serial|concurrent`; and `npm run bench` shows no regression.
+**The gate for a change to merge or sync behaviour:** `npm test`, `npm run typecheck` and `npm run lint` are clean; `npm run fuzz -- --runs 1000` (with tabs: the default `--tabs 2`) reports 0 diverged in all four combinations of `--clock tick|same` × `--mode serial|concurrent`; and `npm run bench` shows no regression.
 
 ## Code conventions
 
@@ -42,7 +42,7 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
 **Tests.** The top level of `tests/` holds only specs, laid out like `src/`; code that isn't a spec goes in a
 folder named for what it does: `support/` (`test-utils.ts` has helpers such as `setClientID`, and
 `memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
-against, its header explaining how they fit together), `fuzz/` (`main.ts` is the fuzzer, `peers.ts` its peer actions)
+against, its header explaining how they fit together), `fuzz/` (`main.ts` is the fuzzer, `peers.ts` its peer actions, `tabs.ts` the tabs, observers and their invariants)
 and `bench/` (`main.ts`). The fuzzer is the main protection against divergence: run it after any change to merging.
 
 ## Working in this repo

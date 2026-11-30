@@ -453,33 +453,82 @@ function randomSource(): string {
 
 /**
  * Returns next, with every node that is deep-equal to its shown counterpart replaced by that counterpart, so the UI
- * can tell unchanged rows by `===`. The counterpart is the shown node with the same id, or else the same key.
+ * can tell unchanged rows by `===`. The counterpart is the shown node with the same id, or else the one at the same key.
+ *
+ * Putting a shown node back by key goes wrong when next already holds that node elsewhere: it was moved there, and
+ * next shares it by reference. Then one node would be in two places. This needs a node without an id (an array, or an
+ * object without `_s`) that a move took elsewhere, and an equal node at its old key, which can be written there or
+ * shift there. Moving the last of `[[], [1], []]` to the front puts the first `[]` at the moved one's key, for example.
+ * The pass can't know this when it puts the node back, because the other place may be in a part of next it hasn't
+ * reached. Indexing next first would cost a full walk on every reconcile. So the pass records what it put back and
+ * checks afterwards. When a node is in two places (or when equal nodes swapped, which the check can't tell apart), it
+ * runs again with those nodes banned from being put back by key.
  */
 function reconcile(next: unknown, counterpart: unknown, shown: TreeIndex): unknown {
-    // numbers, strings and the like compare by value: nothing to reuse
-    if (!isContainer(next)) return next;
+    const pass = new Reconcile(shown, new Set());
+    const result = pass.node(next, counterpart);
+    const twice = pass.reusedByKey.filter((node) => pass.holds(node));
+    return twice.length ? new Reconcile(shown, new Set(twice)).node(next, counterpart) : result;
+}
 
-    const id = nodeID(next);
-    const prev = (id !== undefined) ? shown.nodeOf(id) : counterpart;
-    if (prev === next) return prev;
-    // only an old node of the same kind (object or array, same id) can be equal to it, or have children to compare
-    const sameKind = isContainer(prev) && (Array.isArray(prev) === Array.isArray(next)) && (nodeID(prev) === id);
+/** One pass of reconcile */
+class Reconcile {
+    /**
+     * The containers without an id that the pass went through in next (a subtree it reused as it is, by its root).
+     * Those are the only ones that can hold a node put back by key elsewhere: that node hangs below its nearest
+     * ancestor with an id through nodes without one, and that ancestor isn't in next by reference (ids are unique)
+     */
+    private readonly visited = new Set<Container>();
+    /** the shown nodes put back by key (without an id, so they could be anywhere in next as well) */
+    readonly reusedByKey: Container[] = [];
+    private readonly shown: TreeIndex;
+    /** shown nodes not to put back by key: next holds them elsewhere */
+    private readonly banned: Set<Container>;
 
-    // next equals prev when they have the same keys and every child came out as prev's own child
-    let equal = sameKind && (Object.keys(next).length === Object.keys(prev).length);
-    let copy: Container|null = null;
-    for (const key of Object.keys(next)) {
-        // the state holds only the id, which sameKind already compared
-        if (key === "_s") continue;
-        const prevChild = sameKind ? child(prev, key) : undefined;
-        const nextChild = (next as Record<string, unknown>)[key];
-        const kept = reconcile(nextChild, prevChild, shown);
-        if (equal && ((kept !== prevChild) || !Object.hasOwn(prev as object, key))) equal = false;
-        if (kept !== nextChild) {
-            copy ??= Array.isArray(next) ? next.slice() : { ...next };
-            (copy as Record<string, unknown>)[key] = kept;
-        }
+    constructor(shown: TreeIndex, banned: Set<Container>) {
+        this.shown = shown;
+        this.banned = banned;
     }
-    if (equal) return prev;
-    return copy ? Object.freeze(copy) : next;
+
+    /** whether next holds a shown node: the pass went through it, or through a shown node without an id that holds it */
+    holds(node: Container): boolean {
+        for (let current: Container|undefined = node; current; current = this.shown.linkOf(current)?.parent) {
+            if (this.visited.has(current)) return true;
+        }
+        return false;
+    }
+
+    node(next: unknown, counterpart: unknown): unknown {
+        // numbers, strings and the like compare by value: nothing to reuse
+        if (!isContainer(next)) return next;
+        const id = nodeID(next);
+        if (id === undefined) this.visited.add(next);
+
+        const found = (id !== undefined) ? this.shown.nodeOf(id) : counterpart;
+        if (found === next) return found;
+        const prev = ((id === undefined) && isContainer(found) && this.banned.has(found)) ? undefined : found;
+        // only an old node of the same kind (object or array, same id) can be equal to it, or have children to compare
+        const sameKind = isContainer(prev) && (Array.isArray(prev) === Array.isArray(next)) && (nodeID(prev) === id);
+
+        // next equals prev when they have the same keys and every child came out as prev's own child
+        let equal = sameKind && (Object.keys(next).length === Object.keys(prev).length);
+        let copy: Container|null = null;
+        for (const key of Object.keys(next)) {
+            // the state holds only the id, which sameKind already compared
+            if (key === "_s") continue;
+            const prevChild = sameKind ? child(prev, key) : undefined;
+            const nextChild = (next as Record<string, unknown>)[key];
+            const kept = this.node(nextChild, prevChild);
+            if (equal && ((kept !== prevChild) || !Object.hasOwn(prev as object, key))) equal = false;
+            if (kept !== nextChild) {
+                copy ??= Array.isArray(next) ? next.slice() : { ...next };
+                (copy as Record<string, unknown>)[key] = kept;
+            }
+        }
+        if (equal) {
+            if (id === undefined) this.reusedByKey.push(prev as Container);
+            return prev;
+        }
+        return copy ? Object.freeze(copy) : next;
+    }
 }

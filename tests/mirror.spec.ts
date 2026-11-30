@@ -189,6 +189,16 @@ describe("Mirror", () => {
             assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
         });
 
+        it("sends a move to the place an object already is, which the authority applies as a no-op", async () => {
+            const { network, authority, tabs: [tab] } = await setup({ data: { a: [{ text: "x" }, { text: "y" }] } });
+            const id = tab.mirror.idOf(tab.mirror.getData("/a/1"))!;
+            tab.mirror.applyPatch([{ op: "move", from: "/a/1", path: "/a/1" }]);
+            await network.settle();
+            assert.deepEqual(tab.refreshes, []);
+            assert.equal(authority.doc.pathOf(id), "/a/1");
+            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
+        });
+
         it("doesn't send a batch of only test ops", async () => {
             const { network, tabs: [tab] } = await setup();
             tab.mirror.applyPatch([{ op: "test", path: "/rows/0/text", value: "A" }]);
@@ -343,6 +353,35 @@ describe("Mirror", () => {
             await network.settle();
             assert.deepEqual(["", "/rows/0", "/rows/1"].map((p) => tab.mirror.getData(p)), [root, a, b]);
             assert.ok(["", "/rows/0", "/rows/1"].every((p, i) => tab.mirror.getData(p) === [root, a, b][i]));
+        });
+
+        it("doesn't put back a node that moved elsewhere in place of an equal one at its old place", async () => {
+            const { network, authority, tabs: [tab] } = await setup({ data: { y: [{ o: 1 }, []] } });
+            const stream = collect(tab.mirror.stream());
+            const moved = tab.mirror.getData("/y/1");
+            // the empty array moves to the front, and a new empty array takes its old place
+            authority.doc.applyPatch([{ op: "move", from: "/y/1", path: "/y/0" }, { op: "replace", path: "/y/1", value: [] }]);
+            await network.settle();
+            const y = tab.mirror.getData("/y") as unknown[];
+            assert.equal(y[0], moved);
+            assert.notEqual(y[1], y[0], "one node in two places");
+            assert.deepEqual(replay(stream.messages), tab.mirror.getData());
+            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
+        });
+
+        it("doesn't put back a node that moved elsewhere in place of an equal one that shifted to its old place", async () => {
+            const { network, authority, tabs: [tab] } = await setup({ data: { y: [[], [1], []] } });
+            const stream = collect(tab.mirror.stream());
+            const [first, , last] = tab.mirror.getData("/y") as unknown[];
+            // the last empty array moves to the front, so the first one shifts to the place it had
+            authority.doc.applyPatch([{ op: "move", from: "/y/2", path: "/y/0" }]);
+            await network.settle();
+            const y = tab.mirror.getData("/y") as unknown[];
+            assert.equal(y[0], last);
+            assert.equal(y[1], first);
+            assert.notEqual(y[0], y[1], "one node in two places");
+            assert.deepEqual(replay(stream.messages), tab.mirror.getData());
+            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
         });
     });
 
