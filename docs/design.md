@@ -156,3 +156,117 @@ now with other content.
   what `getChanges` gave), so a restart only loses what no peer has seen. The fuzzer's authority follows this rule.
 - **Mirrors:** a mirror can't tell a reused version by its number, so on a snapshot of the version it has, it also
   compares the data. Only a snapshot with the same version and the same data means nothing changed.
+
+Streams and mirrors
+-------------------
+
+The API for UIs and web pages (`stream`, `applyPatch`, the Mirror) is described in the readme, and the authority's
+side in `docs/mirror-server.md`. This is how it works inside.
+
+### The published tree
+
+The Document and the Mirror both produce stream messages the same way, so there is one way to compute a change.
+
+- A **published tree** is a frozen, structurally shared plain JSON tree whose objects carry `_s: {id}` (arrays carry
+  no id). It is the state as of the last message on its owner's streams. The Mirror's visible state is one; the
+  Document keeps one only while it has a stream open.
+- **`diffTrees(prev, next)`** (`src/json/diff.ts`) is a pure function that returns `{ ops, changed }`: RFC 6902 ops
+  that turn `prev` into `next` when applied in order, and the ids of the objects whose content changed.
+  - It skips subtrees that are `===`, and the elements two arrays share at both ends, so its cost follows the size of
+    the change.
+  - It matches containers by id, then by reference (an unchanged container that moved), then by key for containers
+    without an id. An object present in both trees gives at most one `move`; it is never removed and added again.
+  - It builds its ops by applying them to a working copy of the changed parts, so every pointer is valid in sequence.
+    Two cases cost an object a second move: objects that trade places between keys of one object (one is parked
+    under a temporary `minisync-park-N` key until the end of the batch), and a move into the array element right
+    after the moved one (RFC 6902 forbids a `from` that is a prefix of `path`).
+  - `changed` is the ids of the objects present in both trees whose nodes differ. Path copying makes every ancestor
+    of an edit a new node, and an object that only moved keeps its node, which gives the rules of the readme: a moved,
+    removed or added object isn't listed itself, its parents are, and arrays never are.
+- **`Publisher`** (`src/publisher.ts`) owns a published tree, its `TreeIndex` (id → node, and each container's link
+  to its parent), the version and the open streams. `publish(next, meta)` diffs against the current tree and enqueues
+  one `change` on every stream. `stream()` enqueues the current tree as the snapshot, without copying (it is frozen).
+  A stream with more than `lagLimit` (1000) messages queued is errored with `"lagging"`.
+- **The engine** `applyOps(tree, index, ops)` (`src/json/patch.ts`) applies a batch to a published tree,
+  copy-on-write, with all of RFC 6902 and the `ids` anchors. It never writes to its input, so a failing batch leaves
+  nothing changed. Both `Document.applyPatch` and the Mirror use it.
+
+### Change tracking in the Document
+
+- Only while a stream is open does the Document keep a `Publisher` and track changes. Opening the first stream builds
+  the tree from the data; closing the last one drops it. With no stream open, edits pay nothing.
+- **Dirty marking.** Every place that writes data marks its container dirty and schedules a flush (a microtask):
+  `setKey`, `remove`, `removeAt`, the insert of `splice`, `reverse`, `sort`, the merge's key loop (only where a value
+  is set or removed), and the array merge when its values changed. Marks record no before-state.
+- **The flush** builds the next tree: each dirty container still in the document, and every ancestor of one, gets a
+  new frozen node; every other container reuses its node from the previous tree. A node is reused only if it is still
+  in the previous tree, which covers containers that were edited while they were out of the document. The flush then
+  publishes, with `source` `"remote"` when a merge marked anything or moved the version, `"local"` otherwise.
+- `applyPatch` checks the batch with the engine on the published tree (or on one built for the call), then makes the
+  same edits through the Syncables, with the engine's resolved pointers. A `move` puts back the Syncable it took out,
+  which keeps its id; a `copy` inserts one still in the document, which copies it with new ids.
+- Edits made before `applyPatch`, `getChanges` or opening a stream are flushed first, as a change of their own.
+
+### Versions
+
+- `version` and `prevVersion` are the document's own version (`getDocVersion()`). Nothing new is saved.
+- **Every version move is sent** while a stream is open. A merge can move the version without changing the data (it
+  takes over a newer placement of an object that stays put, or its values end up equal): that flush sends a change
+  with empty `ops` and `changed`, so the chain never breaks. Client-state bookkeeping in `applyChanges` doesn't move
+  the version.
+- Edits made with no stream open move the version without a message; a mirror notices from the next `prevVersion`.
+- `restore` sets the saved version, so a restart that lost nothing continues the chain. A restart that lost edits
+  goes back to an older version, and counts up again through numbers mirrors have seen, with other content. That is
+  why a transport may not lose messages silently: a connected mirror always gets the first message after the restart
+  and sees that it doesn't match. A mirror that receives a snapshot of the version it has also compares the data.
+
+### The Mirror's reconciliation
+
+The mirror (`src/mirror.ts`) keeps:
+- `confirmed` and its version: the authority's state, built only from its snapshots and change messages, applied in
+  order as they are, with its own `TreeIndex`.
+- `pending`: the page's unconfirmed batches. Each has a `status` (`queued` → `sent` → `acked` or `failed`) and the
+  `baseVersion` it was last sent against. At most one is in flight; edits made meanwhile gather in one queued batch.
+- The **visible state**: `confirmed` with all pending batches applied on top in one engine call, each op re-resolved
+  through its `ids`. Its streams use the mirror's own counter as version, which moves only when the visible state
+  changed.
+
+**A local edit** is applied to the visible state and annotated with `ids` (`applyOps(..., {annotate: true})`), its
+values copied without `_s`, and added to the queued batch (or a new one). It is published at once.
+
+**Sending in series.** A batch goes out only when the one before it is done: it left `pending` (confirmed or dropped)
+and its send is no longer out. So the in-flight batch's `baseVersion` includes all the page's earlier batches, which the
+snapshot rules rely on. A batch of only `test` ops isn't sent: the Document sends no message for it.
+
+**On a change message:**
+1. A `prevVersion` that isn't the confirmed version, or ops that don't apply to `confirmed`: the chain broke. Change
+   messages are ignored, and nothing is sent, until a snapshot; `connect()` asks for one.
+2. Otherwise it is applied to `confirmed`. A message with the page's own `source` and a pending `batchId` takes that
+   batch out of `pending`.
+3. The visible state is rebuilt. If a pending batch no longer applies, all pending batches are dropped (`"conflict"`).
+4. **Diff into place** (`reconcile`): every node of the new visible state that is deep-equal to the one shown (by id,
+   or else by key under a matched parent) is replaced by the shown node, so unchanged rows keep their identity. Then
+   it is published; if nothing differs, nothing is sent (the usual case when the page's own batch is confirmed). A node
+   without an id put back by key could also be in the new state elsewhere (a move); `reconcile` checks for that
+   afterwards and runs again without those nodes.
+
+**On a snapshot:**
+1. The version and data the mirror has: nothing changed. A batch whose send failed is sent again (the authority
+   didn't move, so it can't have applied it).
+2. Otherwise `confirmed` becomes the snapshot, and for the in-flight batch:
+   - acknowledged (its change message hadn't come yet): it applied, and leaves `pending` without counting as dropped;
+   - `baseVersion` is the snapshot's version: the authority didn't move, so it wasn't applied. It is kept, and sent
+     again if its send failed (one whose send is still out is waited for);
+   - otherwise the authority moved on, and it may or may not be in the snapshot: it is dropped, but still waited for
+     before the next batch goes out (it may apply later).
+3. The other batches are re-applied on the snapshot; one that fails is dropped, with those after it. The mirror never
+   reconnects for that.
+4. Rebuilt and diffed into place as for a change, published with `source: "snapshot"`, and `refresh` is dispatched
+   with the number of dropped batches and the reason that asked for the snapshot (`"transport"` or `"manual"`).
+
+**A send that fails** with a `PatchError` drops all pending batches (the queued one may depend on the rejected one,
+`"rejected"`). Any other failure asks for a snapshot, which decides (see the tables in `docs/mirror-server.md`).
+Change messages are still applied meanwhile: if the batch's change message comes, it was applied after all.
+
+**Errors on `transport.messages`** are handled like a broken chain: the mirror asks for a snapshot and reads
+`transport.messages` again (and stops if it is the same errored stream).

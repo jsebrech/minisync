@@ -48,4 +48,4 @@ and `bench/` (`main.ts`). The fuzzer is the main protection against divergence: 
 ## Working in this repo
 
 - `plans/` holds design plans for upcoming work. Read the relevant one before starting on a feature. Plan files should be named based on the feature they describe.
-- `docs/design.md` has the storage design and its gotchas. The readme documents the public API, the JSON limits and how conflicts resolve. Update both when behaviour changes.
+- `docs/design.md` has the storage design and its gotchas, and how streams, the published tree and the mirror's reconciliation work. `docs/mirror-server.md` is the guide for authorities and transports (its sketches were checked in a browser once; recheck them when the mirror or the transport rules change). The readme documents the public API, the patch format, the framework recipes, the JSON limits and how conflicts resolve. Update them when behaviour changes.
