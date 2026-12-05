@@ -245,4 +245,6 @@ export interface PatchTarget {
     applyPatch(ops: PatchOp[], opts?: PatchOptions): { version: Version }|void;
     /** a snapshot, then every change */
     stream(opts?: { signal?: AbortSignal }): ReadableStream<StreamMessage>;
+    /** a key for an item of a list in a UI: its id, or `new-${index}` for one without (a Mirror's unconfirmed row) */
+    keyOf(value: unknown, index: number): string;
 }

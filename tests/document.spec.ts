@@ -632,4 +632,117 @@ describe("Document streams", () => {
             assertInStep(doc, s.messages);
         });
     });
+
+    describe("selections", () => {
+        type Tree = { rows: { _s: { id: string }; text: string }[]; n: number };
+        const rowsDoc = () => minisync.create({ rows: [{ text: "a" }, { text: "b" }], n: 1 });
+
+        it("notifies once for the edits of one tick, in the next microtask", async () => {
+            const doc = rowsDoc();
+            const texts = doc.select((d: Tree) => d.rows.map((r) => r.text).join());
+            let calls = 0;
+            texts.subscribe(() => calls++);
+            const proxy = doc.getProxy();
+            proxy.rows[0].text = "A";
+            proxy.rows[1].text = "B";
+            assert.equal(calls, 0);
+            await Promise.resolve();
+            assert.equal(calls, 1);
+            assert.equal(texts.get(), "A,B");
+        });
+
+        it("notifies before applyPatch returns, and for a merge in the next microtask", async () => {
+            const doc = rowsDoc();
+            const other = minisync.create(json(doc.getChanges()));
+            const texts = doc.select((d: Tree) => d.rows.map((r) => r.text).join());
+            let calls = 0;
+            texts.subscribe(() => calls++);
+            doc.applyPatch([{ op: "replace", path: "/rows/0/text", value: "A" }]);
+            assert.equal(calls, 1);
+            other.set("/rows/1/text", "B");
+            send(other, doc);
+            assert.equal(calls, 1);
+            await Promise.resolve();
+            assert.equal(calls, 2);
+            assert.equal(texts.get(), "A,B");
+        });
+
+        it("doesn't notify for an edit elsewhere in the document", async () => {
+            const doc = rowsDoc();
+            const first = doc.select((d: Tree) => d.rows[0]);
+            let calls = 0;
+            first.subscribe(() => calls++);
+            const before = first.get();
+            doc.set("/n", 2);
+            doc.set("/rows/1/text", "B");
+            await tick();
+            assert.equal(calls, 0);
+            assert.equal(first.get(), before);
+        });
+
+        it("gives the current value without subscribers, also right after an edit", () => {
+            const doc = rowsDoc();
+            const first = doc.select((d: Tree) => d.rows[0].text);
+            assert.equal(first.get(), "a");
+            assert.equal(first.get(), "a");
+            doc.getProxy().rows[0].text = "A";
+            assert.equal(first.get(), "A");
+            const rows = doc.select((d: Tree) => d.rows);
+            assert.deepEqual(rows.get(), doc.getData("/rows", { ids: true }));
+            assert.ok(Object.isFrozen(rows.get()));
+        });
+
+        it("gives list keys: an object's id, or new-<index> for a value without one", () => {
+            const doc = rowsDoc();
+            const rows = doc.select((d: Tree) => d.rows).get();
+            assert.deepEqual(rows.map((row, i) => doc.keyOf(row, i)), rows.map((row) => row._s.id));
+            assert.equal(doc.keyOf("text", 2), "new-2");
+        });
+
+        it("doesn't track without a subscribed selection, and the last unsubscribe ends tracking", async () => {
+            const doc = rowsDoc();
+            const first = doc.select((d: Tree) => d.rows[0].text);
+            assert.equal(tracking(doc), false);
+            first.get();
+            doc.set("/n", 2);
+            await tick();
+            assert.equal(tracking(doc), false);
+            const stop1 = first.subscribe(() => {});
+            const stop2 = doc.select((d: Tree) => d.n).subscribe(() => {});
+            assert.equal(tracking(doc), true);
+            stop1();
+            assert.equal(tracking(doc), true);
+            stop2();
+            assert.equal(tracking(doc), false);
+            doc.set("/n", 3);
+            await tick();
+            assert.equal(tracking(doc), false);
+        });
+
+        it("shares one publisher with a stream, and either keeps working when the other closes", async () => {
+            const doc = rowsDoc();
+            const n = doc.select((d: Tree) => d.n);
+            let calls = 0;
+            const stop = n.subscribe(() => calls++);
+            const s = open(doc);
+            doc.set("/n", 2);
+            await tick();
+            assert.equal(calls, 1);
+            assertInStep(doc, s.messages);
+            await s.reader.cancel();
+            assert.equal(tracking(doc), true);
+            doc.set("/n", 3);
+            await tick();
+            assert.equal(calls, 2);
+            assert.equal(n.get(), 3);
+            const t = open(doc);
+            stop();
+            doc.set("/n", 4);
+            await tick();
+            assert.equal(calls, 2);
+            assertInStep(doc, t.messages);
+            await t.reader.cancel();
+            assert.equal(tracking(doc), false);
+        });
+    });
 });

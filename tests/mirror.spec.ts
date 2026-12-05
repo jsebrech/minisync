@@ -812,6 +812,66 @@ describe("Mirror", () => {
                 assert.ok(back instanceof entry.PatchError);
                 assert.deepEqual([back.reason, back.opIndex, back.message], ["test", 2, "nope"]);
             });
+
+            it(`exports shallowEqual and keyOf from ${name}`, () => {
+                assert.ok(entry.shallowEqual([1], [1]));
+                assert.equal(entry.keyOf({ text: "A" }, 0), "new-0");
+            });
         }
+    });
+
+    describe("selections", () => {
+        type Tree = { rows: { text: string }[] };
+        const textsOf = (d: Tree) => d.rows.map((r) => r.text).join();
+
+        it("can't select before the first snapshot", () => {
+            const fake = fakeTransport();
+            const mirror = createMirror({ transport: fake.transport });
+            assert.throws(() => mirror.select(textsOf), /no data yet/);
+            fake.push(snapshotOf("v1"));
+            mirror.close();
+        });
+
+        it("notifies at once for a local edit, and with the restored value when the edit is rejected", async () => {
+            const { network, authority, tabs: [tab] } = await setup();
+            const texts = tab.mirror.select(textsOf);
+            const seen: string[] = [];
+            texts.subscribe(() => seen.push(texts.get()));
+            tab.mirror.applyPatch([{ op: "replace", path: "/rows/0/text", value: "A!" }]);
+            assert.deepEqual(seen, ["A!,B"]);
+            await network.settle();
+            assert.deepEqual(seen, ["A!,B"]);
+            // the tab doesn't hear of the removal before its batch arrives, so the authority rejects the batch
+            network.delay = ({ client, kind }) => ((client === "tab-0") && (kind === "message")) ? 10 : undefined;
+            authority.doc.applyPatch([{ op: "remove", path: "/rows/0" }]);
+            tab.mirror.applyPatch([{ op: "replace", path: "/rows/0/text", value: "A!!" }]);
+            assert.deepEqual(seen, ["A!,B", "A!!,B"]);
+            while (!tab.refreshes.length) await network.settle({ steps: 1 });
+            assert.equal(seen.at(-1), "A!,B");
+            await network.settle();
+            assert.equal(seen.at(-1), "B");
+        });
+
+        it("keys an unconfirmed row by its index, and by its id once confirmed", async () => {
+            const { network, tabs: [tab] } = await setup();
+            const rows = tab.mirror.select((d: { rows: object[] }) => d.rows);
+            tab.mirror.applyPatch([add("C")]);
+            assert.equal(tab.mirror.keyOf(rows.get()[2], 2), "new-2");
+            await network.settle();
+            const confirmed = rows.get()[2] as { _s: { id: string } };
+            assert.equal(tab.mirror.keyOf(confirmed, 2), confirmed._s.id);
+        });
+
+        it("doesn't notify after close()", async () => {
+            const { network, authority, tabs: [tab] } = await setup();
+            const texts = tab.mirror.select(textsOf);
+            let calls = 0;
+            texts.subscribe(() => calls++);
+            tab.mirror.close();
+            authority.doc.applyPatch([add("C")]);
+            await network.settle();
+            assert.equal(calls, 0);
+            assert.equal(texts.get(), "A,B");
+        });
     });
 });

@@ -29,6 +29,29 @@ export function deepEqual(a: unknown, b: unknown): boolean {
     return keys.every((key) => Object.hasOwn(other, key) && deepEqual(a[key], other[key]));
 }
 
+/**
+ * Equality of arrays by their items and of objects by their values (with Object.is), and of anything else with
+ * Object.is. For selectors that derive a new array or object from the same parts.
+ */
+export function shallowEqual(a: unknown, b: unknown): boolean {
+    if (Object.is(a, b)) return true;
+    if (!isContainer(a) || !isContainer(b) || (Array.isArray(a) !== Array.isArray(b))) return false;
+    const keys = Object.keys(a);
+    const other = b as Record<string, unknown>;
+    if (keys.length !== Object.keys(other).length) return false;
+    return keys.every((key) => Object.hasOwn(other, key) && Object.is((a as Record<string, unknown>)[key], other[key]));
+}
+
+/**
+ * A key for an item of a list in a UI: its id, or `new-${index}` for one without (a mirror's row that the holder
+ * hasn't confirmed yet). The two can't be the same: ids never have a "-".
+ */
+export function keyOf(value: unknown, index: number): string {
+    const state = isObject(value) ? value._s : undefined;
+    const id = isObject(state) ? state.id : undefined;
+    return (typeof id === "string") ? id : `new-${index}`;
+}
+
 /** The value of an own key of a container, undefined if it has none (never one of the prototype) */
 export function child(node: Container, key: string): unknown {
     return Object.hasOwn(node, key) ? (node as Record<string, unknown>)[key] : undefined;

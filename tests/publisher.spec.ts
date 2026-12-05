@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Publisher, type ChangeMessage, type StreamMessage } from "../src/publisher.ts";
+import { Publisher, Selection, type ChangeMessage, type StreamMessage } from "../src/publisher.ts";
+import { shallowEqual } from "../src/json/helpers.ts";
 import { applyToTree as apply, deepFreeze, row } from "./support/test-utils.ts";
 
 describe("Publisher", () => {
@@ -116,5 +117,130 @@ describe("Publisher", () => {
         publisher.publish(next, { version: "v2", source: "local" });
         assert.equal(publisher.index.pathOf("v"), "/b/y/y/1");
         assert.equal(publisher.index.pathOf("n"), "/b/y");
+    });
+
+    describe("Selection", () => {
+
+        type Tree = { rows: { text: string }[] };
+        const publish = (publisher: Publisher, ops: Parameters<typeof apply>[1]) =>
+            publisher.publish(apply(publisher.root, ops), { version: "v", source: "local" });
+        const setText = (text: string) => [{ op: "replace" as const, path: "/rows/0/text", value: text }];
+        const addRow = [{ op: "add" as const, path: "/rows/-", value: row("b", "B") }];
+
+        it("runs the selector once per tree, so a derived value is the same object on one tree", () => {
+            const publisher = new Publisher("doc", tree, "v1");
+            let runs = 0;
+            const texts = new Selection(publisher, (d: Tree) => { runs++; return d.rows.map((r) => r.text); });
+            const first = texts.get();
+            assert.deepEqual(first, ["A"]);
+            assert.equal(texts.get(), first);
+            assert.equal(runs, 1);
+            publish(publisher, addRow);
+            assert.deepEqual(texts.get(), ["A", "B"]);
+            assert.equal(runs, 2);
+        });
+
+        it("notifies its subscribers when its value changed, not when it is equal", () => {
+            const publisher = new Publisher("doc", tree, "v1");
+            const first = new Selection(publisher, (d: Tree) => d.rows[0]);
+            const count = new Selection(publisher, (d: Tree) => d.rows.length);
+            const calls: string[] = [];
+            first.subscribe(() => calls.push("first"));
+            count.subscribe(() => calls.push("count"));
+            publish(publisher, addRow);
+            assert.deepEqual(calls, ["count"]);
+            publish(publisher, setText("A!"));
+            assert.deepEqual(calls, ["count", "first"]);
+            assert.equal(first.get().text, "A!");
+        });
+
+        it("keeps its value with a custom equals, such as shallowEqual for a derived array", () => {
+            const publisher = new Publisher("doc", tree, "v1");
+            const rows = new Selection(publisher, (d: Tree) => d.rows.filter(() => true), { equals: shallowEqual });
+            let calls = 0;
+            rows.subscribe(() => calls++);
+            const before = rows.get();
+            publish(publisher, [{ op: "add", path: "/other", value: 1 }]);
+            assert.equal(calls, 0);
+            assert.equal(rows.get(), before);
+            publish(publisher, addRow);
+            assert.equal(calls, 1);
+            assert.equal(rows.get().length, 2);
+        });
+
+        it("notifies when its selector throws, throws from get(), and gives a value again once it works", () => {
+            const publisher = new Publisher("doc", tree, "v1");
+            const second = new Selection(publisher, (d: Tree) => {
+                if (!d.rows[1]) throw new Error("no second row");
+                return d.rows[1].text;
+            });
+            let calls = 0;
+            second.subscribe(() => calls++);
+            assert.throws(() => second.get(), /no second row/);
+            publish(publisher, addRow);
+            assert.equal(calls, 1);
+            assert.equal(second.get(), "B");
+            publish(publisher, [{ op: "remove", path: "/rows/1" }]);
+            assert.equal(calls, 2);
+            assert.throws(() => second.get(), /no second row/);
+        });
+
+        it("notifies also when a subscriber of another selection read it first", () => {
+            const publisher = new Publisher("doc", tree, "v1");
+            const first = new Selection(publisher, (d: Tree) => d.rows[0].text);
+            const count = new Selection(publisher, (d: Tree) => d.rows.length);
+            const calls: string[] = [];
+            first.subscribe(() => calls.push(`first ${first.get()}`));
+            count.subscribe(() => calls.push(`count ${count.get()}`));
+            // a subscriber of first reads count before count is updated (a framework rendering both at once)
+            first.subscribe(() => count.get());
+            publish(publisher, [...setText("A!"), ...addRow]);
+            assert.deepEqual(calls, ["first A!", "count 2"]);
+        });
+
+        it("stops notifying after unsubscribe, and counts each subscribe of the same function apart", () => {
+            const publisher = new Publisher("doc", tree, "v1");
+            const text = new Selection(publisher, (d: Tree) => d.rows[0].text);
+            let calls = 0;
+            const fn = () => calls++;
+            const stop1 = text.subscribe(fn);
+            const stop2 = text.subscribe(fn);
+            publish(publisher, setText("1"));
+            assert.equal(calls, 2);
+            stop1();
+            stop1();
+            publish(publisher, setText("2"));
+            assert.equal(calls, 3);
+            stop2();
+            publish(publisher, setText("3"));
+            assert.equal(calls, 3);
+            assert.equal(text.get(), "3");
+        });
+
+        it("keeps the publisher busy while a selection has subscribers, and goes on after one throws", () => {
+            let idle = 0;
+            const publisher = new Publisher("doc", tree, "v1", { onIdle: () => idle++ });
+            const text = new Selection(publisher, (d: Tree) => d.rows[0].text);
+            const global = globalThis as { reportError?: (e: unknown) => void };
+            const saved = global.reportError;
+            const errors: unknown[] = [];
+            global.reportError = (e) => errors.push(e);
+            try {
+                const stopBad = text.subscribe(() => { throw new Error("bad subscriber"); });
+                let calls = 0;
+                const stop = text.subscribe(() => calls++);
+                assert.equal(publisher.readerCount, 1);
+                publish(publisher, setText("1"));
+                assert.equal(calls, 1);
+                assert.equal(errors.length, 1);
+                stopBad();
+                assert.equal(idle, 0);
+                stop();
+                assert.equal(publisher.readerCount, 0);
+                assert.equal(idle, 1);
+            } finally {
+                global.reportError = saved;
+            }
+        });
     });
 });

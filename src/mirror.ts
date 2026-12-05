@@ -21,16 +21,17 @@
  * and dispatches "refresh".
  */
 import { diff } from "./json/diff.ts";
-import { child, type Container, copyData, deepEqual, deepFreeze, isContainer, isObject } from "./json/helpers.ts";
+import { child, type Container, copyData, deepEqual, deepFreeze, isContainer, isObject, keyOf } from "./json/helpers.ts";
 import { applyOps, PatchError, type PatchOp } from "./json/patch.ts";
 import { ARRAY_INDEX, parsePointer } from "./json/pointer.ts";
 import { nodeID, TreeIndex } from "./json/tree.ts";
-import { type ChangeMessage, Publisher, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
+import { type ChangeMessage, Publisher, type SelectOptions, Selection, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import type { AnyValue, DataOptions, ObjectID, PatchTarget, Transport, Version } from "./types.ts";
 
 export { PatchError };
+export { keyOf, shallowEqual } from "./json/helpers.ts";
 export type { PatchErrorReason, PatchOp } from "./json/patch.ts";
-export type { ChangeMessage, SnapshotMessage, StreamMessage } from "./publisher.ts";
+export type { ChangeMessage, SelectOptions, Selection, SnapshotMessage, StreamMessage } from "./publisher.ts";
 export type { PatchBatch, PatchTarget, Transport } from "./types.ts";
 
 /** Why the mirror threw away its unconfirmed edits, or replaced its state from a snapshot */
@@ -213,6 +214,28 @@ export class Mirror extends EventTarget implements PatchTarget {
             if (this.early.delete(controller)) controller.close();
         }, { once: true });
         return stream;
+    }
+
+    /**
+     * A value derived from the visible state by a selector, which tells its subscribers when it changed (see
+     * Selection). The selector gets the visible state: frozen, with `_s: {id}` on every confirmed object.
+     * @param selector the value from the tree, run again only when the visible state changed
+     * @param opts equals: whether two values are the same, so subscribers aren't told (default Object.is)
+     * @throws before the first snapshot (await ready first)
+     */
+    select<T>(selector: (tree: AnyValue) => T, opts?: SelectOptions<T>): Selection<T> {
+        if (!this.publisher) throw new Error("the mirror has no data yet");
+        return new Selection(this.publisher, selector, opts);
+    }
+
+    /**
+     * A key for an item of a list in a UI (of a selection): its id, or `new-${index}` for a row the authority hasn't
+     * confirmed yet (it has no id). The key changes once, when the row is confirmed
+     * @param value the item
+     * @param index its index in the list
+     */
+    keyOf(value: unknown, index: number): string {
+        return keyOf(value, index);
     }
 
     // =================================================================================================================

@@ -2,16 +2,16 @@
  * Benchmark of delta sizes and merge times for outline-shaped documents,
  * as a flat array of rows and as a map of rows keyed by id,
  * and of what streams cost: on a Document, with no stream and with one unread (the timings of before phase 7, kept
- * as they were so they compare across runs), and then with one stream read and one fanned out to 1000 subscribers;
- * on a Mirror, a local edit until its readers have it, and the round trip until it is confirmed.
+ * as they were so they compare across runs), and then with one stream read, one fanned out to 1000 subscribers, and
+ * 1 and 1000 selections; on a Mirror, a local edit until its readers have it, and the round trip until it is
+ * confirmed.
  *
  * usage: npm run bench -- [--rows 10000]
  */
 import { parseArgs } from "node:util";
 import type { Document } from "../../src/document.ts";
-import { createMirror } from "../../src/mirror.ts";
+import { createMirror, type Mirror } from "../../src/mirror.ts";
 import type { StreamMessage } from "../../src/publisher.ts";
-import type { PatchTarget } from "../../src/types.ts";
 import { MemoryNetwork, memoryAuthority, memoryTransport } from "../support/memory-transport.ts";
 
 const { values: args } = parseArgs({
@@ -138,21 +138,34 @@ const layouts: [string, () => object, (i: number) => string][] = [
 //   each checks `changed` for the id of its row, and on a match reads its row (pathOf, then getData).
 //   Subscriber i watches the row of edit i, so every edit is watched. (In sections of 100, those are 100 rows,
 //   each watched by about 10 subscribers.)
+// - 1 selection, 1000 selections: selections of the rows of the subscribers above (by their path), each read again
+//   by its subscriber when it changed. Every selector runs on every change.
 {
-    type Listening = "no stream" | "1 stream, read" | "1000 subscribers";
+    type Listening = "no stream" | "1 stream, read" | "1000 subscribers" | "1 selection" | "1000 selections";
+    const listenings = ["1 stream, read", "1000 subscribers", "1 selection", "1000 selections"] as const;
     const edits = 50;
     const merges = 20;
     // how many times a subscriber's row changed and it read the row (reported, which also shows the work was done)
     let seen = 0;
 
     /** Open a stream and read it until the signal aborts, handing every message to the subscribers */
-    const listen = (target: PatchTarget, listening: Listening, signal: AbortSignal, path: (i: number) => string) => {
+    const listen = (target: Document | Mirror, listening: Listening, signal: AbortSignal, path: (i: number) => string) => {
         if (listening === "no stream") return;
-        // the id of the row of edit i: the object that holds the text at path(i)
-        const rowID = (i: number) => {
-            const text = path(i * 13);
-            return (target.getData(text.slice(0, text.lastIndexOf("/")), { ids: true }) as { _s: { id: string } })._s.id;
-        };
+        // the path of the row of edit i: the object that holds the text at path(i)
+        const rowPath = (i: number) => path(i * 13).replace(/\/[^/]*$/, "");
+        const rowID = (i: number) => (target.getData(rowPath(i), { ids: true }) as { _s: { id: string } })._s.id;
+        if ((listening === "1 selection") || (listening === "1000 selections")) {
+            for (let i = 0; i < ((listening === "1 selection") ? 1 : 1000); i++) {
+                const tokens = rowPath(i).split("/").slice(1);
+                const selection = target.select((tree) => tokens.reduce((node, key) => node[key], tree));
+                const stop = selection.subscribe(() => {
+                    selection.get();
+                    seen++;
+                });
+                signal.addEventListener("abort", stop, { once: true });
+            }
+            return;
+        }
         const ids = (listening === "1 stream, read") ? [] : Array.from({ length: 1000 }, (_, i) => rowID(i));
         const subscribers = ids.map((id) => (msg: StreamMessage) => {
             if ((msg.type !== "change") || !msg.changed.includes(id)) return;
@@ -179,7 +192,7 @@ const layouts: [string, () => object, (i: number) => string][] = [
 
     for (const [name, data, path] of layouts) {
         // the Document
-        for (const listening of ["1 stream, read", "1000 subscribers"] as const) {
+        for (const listening of listenings) {
             const doc = minisync.create(data());
             const controller = new AbortController();
             listen(doc, listening, controller.signal, path);
@@ -211,7 +224,7 @@ const layouts: [string, () => object, (i: number) => string][] = [
         // have it. "round trip" is from there until the authority confirmed it: the authority applies it, its change
         // message comes back and the mirror reconciles. It includes the reference network's own cost (a macrotask
         // per step, and JSON both ways), so it is an indication, not the library's cost alone.
-        for (const listening of ["no stream", "1 stream, read", "1000 subscribers"] as const) {
+        for (const listening of ["no stream", ...listenings] as const) {
             const network = new MemoryNetwork({ seed: 1, maxDelay: 0 });
             const authority = memoryAuthority(minisync.create(data()));
             const mirror = createMirror({ transport: memoryTransport(authority, { network, clientId: "tab" }), source: "tab" });

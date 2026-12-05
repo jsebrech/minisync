@@ -1,11 +1,7 @@
 Mirrors and servers
 ===================
 
-This guide is for whoever builds the authority side of a minisync app: a server, or a service worker, that holds a
-minisync Document and serves it to the web pages that show it (tabs, windows, iframes). It explains what minisync
-provides for that, what it expects in return, and gives two recipes, for a WebSocket server and for a service worker,
-that were checked in a real browser. It assumes you know the readme's API (`create`, `getChanges`/`applyChanges`,
-`stream`, `applyPatch`).
+This guide is for whoever builds the authority side of a minisync app: a server, or a service worker, that holds a minisync Document and serves it to the web pages that show it (tabs, windows, iframes). It explains what minisync provides for that, what it expects in return, and gives two recipes, for a WebSocket server and for a service worker, that were checked in a real browser. It assumes you know the readme's API (`create`, `getChanges`/`applyChanges`, `stream`, `applyPatch`).
 
 Minisync ships no server or transport code. The recipes below are sketches to copy and adapt.
 
@@ -21,9 +17,7 @@ Minisync ships no server or transport code. The recipes below are sketches to co
 1 Architecture
 --------------
 
-A web page that shows a minisync document doesn't need the whole Document with its merge code. It keeps a **Mirror**
-(`@jsebrech/minisync/mirror`, a small bundle without the merge code): a plain, frozen JSON copy that it renders from
-and edits with JSON Patch. The **authority** holds the real Document and is the only one that changes it.
+A web page that shows a minisync document doesn't need the whole Document with its merge code. It keeps a **Mirror** (`@jsebrech/minisync/mirror`, a small bundle without the merge code): a plain, frozen JSON copy that it renders from and edits with JSON Patch. The **authority** holds the real Document and is the only one that changes it.
 
 ```
 Page: UI ─► reducer ─► mirror.applyPatch(ops)       shown at once, sent in the background
@@ -37,22 +31,15 @@ Page: UI ─► reducer ─► mirror.applyPatch(ops)       shown at once, sent 
 
 The layers:
 - **Reducer**: the app's code that turns a UI event into JSON Patch ops.
-- **Mirror**, one per page: shows the page's own edits at once, sends them in order, and follows the authority's
-  changes. When it can't keep an edit, the authority's document wins.
-- **Transport**: the wire between one mirror and the authority. You write it (WebSocket, postMessage). It is the only
-  part that differs between a server and a service worker.
+- **Mirror**, one per page: shows the page's own edits at once, sends them in order, and follows the authority's changes. When it can't keep an edit, the authority's document wins.
+- **Transport**: the wire between one mirror and the authority. You write it (WebSocket, postMessage). It is the only part that differs between a server and a service worker.
 - **Authority**: holds the Document, applies each page's batches, and sends every change to every page.
 - **Local store**: where the authority saves the Document (`LocalSync` with IndexedDB, a file, a database).
-- **Remote store or peers**: other Documents the authority merges with (`RemoteSync`, or changes objects sent any way
-  you like).
+- **Remote store or peers**: other Documents the authority merges with (`RemoteSync`, or changes objects sent any way you like).
 
-**A mirror or a full Document?** A mirror needs a reachable authority. Edits made while it can't reach one stay
-pending, are likely to conflict, and are lost when the page closes. So:
+**A mirror or a full Document?** A mirror needs a reachable authority. Edits made while it can't reach one stay pending, are likely to conflict, and are lost when the page closes. So:
 - **Online clients**: page mirror ↔ WebSocket ↔ server Document. Simple; edits need the server.
-- **Offline-first clients**: page mirror ↔ postMessage ↔ a Document in the client's own service worker ⇄ changes
-  objects ⇄ the server's Document, or a cloud drive (`RemoteSync`). The client's Document is a full peer: it keeps
-  working offline and merges with the others when it can, which merges concurrent offline edits. The server is just
-  another peer.
+- **Offline-first clients**: page mirror ↔ postMessage ↔ a Document in the client's own service worker ⇄ changes objects ⇄ the server's Document, or a cloud drive (`RemoteSync`). The client's Document is a full peer: it keeps working offline and merges with the others when it can, which merges concurrent offline edits. The server is just another peer.
 
 The pages' code is the same in both, apart from the transport.
 
@@ -72,24 +59,24 @@ type StreamMessage =
         ops: PatchOp[] };                           // RFC 6902, valid in the state at prevVersion
 ```
 
-- The first message is always a snapshot. Every change continues the chain: its `prevVersion` is the `version` of the
-  message before it. Forward each message as JSON, unchanged and in order.
-- The stream ends when its signal aborts, when it is cancelled, or when a `for await` loop over it is left.
-- A reader that falls more than 1000 messages behind gets its stream errored (`"lagging"`). Treat that as a dropped
-  connection: the page reconnects and starts again from a snapshot.
-- Opening a stream costs one snapshot. While no stream is open, the Document tracks no changes and pays nothing.
+- The first message is always a snapshot. Every change continues the chain: its `prevVersion` is the `version` of the message before it (`version` is `getDocVersion()` after the change). Forward each message as JSON, unchanged and in order.
+- The ops are plain RFC 6902: any JSON Patch library can apply a stream's ops to its snapshot's `data`.
+- `source` is `"local"` for `set`, the proxy and `applyPatch`, `"remote"` for `applyChanges`, and the `source` given to `applyPatch` otherwise.
+- Edits are batched per microtask: many edits in one tick give one change message. `applyPatch` gives one message per call, before it returns.
+- `changed` lists the ids of the objects whose content changed, directly or anywhere inside them, up to the root. A moved or removed object isn't listed itself (its old and new parents are), nor is an added one (its parent is). Arrays are never listed: a change to an array is reported through the object that holds it.
+- A stream has one reader. It ends when its signal aborts, when it is cancelled, or when a `for await` loop over it is left.
+- A reader that falls more than 1000 messages behind gets its stream errored (`"lagging"`). Treat that as a dropped connection: the page reconnects and starts again from a snapshot.
+- Opening a stream costs one snapshot. While no stream is open (and no selection has subscribers), the Document tracks no changes and pays nothing.
 
 **`doc.applyPatch(ops, { source, batchId })`** applies a page's batch and returns `{ version }`.
 - It is synchronous, so batches apply one at a time, in the order of the calls.
 - All or nothing: if any op fails, it throws a `PatchError` and the Document is unchanged.
-- The batch's change message, carrying `source` and `batchId`, is on every open stream before it returns. Edits made
-  just before it (and not sent yet) go out first, as a change of their own.
+- The batch's change message, carrying `source` and `batchId`, is on every open stream before it returns. Edits made just before it (and not sent yet) go out first, as a change of their own.
 - A batch that changes nothing (empty, or only `test` ops) sends no message.
-- It doesn't dedupe: a batch sent twice is applied twice. The mirror never resends a batch that may have been applied,
-  so you only need to dedupe (by `source` + `batchId`) if your transport retries on its own.
+- Ops from a mirror carry an extra `ids` member, which anchors them to objects by id, so they still apply after other changes moved those objects. Pass the ops on as they are. RFC 6902 lets other libraries ignore the member.
+- It doesn't dedupe: a batch sent twice is applied twice. The mirror never resends a batch that may have been applied, so you only need to dedupe (by `source` + `batchId`) if your transport retries on its own.
 
-**`PatchError`** has a `reason`, an `opIndex` (the op that failed) and a message. It crosses a wire as JSON:
-`error.toJSON()` gives `{ reason, opIndex, message }`, and `PatchError.fromJSON(json)` makes it again on the other side.
+**`PatchError`** has a `reason`, an `opIndex` (the op that failed) and a message. It crosses a wire as JSON: `error.toJSON()` gives `{ reason, opIndex, message }`, and `PatchError.fromJSON(json)` makes it again on the other side.
 
 | `reason` | When |
 |---|---|
@@ -98,13 +85,9 @@ type StreamMessage =
 | `"invalid"` | A malformed op |
 | `"forbidden"` | A write under `_s`, a `__proto__` key, or a named property on an array |
 
-**Versions** are the Document's own version (`doc.getDocVersion()`), which is saved with it. A mirror only compares
-them for equality. Restoring a save gives the version of the save, so a restart that lost nothing continues the chain
-as if nothing happened.
+**Versions** are the Document's own version (`doc.getDocVersion()`), which is saved with it. A mirror only compares them for equality. Restoring a save gives the version of the save, so a restart that lost nothing continues the chain as if nothing happened.
 
-**One owner per Document.** Only one process (one server, one service worker generation) may hold and write a
-Document at a time. Two authorities writing the same saved Document lose each other's edits, and their pages can't
-tell. Preventing that is up to you.
+**One owner per Document.** Only one process (one server, one service worker generation) may hold and write a Document at a time. Two authorities writing the same saved Document lose each other's edits, and their pages can't tell. Preventing that is up to you.
 
 3 The Transport contract
 ------------------------
@@ -120,29 +103,19 @@ interface Transport {
 }
 ```
 
-`messages` lasts as long as the transport: a reconnect adds a new snapshot to it, it doesn't start a new stream. The
-mirror calls `connect()` when it is created, and again whenever it needs a fresh start. `src/types.ts` has the
-interface; `tests/support/memory-transport.ts` has the reference implementation the test suite and the fuzzer use
-(`memoryAuthority` and `memoryTransport`, over an in-memory network that can delay and lose things).
+`messages` lasts as long as the transport: a reconnect adds a new snapshot to it, it doesn't start a new stream. The mirror calls `connect()` when it is created, and again whenever it needs a fresh start. `src/types.ts` has the interface; `tests/support/memory-transport.ts` has the reference implementation the test suite and the fuzzer use (`memoryAuthority` and `memoryTransport`, over an in-memory network that can delay and lose things).
 
 **The rules:**
-1. **Messages arrive in the order sent, unchanged, and none are lost silently.** If any may have been lost (a dropped
-   socket, a dead port), the transport reconnects and the authority sends a new snapshot. A WebSocket and a
-   `MessagePort` keep order, so this mostly means: when a connection ends, start a new one.
-2. **A snapshot may come at any time**, also without `connect()`: a socket that reconnects by itself, a stream errored
-   as `"lagging"`. The mirror handles every snapshot the same way.
+1. **Messages arrive in the order sent, unchanged, and none are lost silently.** If any may have been lost (a dropped socket, a dead port), the transport reconnects and the authority sends a new snapshot. A WebSocket and a `MessagePort` keep order, so this mostly means: when a connection ends, start a new one.
+2. **A snapshot may come at any time**, also without `connect()`: a socket that reconnects by itself, a stream errored as `"lagging"`. The mirror handles every snapshot the same way.
 3. **`send`**:
    - resolves when the authority applied the batch (before or after its change message arrives, either is fine);
    - rejects with a `PatchError` (via `fromJSON`) when the authority refused it;
-   - rejects with any other error when the outcome is unknown (the connection dropped, a timeout). The mirror then
-     calls `connect()` and decides from the snapshot whether to send it again;
+   - rejects with any other error when the outcome is unknown (the connection dropped, a timeout). The mirror then calls `connect()` and decides from the snapshot whether to send it again;
    - doesn't retry on its own. If yours does, the server must dedupe by `source` + `batchId`.
 4. **`close()`** ends `messages` for good.
 
-**Why no message may be lost silently.** After a restart that lost unsaved edits, the authority counts its versions up
-again through numbers that mirrors have already seen, now with other content. The first message after the restart
-doesn't match what a mirror has, so the mirror notices and takes a snapshot. A mirror that missed that message could
-later see a version it recognises and carry on from the wrong state.
+**Why no message may be lost silently.** After a restart that lost unsaved edits, the authority counts its versions up again through numbers that mirrors have already seen, now with other content. The first message after the restart doesn't match what a mirror has, so the mirror notices and takes a snapshot. A mirror that missed that message could later see a version it recognises and carry on from the wrong state.
 
 **What each field is for:**
 
@@ -154,8 +127,7 @@ later see a version it recognises and carry on from the wrong state.
 | `prevVersion` | The Document: its version before the change | The mirror checks the chain |
 | `baseVersion` | The mirror: its confirmed version when it sent a batch | After a reconnect, tells whether the batch can't have been applied |
 
-**The normal path.** A page sends its batches in series: b2 goes out only when b1 was both acknowledged and confirmed
-by its change message. Edits made meanwhile gather in b2, however fast the user types.
+**The normal path.** A page sends its batches in series: b2 goes out only when b1 was both acknowledged and confirmed by its change message. Edits made meanwhile gather in b2, however fast the user types.
 
 ```
  Reducer (tab 7)      Mirror (tab 7)                 Authority Document          Other tab's mirror
@@ -200,12 +172,9 @@ by its change message. Edits made meanwhile gather in b2, however fast the user 
 | Applied, only the answer was lost | `v43` | Drops b2: it is in the snapshot |
 | Lost, and another page's edit was applied meanwhile | `v43` | Drops b2. Its edit is lost (`refresh`, 1 dropped) |
 
-The mirror never resends a batch that may have been applied, which is why the authority needs no dedupe. The third
-row is the price.
+The mirror never resends a batch that may have been applied, which is why the authority needs no dedupe. The third row is the price.
 
-**The page's side.** The mirror dispatches a `refresh` event (`detail: { reason, dropped }`) when it throws away
-unconfirmed edits (`dropped` batches) or replaces its state with a snapshot. `dropped: 0` means nothing was lost; show
-the user something only when `dropped` is more than 0.
+**The page's side.** The mirror dispatches a `refresh` event (`detail: { reason, dropped }`) when it throws away unconfirmed edits (`dropped` batches) or replaces its state with a snapshot. `dropped: 0` means nothing was lost; show the user something only when `dropped` is more than 0.
 
 4 Recipe: a remote server over WebSocket
 ----------------------------------------
@@ -219,8 +188,7 @@ One socket per page. The messages on the socket:
 | Page → server | `{ type: "patch", batchId, source, ops }` |
 | Page → server | `{ type: "connect" }`: start a new stream on this socket |
 
-The server opens a stream when a socket opens, and a new one (ending the old one) on `connect`. It answers a patch
-after `applyPatch` returns, then saves a little later. A socket that closes ends its stream.
+The server opens a stream when a socket opens, and a new one (ending the old one) on `connect`. It answers a patch after `applyPatch` returns, then saves a little later. A socket that closes ends its stream.
 
 ```js
 // server.js: one Document, served to every WebSocket (Node, with the `ws` package)
@@ -287,8 +255,7 @@ new WebSocketServer({ port: 8080 }).on("connection", (socket) => {
 });
 ```
 
-The page's transport. A socket that closes rejects the sends still waiting for an answer (the mirror then lets the
-next snapshot decide) and reopens with exponential backoff; the new socket's stream starts with a snapshot.
+The page's transport. A socket that closes rejects the sends still waiting for an answer (the mirror then lets the next snapshot decide) and reopens with exponential backoff; the new socket's stream starts with a snapshot.
 
 ```js
 // webSocketTransport.js: a mirror's Transport over a WebSocket, which reconnects with backoff
@@ -377,33 +344,20 @@ await mirror.ready; // the first snapshot arrived
 
 The service worker holds the Document; every page of the app has a mirror. What is different from a server:
 
-- **The browser stops an idle service worker** (after about 30 seconds without events in Chrome), and also one that
-  spends too long on one event (about 5 minutes). Its memory, and every port to it, is gone. The next message to it
-  starts it again, which runs the script again.
-- **A port dies silently.** Posting to a port of a stopped service worker doesn't throw; the message is just lost.
-  That breaks the rule that nothing is lost silently, so patches don't go through ports.
-- **A page that closes says nothing** (a closed tab, a removed iframe). The service worker has to find out itself
-  which pages are gone.
+- **The browser stops an idle service worker** (after about 30 seconds without events in Chrome), and also one that spends too long on one event (about 5 minutes). Its memory, and every port to it, is gone. The next message to it starts it again, which runs the script again.
+- **A port dies silently.** Posting to a port of a stopped service worker doesn't throw; the message is just lost. That breaks the rule that nothing is lost silently, so patches don't go through ports.
+- **A page that closes says nothing** (a closed tab, a removed iframe). The service worker has to find out itself which pages are gone.
 
 So the wire has two paths:
-- **Down, through a `MessageChannel` per page.** The page's `connect()` makes a channel and posts `{ type: "connect" }`
-  with one of its ports to the service worker. The service worker opens a `doc.stream()` for that port, keyed by the
-  page's client id (`event.source.id`), and ends the page's previous stream and port.
-- **Up, through `navigator.serviceWorker.controller.postMessage`.** That is an event of the service worker
-  (`ExtendableMessageEvent`): it starts a stopped service worker, so a patch always arrives, and its
-  `event.waitUntil` keeps the service worker alive while it applies the patch and saves.
+- **Down, through a `MessageChannel` per page.** The page's `connect()` makes a channel and posts `{ type: "connect" }` with one of its ports to the service worker. The service worker opens a `doc.stream()` for that port, keyed by the page's client id (`event.source.id`), and ends the page's previous stream and port.
+- **Up, through `navigator.serviceWorker.controller.postMessage`.** That is an event of the service worker (`ExtendableMessageEvent`): it starts a stopped service worker, so a patch always arrives, and its `event.waitUntil` keeps the service worker alive while it applies the patch and saves.
 - **Acks and nacks** go back through `event.source.postMessage`, the only way to answer a page that has no live port.
 
 And four rules:
-- **Load the Document once, at start**, with `LocalSync`, before any stream opens. Then post `{ type: "reconnect" }`
-  to every page, since their ports to the previous run are gone; their transports call `connect()`.
-- **A patch from a page without a live stream** (sent before it reconnected) gets a `nack` with a plain error, and is
-  not applied. The mirror then reconnects, and the snapshot decides whether to send it again.
-- **Prune before sending a change**: call `clients.matchAll()` and end the streams (and close the ports) of pages that
-  are gone. Each port's loop waits for that before it posts, so its messages stay in order. Loops share a pending
-  `matchAll()`, so a burst of changes costs one call. A closed page's stream costs nothing until the next change.
-- **One service worker generation owns the Document.** Don't call `skipWaiting()`: a new version then waits until the
-  old version's pages are gone, and the old one can't save over the new one's edits.
+- **Load the Document once, at start**, with `LocalSync`, before any stream opens. Then post `{ type: "reconnect" }` to every page, since their ports to the previous run are gone; their transports call `connect()`.
+- **A patch from a page without a live stream** (sent before it reconnected) gets a `nack` with a plain error, and is not applied. The mirror then reconnects, and the snapshot decides whether to send it again.
+- **Prune before sending a change**: call `clients.matchAll()` and end the streams (and close the ports) of pages that are gone. Each port's loop waits for that before it posts, so its messages stay in order. Loops share a pending `matchAll()`, so a burst of changes costs one call. A closed page's stream costs nothing until the next change.
+- **One service worker generation owns the Document.** Don't call `skipWaiting()`: a new version then waits until the old version's pages are gone, and the old one can't save over the new one's edits.
 
 The service worker:
 
@@ -519,8 +473,7 @@ function save(doc) {
 }
 ```
 
-The page's transport. It sends patches through the controller and times out when no answer comes (a service worker
-stopped in the middle of a batch never answers); the timeout counts as an unknown outcome.
+The page's transport. It sends patches through the controller and times out when no answer comes (a service worker stopped in the middle of a batch never answers); the timeout counts as an unknown outcome.
 
 ```js
 // swTransport.js: a mirror's Transport to the service worker that controls this page
@@ -595,8 +548,7 @@ export function swTransport({ timeout = 5000 } = {}) {
 }
 ```
 
-And in the page. It has to be controlled by the service worker before the mirror connects: on the first visit,
-`clients.claim()` in the service worker's `activate` does that.
+And in the page. It has to be controlled by the service worker before the mirror connects: on the first visit, `clients.claim()` in the service worker's `activate` does that.
 
 ```js
 import { createMirror } from "@jsebrech/minisync/mirror";
@@ -619,32 +571,21 @@ await mirror.ready;
 What this setup was checked for, with two tabs in Chrome:
 - An edit in one tab appears in the other.
 - Two tabs inserting into the same list at the same time: both rows are kept, in the same order in both tabs.
-- A row deleted in one tab while the other edits it: the edit is dropped (`refresh`, `"conflict"`, 1 dropped), and
-  the tabs agree.
-- The service worker stopped after a save, then an edit: the edit is nacked (no live port), the mirror reconnects,
-  sends it again, and it is applied. Nothing is dropped. The other tab may log a `refresh` with 0 dropped: when its
-  reconnect arrives after that edit was applied, its snapshot is one version newer than what it has.
-- An edit, the service worker stopped before it saved, then another edit: both tabs refresh to the saved state, which
-  the second edit, written on top of the lost one, can't be kept on.
+- A row deleted in one tab while the other edits it: the edit is dropped (`refresh`, `"conflict"`, 1 dropped), and the tabs agree.
+- The service worker stopped after a save, then an edit: the edit is nacked (no live port), the mirror reconnects, sends it again, and it is applied. Nothing is dropped. The other tab may log a `refresh` with 0 dropped: when its reconnect arrives after that edit was applied, its snapshot is one version newer than what it has.
+- An edit, the service worker stopped before it saved, then another edit: both tabs refresh to the saved state, which the second edit, written on top of the lost one, can't be kept on.
 - A tab closed, then an edit in the other: the closed tab's stream is ended before the change is posted.
 
 6 Saving and restarts
 ---------------------
 
-**Acknowledge first, save in the background**, at most once per short window (`SAVE_DELAY` above). Saving
-(`LocalSync.saveLocal`, or `JSON.stringify(doc.getChanges())`) writes the whole document, so saving after every
-keystroke costs too much on a large one. The window is the cost: when the authority stops or crashes inside it, the
-edits it acknowledged since the last save are gone.
+**Acknowledge first, save in the background**, at most once per short window (`SAVE_DELAY` above). Saving (`LocalSync.saveLocal`, or `JSON.stringify(doc.getChanges())`) writes the whole document, so saving after every keystroke costs too much on a large one. The window is the cost: when the authority stops or crashes inside it, the edits it acknowledged since the last save are gone.
 
-In a service worker, `event.waitUntil` on the message that brought the edit covers the save, so the browser doesn't
-stop it in between. It can still be killed (the browser closing, a crash), so a short window is better.
+In a service worker, `event.waitUntil` on the message that brought the edit covers the save, so the browser doesn't stop it in between. It can still be killed (the browser closing, a crash), so a short window is better.
 
-**A restart, step by step.** The authority restores the last save. That gives the version of the save, and every
-mirror reconnects (a WebSocket drops and reopens; a service worker posts `reconnect`):
-- **Nothing was lost** (it had saved everything): a mirror gets a snapshot with the version and data it already has.
-  Nothing happens, and a batch whose send failed is sent again and applied once.
-- **Edits were lost**: the snapshot is older than what mirrors saw. They take it (`refresh`), and drop the in-flight
-  batch, since it was written on top of the lost state.
+**A restart, step by step.** The authority restores the last save. That gives the version of the save, and every mirror reconnects (a WebSocket drops and reopens; a service worker posts `reconnect`):
+- **Nothing was lost** (it had saved everything): a mirror gets a snapshot with the version and data it already has. Nothing happens, and a batch whose send failed is sent again and applied once.
+- **Edits were lost**: the snapshot is older than what mirrors saw. They take it (`refresh`), and drop the in-flight batch, since it was written on top of the lost state.
 
 The service worker case, saved at v48, stopped after applying b6 (v49):
 
@@ -670,8 +611,7 @@ The service worker case, saved at v48, stopped after applying b6 (v49):
        │ and b7 was written on top of it)    │                                     │
 ```
 
-Had it saved at v49, the snapshot would be v49, equal to the mirror's version and to b7's `baseVersion`: the mirror
-keeps b7 and sends it again, and it is applied once. Nothing visible changes.
+Had it saved at v49, the snapshot would be v49, equal to the mirror's version and to b7's `baseVersion`: the mirror keeps b7 and sends it again, and it is applied once. Nothing visible changes.
 
 **What can be lost, and when:**
 
@@ -683,16 +623,12 @@ keeps b7 and sends it again, and it is applied once. Nothing visible changes.
 | A connection breaks while a batch is in flight, and the authority applied another edit meanwhile | That batch |
 | A page closes or reloads | Its edits not yet sent or not yet acknowledged (at most two batches) |
 
-**Restoring reuses version numbers.** After a lossy restart, the restored Document counts up again through versions
-it already used, with other content. A mirror compares the data, not only the version, of a snapshot with its own
-version, so that is safe. Peers are another matter: see the next section.
+**Restoring reuses version numbers.** After a lossy restart, the restored Document counts up again through versions it already used, with other content. A mirror compares the data, not only the version, of a snapshot with its own version, so that is safe. Peers are another matter: see the next section.
 
 7 Remote merges in the authority
 --------------------------------
 
-The authority's Document can also be a peer: it merges with the user's other devices (`RemoteSync` and a remote
-store) or with other peers (changes objects sent any way you like), through `getChanges`/`applyChanges`. Do this in
-the authority, never in a page.
+The authority's Document can also be a peer: it merges with the user's other devices (`RemoteSync` and a remote store) or with other peers (changes objects sent any way you like), through `getChanges`/`applyChanges`. Do this in the authority, never in a page.
 
 ```js
 // in the authority, e.g. on a timer, or when the device comes online
@@ -701,43 +637,29 @@ await local.saveLocal(doc);                     // save after every exchange wit
 await remoteSync.saveRemote(doc);
 ```
 
-- **A merge reaches the pages like any other change**: one change message with `source: "remote"`, on every stream.
-  Pages apply it and re-apply their pending edits on top.
-- **A merge can drop a page's pending edits.** When a merged change removes an object a page is editing, the page's
-  pending batch no longer applies and is dropped (`refresh`, `"conflict"`); an in-flight batch is rejected by the
-  Document, with the same result.
-- **Save after every exchange with a peer**: after `applyChanges`, and before sending what `getChanges` gave. Peers
-  keep track of which versions they have seen. If the authority restarts from an older save after a peer saw newer
-  versions, it reuses those version numbers for other content, the peer skips them, and the two never converge.
-  Pages don't have this problem (they compare the data), but peers do. If the authority crashes before saving a merge,
-  the remote store still has those changes, and the next sync merges them again.
+- **A merge reaches the pages like any other change**: one change message with `source: "remote"`, on every stream. Pages apply it and re-apply their pending edits on top.
+- **A merge can drop a page's pending edits.** When a merged change removes an object a page is editing, the page's pending batch no longer applies and is dropped (`refresh`, `"conflict"`); an in-flight batch is rejected by the Document, with the same result.
+- **Save after every exchange with a peer**: after `applyChanges`, and before sending what `getChanges` gave. Peers keep track of which versions they have seen. If the authority restarts from an older save after a peer saw newer versions, it reuses those version numbers for other content, the peer skips them, and the two never converge. Pages don't have this problem (they compare the data), but peers do. If the authority crashes before saving a merge, the remote store still has those changes, and the next sync merges them again.
 
 8 Checklist
 -----------
 
 For a new authority:
 - [ ] One process or service worker generation owns each Document.
-- [ ] The Document is loaded before any stream opens (in a service worker: once per start, then `reconnect` to every
-      page).
+- [ ] The Document is loaded before any stream opens (in a service worker: once per start, then `reconnect` to every page).
 - [ ] One `doc.stream()` per connection, opened on connect, ended when the connection closes or reconnects.
-- [ ] Every stream message is forwarded unchanged, in order. A stream errored as `"lagging"` ends the connection, so
-      the page reconnects.
-- [ ] A patch is answered after `applyPatch` returns: `ack`, or `nack` with `PatchError.toJSON()`, or `{ message }`
-      for any other error.
+- [ ] Every stream message is forwarded unchanged, in order. A stream errored as `"lagging"` ends the connection, so the page reconnects.
+- [ ] A patch is answered after `applyPatch` returns: `ack`, or `nack` with `PatchError.toJSON()`, or `{ message }` for any other error.
 - [ ] A patch from a connection without a live stream is nacked with a plain error, without applying it.
 - [ ] Closed pages are pruned (in a service worker, with `clients.matchAll()` before each change is posted).
-- [ ] Saving: acknowledged first, then saved within a short window; after every exchange with a peer, saved before
-      anything else is sent.
+- [ ] Saving: acknowledged first, then saved within a short window; after every exchange with a peer, saved before anything else is sent.
 
 For a new transport:
 - [ ] `messages` is one stream for the life of the transport; snapshots of new connections are added to it.
-- [ ] Messages arrive in order and unchanged. A connection that may have lost something is replaced by a new one,
-      which starts with a snapshot.
+- [ ] Messages arrive in order and unchanged. A connection that may have lost something is replaced by a new one, which starts with a snapshot.
 - [ ] `connect()` asks for a new stream; what the old connection still had on its way is thrown away.
-- [ ] `send()` resolves when applied, rejects with `PatchError.fromJSON(...)` when refused, and with a plain `Error`
-      when the outcome is unknown: a dropped connection, a timeout. It never retries on its own.
+- [ ] `send()` resolves when applied, rejects with `PatchError.fromJSON(...)` when refused, and with a plain `Error` when the outcome is unknown: a dropped connection, a timeout. It never retries on its own.
 - [ ] Sends waiting for an answer when the connection drops are rejected, or time out.
 - [ ] `close()` ends `messages`, and is harmless after the reader has gone.
 
-Restart cases to try: a restart after a save (nothing visible happens), a restart before a save (pages refresh and
-agree), a dropped connection while a batch is in flight, and a page closing while others edit.
+Restart cases to try: a restart after a save (nothing visible happens), a restart before a save (pages refresh and agree), a dropped connection while a batch is in flight, and a page closing while others edit.

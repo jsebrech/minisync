@@ -1,9 +1,9 @@
 import * as base64 from "./base64.ts";
-import { type Container, copyData, isContainer } from "./json/helpers.ts";
+import { type Container, copyData, isContainer, keyOf } from "./json/helpers.ts";
 import { applyOps, type PatchOp } from "./json/patch.ts";
 import { formatPointer, parsePointer } from "./json/pointer.ts";
 import { nodeID, TreeIndex } from "./json/tree.ts";
-import { Publisher, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
+import { Publisher, type SelectOptions, Selection, type SelectionSource, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
@@ -29,7 +29,8 @@ export class Document extends Syncable implements PatchTarget {
     private index: Map<ObjectID, Located>|null = null;
     // while merging, the objects and arrays that moved to another place: their old place, and their new parent
     private moved: [Located, Syncable][] = [];
-    // Streams. Only while one is open there is a publisher, with the published tree, and changes are tracked
+    // Streams and selections. Only while one is open (or subscribed) there is a publisher, with the published tree,
+    // and changes are tracked. A selection read without subscribers leaves one with no readers, until the next change
     private publisher: Publisher|null = null;
     // the objects and arrays whose data changed since the last publish
     private readonly dirty = new Set<AnyWithState>();
@@ -131,19 +132,63 @@ export class Document extends Syncable implements PatchTarget {
      * Changes are tracked only while a stream is open.
      */
     public stream(opts: { signal?: AbortSignal } = {}): ReadableStream<StreamMessage> {
-        if (this.publisher) {
-            // the edits made before it opened are a change for the streams already open
-            this.flush();
-        } else {
-            this.published = new WeakMap();
-            this.publisher = new Publisher(this.getID(), this.buildTree(null), this.getDocVersion(), {
-                onIdle: () => this.stopTracking(),
-            });
-        }
-        const stream = this.publisher.stream(opts);
+        const publisher = this.startTracking();
+        const stream = publisher.stream(opts);
         // a stream with an aborted signal is closed at once
-        if (!this.publisher.streamCount) this.stopTracking();
+        if (!publisher.readerCount) this.stopTracking();
         return stream;
+    }
+
+    /**
+     * A value derived from the document by a selector, which tells its subscribers when it changed (see Selection).
+     * The selector gets the document as a frozen tree with `_s: {id}` on every object. Changes are tracked only while
+     * a selection has subscribers (or a stream is open).
+     * @param selector the value from the tree, run again only when the document changed
+     * @param opts equals: whether two values are the same, so subscribers aren't told (default Object.is)
+     */
+    public select<T>(selector: (tree: AnyValue) => T, opts?: SelectOptions<T>): Selection<T> {
+        return new Selection(this.selectionSource, selector, opts);
+    }
+
+    /**
+     * A key for an item of a list in a UI (of a selection): its id, or `new-${index}` for a value without one
+     * @param value the item
+     * @param index its index in the list
+     */
+    public keyOf(value: unknown, index: number): string {
+        return keyOf(value, index);
+    }
+
+    private readonly selectionSource: SelectionSource = {
+        tree: () => this.currentTree(),
+        listen: (selection) => this.startTracking().listen(selection),
+        unlisten: (selection) => this.publisher?.unlisten(selection),
+    };
+
+    /**
+     * The published tree of the document as it is now (for the selections, which read it once per change each).
+     * Pending edits are published first, as getChanges() does: a change for the streams, and the subscribers are told.
+     */
+    private currentTree(): unknown {
+        const publisher = this.publisher ?? this.startTracking();
+        if (this.dirty.size) this.flush();
+        return publisher.root;
+    }
+
+    /**
+     * The publisher, made when there is none: changes are tracked from now on.
+     * When there is one, the edits made before are published first (a change for the readers it has).
+     */
+    private startTracking(): Publisher {
+        if (this.publisher) {
+            this.flush();
+            return this.publisher;
+        }
+        this.published = new WeakMap();
+        const publisher: Publisher = new Publisher(this.getID(), this.buildTree(null), this.getDocVersion(), {
+            onIdle: () => { if (this.publisher === publisher) this.stopTracking(); },
+        });
+        return this.publisher = publisher;
     }
 
     /**
@@ -210,11 +255,16 @@ export class Document extends Syncable implements PatchTarget {
     }
 
     /**
-     * The data of an object or array changed (only recorded while a stream is open)
+     * The data of an object or array changed (only recorded while a stream is open or a selection subscribed)
      * @internal
      */
     public markChanged(data: AnyWithState): void {
         if (!this.publisher) return;
+        // a tree built for a selection read without subscribers is dropped at the first change
+        if (!this.publisher.readerCount) {
+            this.stopTracking();
+            return;
+        }
         this.dirty.add(data);
         this.scheduleFlush();
     }
