@@ -63,10 +63,14 @@ export class Document extends Syncable implements PatchTarget {
             this.getDocVersion();
             // merge all the remote changes into our blank document
             this.applyChanges(data);
-            // for all client states, mark last confirmed send as current version
-            const clientStates: ClientState[] = this.getClientStates();
-            for (const clientState of clientStates) {
-                clientState.lastAcknowledged = this.getDocVersion();
+            // mark the clients that have everything in the snapshot as having our current version,
+            // so they aren't sent all of it again: the sender, and the clients the sender knew had all of it
+            // (a client that was behind the snapshot gets a full snapshot at its first sync)
+            for (const clientState of this.getClientStates()) {
+                const sent = data.clientStates.find((s) => s.clientID === clientState.clientID);
+                if ((clientState.clientID === data.sentBy) || (sent?.lastAcknowledged === data.fromVersion)) {
+                    clientState.lastAcknowledged = this.getDocVersion();
+                }
             }
         } else if (shouldRestore) {
             this.setData(data.changes, true);

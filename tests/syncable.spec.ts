@@ -102,6 +102,66 @@ describe("peer to peer", () => {
             compareObjects(getData(client1), getData(client3));
         });
 
+        describe("a document created from a snapshot", () => {
+            const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+            const sync = (from: Document, to: Document) =>
+                to.applyChanges(json(from.getChangesForClient(to.getClientID())));
+            /** a and bob in sync both ways */
+            const pair = () => {
+                const a = minisync.create({ x: 1, y: 1 });
+                const bob = minisync.create(json(a.getChanges()));
+                sync(bob, a);
+                sync(a, bob);
+                return [a, bob];
+            };
+
+            it("should send a client that was behind the snapshot everything", () => {
+                const [a, bob] = pair();
+                a.set("/x", 2);
+                const fresh = minisync.create(json(a.getChanges()));
+                fresh.set("/y", 3);
+                const changes = fresh.getChangesForClient(bob.getClientID());
+                assert.equal(changes.changesSince, null);
+                bob.applyChanges(json(changes));
+                assert.deepEqual(bob.getData(), { x: 2, y: 3 });
+                sync(bob, fresh);
+                assert.deepEqual(fresh.getData(), { x: 2, y: 3 });
+            });
+
+            it("should converge with concurrent edits on a client that was behind the snapshot", () => {
+                const [a, bob] = pair();
+                a.set("/x", 2);
+                const fresh = minisync.create(json(a.getChanges()));
+                fresh.set("/y", 3);
+                bob.set("/z", 4);
+                sync(fresh, bob);
+                sync(bob, fresh);
+                assert.deepEqual(bob.getData(), { x: 2, y: 3, z: 4 });
+                assert.deepEqual(fresh.getData(), bob.getData());
+            });
+
+            it("should send only a delta to a client that the sender knew had the snapshot", () => {
+                const [a, bob] = pair();
+                const fresh = minisync.create(json(a.getChanges()));
+                fresh.set("/y", 3);
+                const changes = fresh.getChangesForClient(bob.getClientID());
+                assert.notEqual(changes.changesSince, null);
+                bob.applyChanges(json(changes));
+                assert.deepEqual(bob.getData(), { x: 1, y: 3 });
+            });
+
+            it("should send only a delta to the sender of the snapshot", () => {
+                const [a] = pair();
+                a.set("/x", 2);
+                const fresh = minisync.create(json(a.getChanges()));
+                fresh.set("/y", 3);
+                const changes = fresh.getChangesForClient(a.getClientID());
+                assert.notEqual(changes.changesSince, null);
+                a.applyChanges(json(changes));
+                assert.deepEqual(a.getData(), { x: 2, y: 3 });
+            });
+        });
+
         it("should pass on changes to objects that were added to an array by merging", () => {
             // steps found by the fuzzer: an object that a merge adds to an array kept the version it had
             // on the client that sent it, so it looked older than versions already acknowledged, and wasn't passed on
