@@ -118,27 +118,37 @@ export class RemoteSync {
      * @param documentID The document's ID
      * @param forClientID Instead of restoring the latest version as a new client,
      * restore as this client ID from that client's remote version
+     * @throws if a part file of that client is missing (a chain with a gap would silently lose its changes)
      */
     public async createFromRemote(
         documentID: ObjectID, forClientID ?: ObjectID
     ): Promise<Document> {
-        // get our master index and find the right client's index
-        const masterIndex = await this.getMasterIndex(documentID);
-        const clientIndex = await this.getClientIndex(documentID, forClientID || masterIndex.latestUpdate!.clientID);
-        // get that client's data parts (changes object files), in parallel
-        const files = await Promise.all(clientIndex.parts.map(async (part) => {
-            const file = await this.store.getFile({
-                path: pathFor(documentID, clientIndex.clientID),
-                fileName: "part-" + String(part.id).padStart(8, "0") + ".json"
-            });
-            return file?.contents;
-        }));
-        // and reconstruct a document from those parts
-        // (restored as that client if asked for, otherwise merged into a new client)
-        const document = documentFromParts(files.filter((f) => !!f) as string[], !!forClientID);
-        // the master index has this user's latest peers (later parts are deltas, which have none)
-        for (const peer of masterIndex.peers ?? []) document.addPeer(peer);
-        return document;
+        // a part can go missing while it is read, when its client is deleted in the meantime:
+        // then the master index is read again, once, as it then points to another client
+        for (let attempt = 1; ; attempt++) {
+            // get our master index and find the right client's index
+            const masterIndex = await this.getMasterIndex(documentID);
+            const clientID = forClientID || masterIndex.latestUpdate!.clientID;
+            const clientIndex = await this.getClientIndex(documentID, clientID);
+            // get that client's data parts (changes object files), in parallel
+            const files = clientIndex && await Promise.all(clientIndex.parts.map(async (part) => {
+                const file = await this.store.getFile({
+                    path: pathFor(documentID, clientIndex.clientID),
+                    fileName: "part-" + String(part.id).padStart(8, "0") + ".json"
+                });
+                return file?.contents;
+            }));
+            if (!files || files.some((file) => !file)) {
+                if (attempt < 2) continue;
+                throw new Error(`unable to restore document ${documentID}: files of client ${clientID} are missing`);
+            }
+            // and reconstruct a document from those parts
+            // (restored as that client if asked for, otherwise merged into a new client)
+            const document = documentFromParts(files as string[], !!forClientID);
+            // the master index has this user's latest peers (later parts are deltas, which have none)
+            for (const peer of masterIndex.peers ?? []) document.addPeer(peer);
+            return document;
+        }
     }
 
     /**

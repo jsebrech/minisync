@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it, beforeEach, mock } from "node:test";
 import { typeOf } from "../support/test-utils.ts";
 import * as minisync from "../../src/minisync.ts";
+import type { Document } from "../../src/document.ts";
 import { RemoteSync } from "../../src/storage/remote.ts";
 import { type MemoryFolder, MemoryStore } from "../../src/storage/stores/memorystore.ts";
 import type { FileData, RemoteFileHandle } from "../../src/storage/types.ts";
@@ -208,6 +209,66 @@ describe("storage - remote sync", () => {
 
         const client2 = await sync.createFromRemote(client1.getID());
         assert.deepEqual(client2.getData(), client1.getData());
+    });
+
+    describe("restoring from a chain with a missing part", () => {
+        let files: MemoryFolder;
+        /** a client with a chain of 3 parts (each save starts a new part) */
+        const chainOf3 = async () => {
+            const client = minisync.create({foo: ["A"]});
+            await sync.saveRemote(client);
+            for (const value of ["B", "C"]) {
+                client.get("/foo").push(value);
+                await sync.saveRemote(client, { partSizeLimit: 1 });
+            }
+            return client;
+        };
+        const folderOf = (client: Document) =>
+            (files.documents as MemoryFolder)["document-" + client.getID()] as MemoryFolder;
+        const partsOf = (client: Document) => folderOf(client)["client-" + client.getClientID()] as MemoryFolder;
+
+        beforeEach(() => {
+            files = {};
+            store = new MemoryStore(files);
+            sync = new RemoteSync(store);
+        });
+
+        it("refuses to restore with a gap", async () => {
+            const client1 = await chainOf3();
+            delete partsOf(client1)["part-00000001.json"];
+            await assert.rejects(sync.createFromRemote(client1.getID()));
+            await assert.rejects(sync.createFromRemote(client1.getID(), client1.getClientID()));
+        });
+
+        it("retries with the latest client when the part goes missing while restoring", async () => {
+            const client1 = await chainOf3();
+            // client2 has everything, and saved a chain of its own
+            const client2 = await sync.createFromRemote(client1.getID());
+            await sync.saveRemote(client2);
+            // the master index points to client1 again
+            client1.get("/foo").push("D");
+            await sync.saveRemote(client1);
+            client2.applyChanges(client1.getChangesForClient(client2.getClientID()));
+            await sync.saveRemote(client2);
+            const master = await sync.getMasterIndex(client1.getID());
+            master.latestUpdate = { ...master.latestUpdate!, clientID: client1.getClientID() };
+            folderOf(client1)["master-index.json"] = JSON.stringify(master);
+            // client1 is deleted while it is being read: the master index points to client2, and its parts are gone
+            const getFile = store.getFile.bind(store);
+            let deleted = false;
+            mock.method(store, "getFile", async (handle: FileData) => {
+                if (!deleted && handle.fileName === "part-00000001.json") {
+                    deleted = true;
+                    const after = { ...master, latestUpdate: { ...master.latestUpdate!, clientID: client2.getClientID() } };
+                    delete after.clients[client1.getClientID()];
+                    folderOf(client1)["master-index.json"] = JSON.stringify(after);
+                    delete folderOf(client1)["client-" + client1.getClientID()];
+                }
+                return getFile(handle);
+            });
+            const restored = await sync.createFromRemote(client1.getID());
+            assert.deepEqual(restored.getData(), { foo: ["A", "B", "C", "D"] });
+        });
     });
 
     it("keeps the peers when restoring from a documentID and a store", async () => {
