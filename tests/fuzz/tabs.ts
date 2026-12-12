@@ -50,8 +50,8 @@ const lcg = (n: number) => ((Math.imul(n, 1103515245) + 12345) & 0x7fffffff);
 
 /**
  * A transport that feeds a Document's stream to a Mirror directly, at once and in order (no network). It counts its
- * connects: an observer connects once, and once more per restart of the authority it follows (retarget); any other
- * connect means its chain broke.
+ * connects: an observer connects once, and once more per Document it follows after that (retarget: a restart of the
+ * authority, a client that replaced B); any other connect means its chain broke.
  */
 class DirectTransport implements Transport {
     readonly messages: ReadableStream<StreamMessage>;
@@ -74,7 +74,10 @@ class DirectTransport implements Transport {
         void this.forward(this.doc.stream({ signal: connection.signal }), connection);
     }
 
-    /** follow another Document (the authority's, after it restarted): a new stream, which starts with a snapshot */
+    /**
+     * follow another Document (the authority's after it restarted, or a client that replaced B): a new stream, which
+     * starts with a snapshot
+     */
     retarget(doc: Document): void {
         this.doc = doc;
         this.connect();
@@ -110,7 +113,11 @@ interface Observer {
     transport: DirectTransport;
     mirror: Mirror;
     refreshes: RefreshDetail[];
-    /** the authority restarts it followed, and those that lost changes (each one refresh, the others none) */
+    /**
+     * the Documents it followed after the first (the authority's restarts for A, the clients that replaced B), and
+     * how many of those followed lost changes (each one refresh, the others none): a restart that lost changes, or a
+     * new client whose snapshot isn't the observer's state at its version
+     */
     restarts: number;
     lossyRestarts: number;
 }
@@ -298,6 +305,26 @@ export class TabWorld {
         if (!lossless) observer.lossyRestarts++;
         observer.doc = this.authority.doc;
         observer.transport.retarget(this.authority.doc);
+    }
+
+    /**
+     * A peer was replaced by a new client, created from a snapshot (a join step: only B and C are replaced, A is the
+     * authority). B's observer follows the new Document, as A's follows a restart. Its mirror takes the new snapshot,
+     * which refreshes it, unless it has that state at that version already (the versions of the new Document count
+     * from 1 again)
+     */
+    rejoin(clients: Document[], client: number): void {
+        if (client === 0) throw new Error("the authority isn't replaced by a join");
+        if (client !== 1) return;
+        const observer = this.observers[1];
+        const doc = clients[1];
+        const { confirmed, confirmedVersion } = observer.mirror.state;
+        observer.restarts++;
+        if ((confirmedVersion !== doc.getDocVersion()) || (canonical(confirmed) !== canonical(doc.getData("", { ids: true })))) {
+            observer.lossyRestarts++;
+        }
+        observer.doc = doc;
+        observer.transport.retarget(doc);
     }
 
     /** A tab closes, without a word to the authority (which prunes it later), and a new tab opens in its slot */

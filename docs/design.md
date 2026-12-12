@@ -68,6 +68,12 @@ The first time Charlie sends changes to Alice, he will either send everything, i
 
 In the worst case scenario, when Charlie syncs to Alice for the first time and Alice does not know Charlie exists before this sync because Bob didn't tell her, Charlie will send Alice everything he has and Alice will have to perform conflict handling based on timestamps because she cannot ignore any subset of Charlie's versions. In this case (and only in this case) older data may overwrite newer data if Alice or Charlie have an inaccurate clock.
 
+### Joining from a snapshot
+
+A document created from a full changes object (`minisync.create(changes)`) has merged everything in it, at its own first versions. It assumes that only the sender has its current version, along with the clients the sender knew had all of the snapshot (their `lastAcknowledged` in it is its `fromVersion`). Every other client may be behind, so its first direct sync gets a full snapshot, not a delta: assuming more would skip what it never received.
+
+Nothing is pruned, so a full snapshot is safe to merge into any copy, tombstones included. Its `clientStates` tell readers they have every client's state up to what the sender had: after a rejoin, they skip the old id's files.
+
 ### Interchange Format
 
 Minisync encodes the changes to send between parties as a JSON structure.
@@ -220,7 +226,7 @@ Strategy 3: publish the document to two stores as different clients
 
 A Document restored with `minisync.restore` resumes as the client that saved it, at the version of the save. Whatever it did after that save is gone, and its version counts up again through numbers it already used, now with other content.
 
-- **Peers:** if a peer had already received one of those lost versions, or had sent changes that the lost state merged and acknowledged, the peers' bookkeeping (`lastReceived`, `lastAcknowledged`) is ahead of the restored Document. The peer then skips the new content under the reused versions, and never sends again what the restored Document lost. The two don't converge. **Rule: save after every exchange with a peer** (after `applyChanges`, and before sending what `getChanges` gave), so a restart only loses what no peer has seen. The fuzzer's authority follows this rule.
+- **Peers:** if a peer had already received one of those lost versions, or had sent changes that the lost state merged and acknowledged, the peers' bookkeeping (`lastReceived`, `lastAcknowledged`) is ahead of the restored Document. The peer then skips the new content under the reused versions, and never sends again what the restored Document lost. The two don't converge. **Rule: save after every exchange with a peer** (after `applyChanges`, and before sending what `getChanges` gave, including a full snapshot handed to a new client), so a restart only loses what no peer has seen. The fuzzer's authority follows this rule.
 - **Mirrors:** a mirror can't tell a reused version by its number, so on a snapshot of the version it has, it also compares the data. Only a snapshot with the same version and the same data means nothing changed.
 
 Streams and mirrors

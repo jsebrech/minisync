@@ -661,24 +661,31 @@ describe("Mirror", () => {
         });
 
         it("isn't stuck when a change drops a batch whose send failed, and the snapshot is newer", async () => {
-            const { network, authority, tabs: [tab] } = await setup();
-            // the reconnect is slow, so a change comes in before the snapshot
-            network.delay = ({ client, kind }) => ((client === "tab-0") && (kind === "connect")) ? 4 : undefined;
-            tab.mirror.applyPatch([{ op: "replace", path: "/rows/0/text", value: "A!" }]);
-            assert.ok(network.lose("tab-0", "send"));
-            tab.mirror.applyPatch([{ op: "replace", path: "/rows/1/text", value: "B!" }]);
-            authority.doc.applyPatch([{ op: "remove", path: "/rows/1" }]);
-            while (!tab.refreshes.length) await network.settle({ steps: 1 });
-            assert.deepEqual(tab.refreshes, [{ reason: "conflict", dropped: 2 }]);
-            // a change the tab only sees in the snapshot
-            network.delay = ({ client, kind }) => ((client === "tab-0") && (kind === "message")) ? 10 : undefined;
-            authority.doc.applyPatch([add("C")]);
-            await network.settle();
-            network.delay = () => undefined;
-            tab.mirror.applyPatch([add("D")]);
-            await network.settle();
-            assert.deepEqual(texts(authority.doc), ["A", "C", "D"]);
-            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
+            // a transport may still deliver what the old connection had on its way after connect() (the reference
+            // transport throws it away), so a change can come in before the snapshot
+            const fake = fakeTransport();
+            const mirror = createMirror({ transport: fake.transport, source: "me" });
+            const refreshes: RefreshDetail[] = [];
+            mirror.addEventListener("refresh", (e) => refreshes.push((e as CustomEvent<RefreshDetail>).detail));
+            fake.push(snapshotOf("v1"));
+            await mirror.ready;
+            mirror.applyPatch([{ op: "replace", path: "/rows/0/text", value: "A!" }]);
+            mirror.applyPatch([add("B")]);
+            fake.fail();
+            await tick();
+            assert.equal(fake.connects, 2);
+            // the old connection's change: no pending batch applies anymore
+            fake.push(changeOf("v1", "v2", { ops: [{ op: "remove", path: "/rows/0" }] }));
+            await tick();
+            assert.deepEqual(refreshes, [{ reason: "conflict", dropped: 2 }]);
+            // then the snapshot, newer than the change
+            fake.push(snapshotOf("v3", { _s: { id: "doc" }, rows: [{ _s: { id: "r2" }, text: "C" }] }));
+            await tick();
+            mirror.applyPatch([add("D")]);
+            await tick();
+            assert.equal(fake.sends.length, 2);
+            assert.deepEqual(fake.sends[1].ops, [add("D")]);
+            assert.deepEqual((mirror.getData() as { rows: { text: string }[] }).rows.map((r) => r.text), ["C", "D"]);
         });
 
         it("resends a failed batch on a snapshot of its base version, also when the mirror had moved past it", async () => {

@@ -1,6 +1,7 @@
 /**
  * The peer actions of the fuzzer: random edits on a client's Document (through its Syncables and its proxy, including
- * moves), and synchronizing one client to another with getChanges/applyChanges.
+ * moves), synchronizing one client to another with getChanges/applyChanges, and replacing a client by a new one created
+ * from a full snapshot (a client that rejoins, or a new device that joins).
  *
  * The library isn't imported here: the fuzzer patches Date before loading it, so everything this module needs from
  * the run (the random generator, the clock, the options, and the test for an array) is passed to peerActions.
@@ -10,8 +11,8 @@ import type { AnyValue } from "../../src/types.ts";
 import type { TabWorld } from "./tabs.ts";
 
 /**
- * A step in a run: an edit on one client, a synchronization from one client to another, or (with --tabs) a tab step
- * or a network step (tabs.ts), which are given the run's tabs
+ * A step in a run: an edit on one client, a synchronization from one client to another, a client that joins anew
+ * from a snapshot, or (with --tabs) a tab step or a network step (tabs.ts), which are given the run's tabs
  */
 export interface Step {
     description: string;
@@ -19,6 +20,8 @@ export interface Step {
     layer?: "network" | "tab";
     /** for a synchronization: the clients it goes from and to */
     sync?: { from: number; to: number };
+    /** for a join: the client that was replaced by a new one, and the client whose snapshot it joined from */
+    join?: { client: number; from: number };
     /** smaller versions of the step (a tab step without one of its actions), which the minimizer tries */
     variants?: () => Step[];
     run: (clients: Document[], tabs: TabWorld|null) => void | Promise<void>;
@@ -34,6 +37,8 @@ export interface PeerContext {
     moves: number;
     /** Whether a value is a SyncableArray (of the library the fuzzer loaded) */
     isArray: (value: AnyValue) => boolean;
+    /** Create a Document from a full changes object, as a new client with this id (minisync.create) */
+    create: (changes: object, clientID: string) => Document;
 }
 
 /** The peer actions of a run */
@@ -42,6 +47,11 @@ export interface PeerActions {
     randomEdit: (clients: Document[], client: number) => Step;
     /** A synchronization from one client to another */
     syncStep: (from: number, to: number) => Step;
+    /**
+     * Replace a client by a new one with another id, created from a client's full snapshot: from its own, it rejoins
+     * (and loses nothing), from another's, it is a new device (and the replaced client's unsynced edits are lost)
+     */
+    joinStep: (client: number, from: number, clientID: string) => Step;
 }
 
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
@@ -72,6 +82,18 @@ export function peerActions(fuzz: PeerContext): PeerActions {
                     throw new Error(`delta from c${from} to c${to} has values that a full snapshot doesn't have`);
                 }
                 clients[to].applyChanges(json(changes));
+            }
+        };
+    }
+
+    function joinStep(client: number, from: number, clientID: string): Step {
+        return {
+            description: (client === from) ? `c${client} rejoins as ${clientID}`
+                : `c${client} is replaced by ${clientID}, joining from c${from}`,
+            join: { client, from },
+            run: (clients) => {
+                tick(client);
+                clients[client] = fuzz.create(json(clients[from].getChanges()), clientID);
             }
         };
     }
@@ -254,5 +276,5 @@ export function peerActions(fuzz: PeerContext): PeerActions {
         }
     }
 
-    return { randomEdit, syncStep };
+    return { randomEdit, syncStep, joinStep };
 }

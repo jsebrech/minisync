@@ -1,15 +1,21 @@
 /**
- * Randomized convergence test: three clients make random edits and exchange changes,
- * then synchronize without further edits until all of them should have the same data.
+ * Randomized convergence test: three clients make random edits and exchange changes, and now and then one of them
+ * is replaced by a new client joining from a snapshot, then they synchronize without further edits until all of them
+ * should have the same data.
  *
  * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
- *                         [--skew 90] [--tabs 0|2] [--run N] [--print]
+ *                         [--joins 0.03] [--skew 90] [--tabs 0|2] [--run N] [--print]
  *
  * --mode serial      every edit is synchronized to all clients before the next edit
  * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
  * --clock tick       every step happens a second later (timestamps have a resolution of one second)
  * --clock same       everything happens in the same second
  * --moves            the share of edits that move an object or array (to another place, or in the same array or object)
+ * --joins            the chance per peer step (in serial mode: per round of an edit and its syncs) that a client is
+ *                    replaced by a new client, created from a full snapshot of its own (it rejoins) or of another
+ *                    client (a new device joins, and the unsynced edits of the replaced client are lost). With tabs,
+ *                    A (the authority) isn't replaced. Drawn from its own generator: --joins 0 replays the seeds of
+ *                    before the joins
  * --skew             the most seconds the clock of a client is ahead or behind (0: all clocks are the same).
  *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
  * --tabs 2           (the default) c0 is an authority with two mirrored tabs, and A and B have observers (tabs.ts).
@@ -53,6 +59,7 @@ const { values: args } = parseArgs({
         mode: { type: "string", default: "concurrent" },
         clock: { type: "string", default: "tick" },
         moves: { type: "string", default: "0.2" },
+        joins: { type: "string", default: "0.03" },
         skew: { type: "string", default: "90" },
         tabs: { type: "string", default: "2" },
         run: { type: "string" },
@@ -126,6 +133,9 @@ const random = () => ((seed = lcg(seed)) / 2147483648);
 // the tab steps draw from their own generator, so they don't shift the draws of the peer steps
 let tabSeed = 0;
 const tabRandom = () => ((tabSeed = lcg(tabSeed)) / 2147483648);
+// and so do the joins: without joins (--joins 0) a run is the same as before they existed
+let joinSeed = 0;
+const joinRandom = () => ((joinSeed = lcg(joinSeed)) / 2147483648);
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 // stringify with sorted keys, so key order doesn't count as a difference
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
@@ -133,20 +143,30 @@ const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x
 /**
  * Run a step, then let its async work run: the Documents' flush (a microtask), and what it enqueues on streams.
  * With tabs, what goes over the network waits for a network step, and the authority saves after every peer exchange
- * of A (so a restart only loses what no peer has seen: see "Restarting from a save" in docs/design.md).
+ * of A, a client joining from A's snapshot included (so a restart only loses what no peer has seen: see "Restarting
+ * from a save" in docs/design.md), and B's
+ * observer follows a client that replaced B.
  */
 const runStep = async (step: Step, clients: Document[], tabs: TabWorld|null) => {
     await step.run(clients, tabs);
-    if (tabs && step.sync && ((step.sync.from === 0) || (step.sync.to === 0))) tabs.save();
+    if (tabs && step.join) tabs.rejoin(clients, step.join.client);
+    // A's full changes given to a joining client are an exchange with a peer too
+    if (tabs && ((step.sync && ((step.sync.from === 0) || (step.sync.to === 0))) || (step.join?.from === 0))) tabs.save();
     await new Promise<void>((resolve) => setImmediate(resolve));
 };
 
-const { randomEdit, syncStep } = peerActions({
+const { randomEdit, syncStep, joinStep } = peerActions({
     random,
     tick,
     moves: Number(args.moves),
     isArray: (value) => value instanceof SyncableArray,
+    create: (changes, clientID) => {
+        const client = minisync.create(changes);
+        setClientID(client, clientID);
+        return client;
+    },
 });
+const joins = Number(args.joins);
 const { tabStep, networkStep } = tabActions({ random: tabRandom, tick, isArray: (value) => value instanceof SyncableArray });
 
 /** The tabs and observers of a run, on its clients (null without --tabs), once they have their first snapshot */
@@ -185,6 +205,7 @@ function createClients(): Document[] {
 async function generateRun(steps: number): Promise<Step[]> {
     idSeed = runSeed;
     tabSeed = lcg(runSeed ^ 0x7ab5);
+    joinSeed = lcg(runSeed ^ 0x101e);
     const clients = createClients();
     const tabs = await createTabs(clients);
     const result: Step[] = [];
@@ -201,8 +222,18 @@ async function generateRun(steps: number): Promise<Step[]> {
         if (tabs && (tabRandom() < 0.5)) await add(tabStep());
         await maybeNetwork();
     };
+    // now and then a client is replaced by a new one, joining from a snapshot (with tabs, not A). Its id is new, and
+    // fixed by the step's place in the run, so a replay (also a minimized one) resolves conflicts the same way
+    const maybeJoin = async () => {
+        if ((joins <= 0) || (joinRandom() >= joins)) return;
+        const client = tabs ? 1 + Math.floor(joinRandom() * 2) : Math.floor(joinRandom() * 3);
+        const from = Math.floor(joinRandom() * 3);
+        await add(joinStep(client, from, `c${client}j${result.length}`));
+        await maybeNetwork();
+    };
     try {
         for (let i = 0; i < steps; i++) {
+            await maybeJoin();
             if (args.mode === "serial") {
                 const client = Math.floor(random() * 3);
                 await add(randomEdit(clients, client));
@@ -281,15 +312,17 @@ async function diverges(steps: Step[]): Promise<string[] | null> {
         tabs = await createTabs(clients);
         // streams that aren't read: only their published tree is checked. With tabs, A and B are streamed by their
         // observers (and A by the tabs), and C keeps none
+        // (a client that joins gets a stream too, and B's observer follows it)
         const streams = new AbortController();
         if (!tabs) for (const client of clients) client.stream({ signal: streams.signal });
-        const streamed = tabs ? clients.slice(0, 2) : clients;
+        const streamed = () => tabs ? clients.slice(0, 2) : clients;
         const seen = new Set<string>();
         tabs?.check(clients);
         for (const step of steps) {
             await runStep(step, clients, tabs);
+            if (!tabs && step.join) clients[step.join.client].stream({ signal: streams.signal });
             for (const client of clients) checkIndex(client, seen);
-            for (const client of streamed) checkPublished(client);
+            for (const client of streamed()) checkPublished(client);
             tabs?.check(clients);
         }
         // the network delivers everything, then the peers sync (and the network delivers what each sync sends)
@@ -305,7 +338,7 @@ async function diverges(steps: Step[]): Promise<string[] | null> {
                 }
             }
         }
-        for (const client of streamed) checkPublished(client);
+        for (const client of streamed()) checkPublished(client);
         tabs?.checkEnd(clients);
         streams.abort();
         const data = clients.map((client) => canonical(client.getData()));
@@ -430,7 +463,7 @@ for (let run = first; run < first + runs; run++) {
         }
     }
 }
-console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}, skew up to ${args.skew}s` +
+console.log(`${runs} runs (${args.mode} edits, clock ${args.clock}, skew up to ${args.skew}s, joins ${joins}` +
     `${withTabs ? ", 2 tabs" : ""}): ${diverged} diverged, ${crashed} crashed`);
 if (withTabs) {
     const reasons = Object.entries(tabStats.refreshes).map(([reason, count]) => `${reason} ${count}`).join(", ");

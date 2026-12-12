@@ -173,6 +173,39 @@ describe("memory transport", () => {
             assert.equal(tab1.changes().length, 1);
         });
 
+        it("connect() throws away what the current connection still has on its way", async () => {
+            const { network, authority, transports: [transport], tabs: [tab] } = setup();
+            transport.connect();
+            await network.settle();
+            // the change arrives before the connect request reaches the authority
+            network.delay = (item) => ({ message: 2, connect: 5 } as Record<string, number>)[item.kind];
+            authority.doc.getProxy().rows.push({ text: "a" });
+            await tick(); // the change is on its way
+            transport.connect();
+            network.delay = () => undefined;
+            await network.settle();
+            assert.deepEqual(tab.messages.map((m) => m.type), ["snapshot", "snapshot"]);
+            assert.deepEqual(replay(tab.messages), authority.doc.getData("", { ids: true }));
+        });
+
+        it("after connect(), delivers only the connection it asked for, not one asked for before that opens later", async () => {
+            // (a mirror that calls connect() after a send failed takes the next snapshot as taken after that send)
+            const { network, authority, transports: [transport], tabs: [tab] } = setup();
+            transport.connect();
+            await network.settle();
+            const delays = [0, 5];
+            network.delay = (item) => (item.kind === "connect" ? delays.shift() : undefined);
+            transport.connect();
+            transport.connect();
+            network.step(); // the first connect opens a stream: its snapshot is on its way
+            await tick();
+            authority.doc.getProxy().rows.push({ text: "a" });
+            network.delay = () => undefined;
+            await network.settle();
+            assert.deepEqual(tab.messages.map((m) => m.type), ["snapshot", "snapshot"]);
+            assert.deepEqual((tab.snapshots()[1].data as { rows: { text: string }[] }).rows.map((r) => r.text), ["a"]);
+        });
+
         it("drops a connection: in-flight messages and sends are lost, and it reconnects to a snapshot", async () => {
             const { network, authority, transports: [transport], tabs: [tab] } = setup({ maxDelay: 3 });
             transport.connect();

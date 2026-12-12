@@ -207,6 +207,8 @@ export class MemoryTransport implements Transport {
     private controller!: ReadableStreamDefaultController<StreamMessage>;
     // the authority's stream of the current connection
     private reader: ReadableStreamDefaultReader<StreamMessage>|null = null;
+    // the connect requests made: only the connection of the last one is delivered
+    private requests = 0;
     private closed = false;
 
     constructor(authority: MemoryAuthority, network: MemoryNetwork, clientId: string) {
@@ -221,9 +223,17 @@ export class MemoryTransport implements Transport {
         authority.onReconnect(clientId, () => network.carry(clientId, "reconnect", () => this.connect()));
     }
 
+    /**
+     * Ask for a new connection. What the current connection still has on its way is thrown away at once, and so is a
+     * connection asked for before this one that opens later, as when a page closes its old port or socket: after
+     * connect(), the next snapshot is of a connection opened after the request arrived (and so after every send made
+     * before it), which a mirror relies on to decide the fate of a failed send
+     */
     connect(): void {
         if (this.closed) return;
-        this.network.carry(this.clientId, "connect", () => this.open());
+        const request = ++this.requests;
+        this.reader = null;
+        this.network.carry(this.clientId, "connect", () => this.open(request));
     }
 
     send(batch: PatchBatch): Promise<void> {
@@ -264,9 +274,12 @@ export class MemoryTransport implements Transport {
         this.reader = null;
     }
 
-    /** the connect request arrived: a new connection, which ends the previous one */
-    private open(): void {
-        if (this.closed) return;
+    /**
+     * the connect request arrived: a new connection, which ends the previous one. A request that a later one replaced
+     * opens nothing: that one will (the authority ends the previous stream then)
+     */
+    private open(request: number): void {
+        if (this.closed || (request !== this.requests)) return;
         this.hangUp();
         const reader = this.reader = this.authority.connect(this.clientId).getReader();
         void this.forward(reader);

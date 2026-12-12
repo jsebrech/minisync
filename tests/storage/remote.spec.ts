@@ -353,6 +353,112 @@ describe("storage - remote sync", () => {
     });
 
 
+    describe("rejoining (a client goes on as a new client, from a full snapshot of its document)", () => {
+
+        let peerSync: RemoteSync;
+
+        beforeEach(() => {
+            store = new TestStore();
+            sync = new RemoteSync(store);
+            peerSync = new RemoteSync(new TestStore());
+        });
+
+        /** the recipe of the readme: a new client from a full snapshot, saved locally (not here), then remotely */
+        const rejoin = async (document: Document) => {
+            const next = minisync.create(document.getChanges());
+            await sync.saveRemote(next);
+            return next;
+        };
+
+        /** the client folders of the store that an operation reads */
+        const foldersRead = async (operation: () => Promise<unknown>) => {
+            const getFile = mock.method(store, "getFile");
+            const downloadUrl = mock.method(store, "downloadUrl");
+            try {
+                await operation();
+                return [
+                    ...getFile.mock.calls.map((call) => call.arguments[0].path.join("/")),
+                    ...downloadUrl.mock.calls.map((call) => call.arguments[0]),
+                ].filter((path) => path.includes("client-"));
+            } finally {
+                getFile.mock.restore();
+                downloadUrl.mock.restore();
+            }
+        };
+
+        it("lets readers that are up to date or behind, and a peer, converge, and readers skip the old id", async () => {
+            const old = minisync.create({ rows: ["A"] });
+            const published = await sync.saveRemote(old);
+            const upToDate = await sync.createFromRemote(old.getID());
+            await sync.saveRemote(upToDate);
+            const behind = await sync.createFromRemote(old.getID());
+            await sync.saveRemote(behind);
+            const peer = await peerSync.createFromUrl(published!.masterIndexUrl!);
+            const peerIndex = await peerSync.saveRemote(peer);
+            // the old id knows the peer: the full snapshot of the rejoin carries it over
+            old.addPeer({ url: peerIndex!.masterIndexUrl!, latestUpdate: null, label: "Peer" });
+            // the old id saves more parts, which the up-to-date reader and the peer read, and the one behind doesn't
+            for (const row of ["B", "C"]) {
+                old.get("/rows").push(row);
+                await sync.saveRemote(old, { partSizeLimit: 1 });
+            }
+            await sync.mergeFromRemoteClients(upToDate);
+            await peerSync.mergeFromRemotePeers(peer);
+            // edits that the old id never sees
+            behind.set("/behind", 1);
+            await sync.saveRemote(behind);
+            peer.set("/peer", 1);
+            await peerSync.saveRemote(peer);
+
+            const next = await rejoin(old);
+            assert.notEqual(next.getClientID(), old.getClientID());
+            next.get("/rows").push("D");
+            await sync.saveRemote(next);
+
+            // the up-to-date reader has all of the old id, and doesn't read it
+            const oldFolder = "client-" + old.getClientID();
+            assert.ok(!(await foldersRead(() => sync.mergeFromRemoteClients(upToDate))).some((f) => f.includes(oldFolder)));
+            // the new id merges the others, then they merge the new id
+            await sync.mergeFromRemoteClients(next);
+            await sync.mergeFromRemotePeers(next);
+            await sync.saveRemote(next);
+            await sync.mergeFromRemoteClients(behind);
+            await peerSync.mergeFromRemotePeers(peer);
+            const expected = { rows: ["A", "B", "C", "D"], behind: 1, peer: 1 };
+            assert.deepEqual(next.getData(), expected);
+            assert.deepEqual(behind.getData(), expected);
+            assert.deepEqual(peer.getData(), expected);
+
+            // the new id goes on, and once they merged its snapshot no reader reads the old id
+            next.get("/rows").push("E");
+            await sync.saveRemote(next);
+            for (const reader of [upToDate, behind]) {
+                const read = await foldersRead(() => sync.mergeFromRemoteClients(reader));
+                assert.ok(read.some((f) => f.includes("client-" + next.getClientID())));
+                assert.ok(!read.some((f) => f.includes(oldFolder)));
+                assert.deepEqual(reader.get("/rows").getData(), ["A", "B", "C", "D", "E"]);
+            }
+            // and the peer follows the new id
+            await peerSync.mergeFromRemotePeers(peer);
+            assert.deepEqual(peer.get("/rows").getData(), ["A", "B", "C", "D", "E"]);
+        });
+
+        it("restores from the new chain only", async () => {
+            const old = minisync.create({ rows: ["A"] });
+            await sync.saveRemote(old);
+            for (const row of ["B", "C"]) {
+                old.get("/rows").push(row);
+                await sync.saveRemote(old, { partSizeLimit: 1 });
+            }
+            const next = await rejoin(old);
+            const restored = { document: null as Document|null };
+            const read = await foldersRead(async () => { restored.document = await sync.createFromRemote(old.getID()); });
+            assert.deepEqual(restored.document!.getData(), { rows: ["A", "B", "C"] });
+            assert.ok(read.length > 0);
+            assert.ok(read.every((f) => f.includes("client-" + next.getClientID())));
+        });
+    });
+
     describe("conditional writes of the master index", () => {
 
         let pausing: PausingStore;

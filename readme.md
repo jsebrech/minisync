@@ -244,6 +244,32 @@ await bobsRemote.mergeFromRemotePeers(theirs);
 - **Other stores.** `new RemoteSync(store, allStores)` downloads other users' links through `allStores` (by default only `store`). A store of your own implements `Store` (`putFile`, `getFile`), or for `RemoteSync` the `RemoteStore` interface, which adds published links (`src/storage/types.ts`). `MemoryStore` is one in memory, for tests: its links are `data:` URLs, so they are a copy of the file at the time it was saved.
 - **Conditional writes in other stores.** A remote store should support `revision` and `ifRevision` (`PutFileOptions`), so that devices saving at the same time don't overwrite each other's entries in the store. A store whose backend can't do this ignores them, and works without that protection.
 
+### History compaction by rejoining
+
+A client's files in a remote store only grow: every save adds to its chain of parts by adding more changes. Existing devices only download new or updated parts, but a new device needs to download and replay all parts which can be time- and resource-consuming. To compact the history of changes, a client can **rejoin**: join the document as a new client, from a full snapshot of the document. This then becomes the chain that new clients will download for their initial load.
+
+```js
+let index = await remote.saveRemote(doc);
+if (index && isLong(index)) {
+    doc = minisync.create(doc.getChanges());   // synchronous: no edit can land on the old document in between
+    await local.saveLocal(doc);                // locally first
+    index = await remote.saveRemote(doc);      // the new chain starts with a full snapshot
+}
+
+// a reasonable trigger: the changes after the first part add up to 4 times the first part, and to a part's size
+const isLong = ({ parts: [first, ...rest] }, partSizeLimit = 1024 * 1024) => {
+    const changes = rest.reduce((sum, part) => sum + part.size, 0);
+    return (changes >= partSizeLimit) && (changes > 4 * first.size);
+};
+```
+
+- **Nothing is lost.** The snapshot holds everything the old client ever wrote, removals included, and says so: every reader then skips the old client's files, peers follow the new client, and `createFromRemote` reads only the new chain. A reader that was behind gets what it missed from the snapshot, and its own edits merge in as usual.
+- **`getClientID()` changes.** Don't keep it across a rejoin.
+- **Swap the Document everywhere.** Open streams and selections again on the new one. A Mirror follows it as after a restart of its authority (`docs/mirror-server.md`): its tabs send their unconfirmed edits again.
+- **Save locally before remotely.** After a crash in between, the app comes back as the old client, which goes on as before; the new chain is left as a valid copy that nobody needs.
+- **The old client's files** are read by nobody after that. They can stay.
+- **The trigger is up to the app.** With the one above, a new device downloads at most about 5 snapshots' worth, and every other client one snapshot per rejoin. A document smaller than `partSizeLimit` keeps a single part, rewritten at each save, and never needs to rejoin. Each rejoin leaves the old client's state (about 60 bytes) in the document.
+
 > **Saving is up to the app.** Save after every exchange with a peer (after `applyChanges`, and before sending what `getChanges` gave): a document restored from an older save reuses version numbers its peers have already seen, and they won't converge (see `docs/design.md`).
 
 Contributing
