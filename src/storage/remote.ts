@@ -1,7 +1,10 @@
 import { Document } from "../document.ts";
 import { defaultLogger, type Logger } from "../logging.ts";
-import { type ChangesObject, type ClientID, ObjectDataType, type ObjectID } from "../types.ts";
+import {
+    type ChangesObject, type ClientID, type LatestUpdate, ObjectDataType, type ObjectID, type Peer
+} from "../types.ts";
 import { dateToString } from "../time-utils.ts";
+import { ConflictError } from "./errors.ts";
 import type {
     ClientIndex, FileData, FileHandle, MasterIndex, ProgressFunction,
     RemoteClientIndex, RemoteStore
@@ -9,6 +12,18 @@ import type {
 
 // 1 MB
 const DEFAULT_PART_SIZE_LIMIT = 1024 * 1024;
+// how many times the master index is written before a save gives up on conflicts with other saves
+const MASTER_INDEX_ATTEMPTS = 3;
+// the random wait before a retry is up to this many ms, doubling with each attempt: about one round trip to an online
+// store, so that saves that conflicted (three devices or more) spread out over the time between reading and writing
+const RETRY_DELAY = 250;
+
+/**
+ * Per document and store, the revision of the client index last written for that document, to detect another
+ * document saving under the same client id (only when the store returns revisions). Kept per document rather than
+ * per RemoteSync, so that several RemoteSyncs saving the same document don't look like two writers.
+ */
+const clientIndexRevisions = new WeakMap<Document, WeakMap<RemoteStore, string>>();
 
 /**
  * Syncing documents to remote stores
@@ -48,12 +63,28 @@ export class RemoteSync {
     ): Promise<RemoteClientIndex|null> {
         // what have we stored before?
         this.logger.debug(`saveRemote - saving document ${document.getID()}...`);
-        let clientIndex = await this.getClientIndex(document.getID(), document.getClientID());
+        const clientIndexHandle = {
+            path: pathFor(document.getID(), document.getClientID()),
+            fileName: "client-index.json"
+        };
+        const clientIndexFile = await this.store.getFile(clientIndexHandle);
+        let clientIndex = parseJsonAs<ClientIndex>(clientIndexFile, ObjectDataType.ClientIndex);
+        // the client index has only one writer: this document. When someone else wrote it since this document did,
+        // another document saves under the same client id, and saving would overwrite its parts.
+        // (a missing client index is no other writer: its files were deleted, and this save starts them again)
+        const revisions = clientIndexRevisions.get(document) ?? new WeakMap<RemoteStore, string>();
+        clientIndexRevisions.set(document, revisions);
+        const lastWritten = clientIndexFile ? revisions.get(this.store) : undefined;
+        if (lastWritten !== undefined && clientIndexFile?.revision !== undefined && clientIndexFile.revision !== lastWritten) {
+            throw twoWritersError(document);
+        }
+        // written only if still at the revision read (or missing, for a new client), when the store supports that
+        const ifRevision = lastWritten ?? (clientIndexFile ? clientIndexFile.revision : null);
         const onProgress = (p: number) => {
             this.logger.debug(`saveRemote - ${Math.round(p * 100)}% complete`);
             (options.onProgress || defaultProgress)(p);
         };
-        onProgress(0.2); // 1 of 5 calls made
+        onProgress(0.2); // 1 of 5 steps done
         // if we've never written to this store for this client, create a fresh client index
         if (!clientIndex) {
             clientIndex = newClientIndex(document.getClientID(), options.clientName);
@@ -85,6 +116,7 @@ export class RemoteSync {
         // write changes to the part file, if necessary (version is newer than part file)
         if (writeToPart.fromVersion && writeToPart.toVersion && document.getDocVersion() <= writeToPart.toVersion) {
             this.logger.debug(`saveRemote - no changes to write for document ${document.getID()}`);
+            onProgress(1);
             return null;
         }
         writeToPart.toVersion = document.getDocVersion();
@@ -95,22 +127,35 @@ export class RemoteSync {
             fileName: "part-" + String(writeToPart.id).padStart(8, "0") + ".json",
             contents: dataStr
         });
-        onProgress(0.4); // 2 of 5 calls
+        onProgress(0.4); // 2 of 5 steps done
         writeToPart.url = remotePartFile.url;
         // update the client index and master index
         clientIndex.latest = writeToPart.toVersion;
         clientIndex.updated = dateToString(new Date());
         if (options.clientName) clientIndex.clientName = options.clientName;
-        const clientIndexFile = await this.store.putFile({
-            path: pathFor(document.getID(), clientIndex.clientID),
-            fileName: "client-index.json",
-            contents: JSON.stringify(clientIndex)
-        });
-        onProgress(0.6); // 3 of 5 calls made
-        const masterIndexFile =
-            await this.updateMasterIndex(document, clientIndex, clientIndexFile.url, this.store);
+        let savedClientIndex;
+        try {
+            savedClientIndex = await this.store.putFile(
+                { ...clientIndexHandle, contents: JSON.stringify(clientIndex) }, { ifRevision });
+        } catch (e) {
+            // not retried: the other writer's history can't be merged with this one
+            if (e instanceof ConflictError) throw twoWritersError(document);
+            // the write may have happened with its reply lost: the next save takes the revision it reads
+            revisions.delete(this.store);
+            throw e;
+        }
+        if (savedClientIndex.revision !== undefined) {
+            revisions.set(this.store, savedClientIndex.revision);
+        } else {
+            revisions.delete(this.store);
+        }
+        onProgress(0.6); // 3 of 5 steps done
+        const masterIndexFile = await this.updateMasterIndex(
+            document, clientIndex, savedClientIndex.url, this.store,
+            () => onProgress(0.8)); // 4 of 5 steps done: the master index was read (retries don't count again)
+        onProgress(1);
         this.logger.debug(`saveRemote - saved changes for document ${document.getID()}`);
-        return { ...clientIndex, url: clientIndexFile.url, masterIndexUrl: masterIndexFile.url };
+        return { ...clientIndex, url: savedClientIndex.url, masterIndexUrl: masterIndexFile.url };
     }
 
     /**
@@ -374,38 +419,52 @@ export class RemoteSync {
         return stores.find((_, i) => canDownload[i]);
     }
 
+    /**
+     * Read the master index, merge this save into it, and write it only if nobody wrote it in between
+     * (when the store supports that). On a conflict with another save, start again, up to 3 attempts.
+     */
     private async updateMasterIndex(
-        document: Document, clientIndex: ClientIndex, clientIndexUrl: string, store: RemoteStore
+        document: Document, clientIndex: ClientIndex, clientIndexUrl: string, store: RemoteStore,
+        onFirstRead: () => void
     ): Promise<MasterIndex> {
-        // if we've never written to this store for this client, create a fresh master index
-        const masterIndex = await this.getMasterIndex(document.getID()) || newMasterIndex();
-        // update this client's info in the master index
-        masterIndex.clients[clientIndex.clientID] = {
-            url: clientIndexUrl,
-            lastReceived: clientIndex.latest,
-            label: clientIndex.clientName
-        };
-        masterIndex.latestUpdate = {
-            clientID: clientIndex.clientID,
-            updated: clientIndex.updated,
-            version: clientIndex.latest
-        };
-        masterIndex.peers = document.getPeers();
-        const savedFile = await store.putFile({
-            path: pathFor(document.getID()),
-            fileName: "master-index.json",
-            contents: JSON.stringify(masterIndex)
-        });
-        // if the file was published at a new url, save it again with that url embedded
-        if (masterIndex.url !== savedFile.url) {
-            masterIndex.url = savedFile.url;
-            await store.putFile({
-                path: pathFor(document.getID()),
-                fileName: "master-index.json",
-                contents: JSON.stringify(masterIndex)
-            });
+        const handle = { path: pathFor(document.getID()), fileName: "master-index.json" };
+        for (let attempt = 1; ; attempt++) {
+            const file = await store.getFile(handle);
+            if (attempt === 1) onFirstRead();
+            // if we've never written to this store for this client, create a fresh master index
+            const masterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex) || newMasterIndex();
+            // update this client's info in the master index (only this client writes its entry)
+            masterIndex.clients[clientIndex.clientID] = {
+                url: clientIndexUrl,
+                lastReceived: clientIndex.latest,
+                label: clientIndex.clientName
+            };
+            // the save that commits last is the latest
+            masterIndex.latestUpdate = {
+                clientID: clientIndex.clientID,
+                updated: clientIndex.updated,
+                version: clientIndex.latest
+            };
+            masterIndex.peers = mergePeers(document, masterIndex.peers ?? []);
+            try {
+                // null only for a missing file: one that exists without a revision is written unconditionally
+                const saved = await store.putFile(
+                    { ...handle, contents: JSON.stringify(masterIndex) },
+                    { ifRevision: file ? file.revision : null });
+                // if the file was published at a new url, save it again with that url embedded
+                if (masterIndex.url !== saved.url) {
+                    masterIndex.url = saved.url;
+                    await store.putFile(
+                        { ...handle, contents: JSON.stringify(masterIndex) },
+                        { ifRevision: saved.revision });
+                }
+                return masterIndex;
+            } catch (e) {
+                if (!(e instanceof ConflictError) || attempt >= MASTER_INDEX_ATTEMPTS) throw e;
+                this.logger.debug(`saveRemote - master index changed by another save, attempt ${attempt + 1}`);
+                await new Promise((resolve) => setTimeout(resolve, Math.random() * RETRY_DELAY * 2 ** (attempt - 1)));
+            }
         }
-        return masterIndex;
     }
 
     private errorAsNull(e: unknown): null {
@@ -462,6 +521,34 @@ function errorFor(handle: FileHandle|string, message: string): Error {
         ((typeof handle === "string") ? handle :
             [...handle.path, handle.fileName].filter((s) => s).join("/")) +
         (message ? ": " + message : ""));
+}
+
+/**
+ * The peers of the master index after a save: the union, by url, of the stored peers and the document's,
+ * keeping the newer latestUpdate of each. The document adds the stored peers it didn't know,
+ * so that its next full changes carry them.
+ */
+function mergePeers(document: Document, stored: Peer[]): Peer[] {
+    for (const peer of stored) {
+        if (!document.getPeers().some((known) => known.url === peer.url)) document.addPeer(peer);
+    }
+    return document.getPeers().map((peer) => {
+        const other = stored.find((p) => p.url === peer.url);
+        return other && isNewer(other.latestUpdate, peer.latestUpdate)
+            ? { url: other.url, latestUpdate: other.latestUpdate, label: other.label }
+            : peer;
+    });
+}
+
+function isNewer(a: LatestUpdate|null, b: LatestUpdate|null): boolean {
+    return !!a && (!b || a.updated > b.updated);
+}
+
+function twoWritersError(document: Document): ConflictError {
+    return new ConflictError(
+        `another document saved ${document.getID()} under the same client id ${document.getClientID()} ` +
+        "(two devices restored as the same client): its saves and this one overwrite each other. " +
+        "Restart one of them from the store as a new client, with createFromRemote(documentID).");
 }
 
 function newClientIndex(clientID: ClientID, clientName?: string): ClientIndex {

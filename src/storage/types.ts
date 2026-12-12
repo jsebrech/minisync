@@ -8,6 +8,11 @@ export interface FileHandle {
     path: string[];
     /** the filename inside the path that the file is stored as */
     fileName: string;
+    /**
+     * The store's revision of the file, set by `getFile` and `putFile` when the store can make a write conditional on
+     * it (see `PutFileOptions`). A store that can't compare revisions reliably leaves it out.
+     */
+    revision?: string;
 }
 /**
  * A descriptor for a published file in a remote store
@@ -24,6 +29,21 @@ export interface FileData extends FileHandle {
 }
 
 /**
+ * Options for writing a file.
+ *
+ * Conditions are best effort: a store enforces `ifRevision` when its backend can, and ignores it otherwise
+ * (and then also returns no revisions). A store must never report a conflict that didn't happen.
+ */
+export interface PutFileOptions {
+    /**
+     * Write only if the file is still at this revision (a string, from `getFile` or `putFile`),
+     * or only if the file doesn't exist (`null`). Left out, the file is written unconditionally.
+     * A failed condition throws a `ConflictError`, and writes nothing.
+     */
+    ifRevision?: string | null;
+}
+
+/**
  * All storage plugins must implement this API.
  *
  * It implements a basic async files and folders API
@@ -34,7 +54,7 @@ export interface FileData extends FileHandle {
  */
 export interface Store {
     /** Upload a file to a store (privately) */
-    putFile(file: FileData): Promise<FileHandle>;
+    putFile(file: FileData, options?: PutFileOptions): Promise<FileHandle>;
     /** Download a file from a store, returns null if no such file exists */
     getFile(file: FileHandle): Promise<FileData|null>;
 }
@@ -47,7 +67,7 @@ export interface Store {
  */
 export interface RemoteStore extends Store {
     /** Upload a file to a store and publish it */
-    putFile(file: FileData): Promise<RemoteFileHandle>;
+    putFile(file: FileData, options?: PutFileOptions): Promise<RemoteFileHandle>;
     /** Detects whether the given URL can be downloaded by this store */
     canDownloadUrl(url: string): Promise<boolean>;
     /** Downloads the given URL and returns the enclosed data */

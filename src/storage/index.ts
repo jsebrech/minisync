@@ -1,4 +1,5 @@
 export * from "./types.ts";
+export * from "./errors.ts";
 // syncing to device-local stores
 export * from "./local.ts";
 // syncing to remote stores

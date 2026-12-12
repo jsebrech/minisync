@@ -145,10 +145,12 @@ To upload changes, for every linked cloud storage account:
   1. Write the necessary parts files
   2. Write an updated client index file
   3. Fetch the master index file
-  4. Update master index with all necessary info, write it
+  4. Update master index with all necessary info (merging the peers), write it
 
-> A conflict can occur during writing of the master-index. When using a storage API that does not prevent this, 
-> the syncing will still work but may not be aware of some clients until those sync again.
+> Several devices can save at the same time. Where the store supports conditional writes, the master index is only
+> written if nobody wrote it since step 3, and otherwise the save starts again at step 3. On other stores the syncing
+> still works, but may not be aware of some clients until those save again. The client index is written the same way,
+> to detect two documents saving under the same client id, which would overwrite each other's parts.
 
 ### Storing (single user)
 

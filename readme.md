@@ -240,9 +240,11 @@ await bobsRemote.mergeFromRemotePeers(theirs);
 
 - **Peers.** `mergeFromRemotePeers` reads the peers from what was last saved, so after `doc.addPeer({ url, label, latestUpdate: null })` (to follow someone who shared their link with you), call `saveRemote` before merging.
 - **Saving after merging.** Call `saveRemote` after a merge too, so the others see what was merged.
+- **One writer per client id.** A document restored as an existing client (`createFromRemote(id, clientID)`) must not save on two devices at once: they overwrite each other's files. When `saveRemote` notices, it rejects with a `minisync.storage.ConflictError`; restart one of them with `createFromRemote(id)`, as a new client.
 - **Other stores.** `new RemoteSync(store, allStores)` downloads other users' links through `allStores` (by default only `store`). A store of your own implements `Store` (`putFile`, `getFile`), or for `RemoteSync` the `RemoteStore` interface, which adds published links (`src/storage/types.ts`). `MemoryStore` is one in memory, for tests: its links are `data:` URLs, so they are a copy of the file at the time it was saved.
+- **Conditional writes in other stores.** A remote store should support `revision` and `ifRevision` (`PutFileOptions`), so that devices saving at the same time don't overwrite each other's entries in the store. A store whose backend can't do this ignores them, and works without that protection.
 
-> Saving is up to the app. Save after every exchange with a peer (after `applyChanges`, and before sending what `getChanges` gave): a document restored from an older save reuses version numbers its peers have already seen, and they won't converge (see `docs/design.md`).
+> **Saving is up to the app.** Save after every exchange with a peer (after `applyChanges`, and before sending what `getChanges` gave): a document restored from an older save reuses version numbers its peers have already seen, and they won't converge (see `docs/design.md`).
 
 Contributing
 ------------

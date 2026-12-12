@@ -1,7 +1,9 @@
-import type { FileData, FileHandle, RemoteFileHandle, RemoteStore } from "../types.ts";
+import { ConflictError } from "../errors.ts";
+import type { FileData, FileHandle, PutFileOptions, RemoteFileHandle, RemoteStore } from "../types.ts";
 
 /** A downloaded file: in node the SDK returns a fileBinary, in the browser a fileBlob */
 interface DropboxFileResult {
+    rev?: string;
     fileBinary?: Uint8Array | string;
     fileBlob?: { text(): Promise<string> };
 }
@@ -17,7 +19,13 @@ interface DropboxListFolderResult {
  * Pass an instance of the SDK's `Dropbox` class (https://github.com/dropbox/dropbox-sdk-js).
  */
 export interface DropboxClient {
-    filesUpload(arg: { path: string, contents: string, mode: { ".tag": "overwrite" } }): Promise<unknown>;
+    filesUpload(arg: {
+        path: string,
+        contents: string,
+        mode: { ".tag": "overwrite" } | { ".tag": "add" } | { ".tag": "update", update: string },
+        autorename?: boolean,
+        strict_conflict?: boolean
+    }): Promise<{ result: { rev: string } }>;
     filesDownload(arg: { path: string }): Promise<{ result: DropboxFileResult }>;
     filesListFolder(arg: { path: string }): Promise<{ result: DropboxListFolderResult }>;
     filesListFolderContinue(arg: { cursor: string }): Promise<{ result: DropboxListFolderResult }>;
@@ -42,16 +50,32 @@ export class DropboxStore implements RemoteStore {
         this.rootFolder = rootFolder;
     }
 
-    public async putFile(file: FileData): Promise<RemoteFileHandle> {
-        await this.dropbox.filesUpload({
-            path: this.pathToString(file.path) + file.fileName,
-            contents: file.contents,
-            mode: { ".tag": "overwrite" }
-        });
+    public async putFile(file: FileData, options: PutFileOptions = {}): Promise<RemoteFileHandle> {
+        const { ifRevision } = options;
+        let response;
+        try {
+            response = await this.dropbox.filesUpload({
+                path: this.pathToString(file.path) + file.fileName,
+                contents: file.contents,
+                mode: ifRevision === undefined ? { ".tag": "overwrite" }
+                    : ifRevision === null ? { ".tag": "add" }
+                    : { ".tag": "update", update: ifRevision },
+                // without these, a conflict is saved under another name, and a deleted file isn't a conflict
+                autorename: false,
+                strict_conflict: true
+            });
+        } catch (err) {
+            // a conflict with a file (not with a folder in the way)
+            if (errorSummaryOf(err).startsWith("path/conflict/file")) {
+                throw new ConflictError(`${file.path.join("/")}/${file.fileName} was changed by someone else`);
+            }
+            throw err;
+        }
         return {
             path: file.path,
             fileName: file.fileName,
-            url: await this.publishFile(file)
+            url: await this.publishFile(file),
+            revision: response.result.rev
         };
     }
 
@@ -63,7 +87,8 @@ export class DropboxStore implements RemoteStore {
             return {
                 path: file.path,
                 fileName: file.fileName,
-                contents: await this.dataFromFileMeta(response.result)
+                contents: await this.dataFromFileMeta(response.result),
+                revision: response.result.rev
             };
         } catch (err) {
             // not found
@@ -133,4 +158,10 @@ export class DropboxStore implements RemoteStore {
         }
     }
 
+}
+
+/** The error summary of a Dropbox API error, such as "path/conflict/file/..", or "" */
+function errorSummaryOf(err: unknown): string {
+    const summary = (err as { status?: number, error?: { error_summary?: unknown } } | null)?.error?.error_summary;
+    return (err as { status?: number } | null)?.status === 409 && typeof summary === "string" ? summary : "";
 }

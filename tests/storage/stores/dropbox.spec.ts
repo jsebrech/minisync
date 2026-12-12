@@ -5,7 +5,7 @@ import { Dropbox, type DropboxResponse, type files } from "dropbox";
 import * as minisync from "../../../src/minisync.ts";
 import { compareObjects, getData, typeOf } from "../../support/test-utils.ts";
 import * as storage from "../../../src/storage/index.ts";
-import { DropboxStore } from "../../../src/storage/index.ts";
+import { ConflictError, DropboxStore } from "../../../src/storage/index.ts";
 
 // to test, obtain an access token from dropbox
 // see https://www.dropbox.com/developers/reference/oauth-guide
@@ -96,6 +96,61 @@ describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not 
         assert.equal(await store.canDownloadUrl(url), true);
         const data = await store.downloadUrl(url);
         assert.equal(data, "foo");
+    });
+
+    describe("conditional writes", () => {
+
+        it("returns a revision when reading and writing, and a write changes it", { timeout: 10000 }, async () => {
+            const file = { path: ["cond"], fileName: "revision" };
+            const written = await store.putFile({ ...file, contents: "foo" });
+            assert.equal(typeof written.revision, "string");
+            const read = await store.getFile(file);
+            assert.equal(read?.revision, written.revision);
+            const rewritten = await store.putFile({ ...file, contents: "bar" });
+            assert.notEqual(rewritten.revision, written.revision);
+        });
+
+        it("writes when the file is still at the revision", { timeout: 10000 }, async () => {
+            const file = { path: ["cond"], fileName: "unchanged" };
+            const written = await store.putFile({ ...file, contents: "foo" });
+            await store.putFile({ ...file, contents: "bar" }, { ifRevision: written.revision });
+            assert.equal((await store.getFile(file))?.contents, "bar");
+        });
+
+        it("refuses a stale revision, and writes nothing", { timeout: 10000 }, async () => {
+            const file = { path: ["cond"], fileName: "stale" };
+            const written = await store.putFile({ ...file, contents: "foo" });
+            await store.putFile({ ...file, contents: "bar" });
+            await assert.rejects(
+                store.putFile({ ...file, contents: "baz" }, { ifRevision: written.revision }), ConflictError);
+            assert.equal((await store.getFile(file))?.contents, "bar");
+        });
+
+        it("refuses a revision when the file was deleted", { timeout: 10000 }, async () => {
+            const file = { path: ["cond"], fileName: "deleted" };
+            const written = await store.putFile({ ...file, contents: "foo" });
+            await dbx.filesDeleteV2({ path: "/" + testRoot + "/cond/deleted" });
+            await assert.rejects(
+                store.putFile({ ...file, contents: "baz" }, { ifRevision: written.revision }), ConflictError);
+            assert.equal(await store.getFile(file), null);
+        });
+
+        it("writes with null only if the file doesn't exist", { timeout: 10000 }, async () => {
+            const file = { path: ["cond"], fileName: "new" };
+            await store.putFile({ ...file, contents: "foo" }, { ifRevision: null });
+            assert.equal((await store.getFile(file))?.contents, "foo");
+            await assert.rejects(store.putFile({ ...file, contents: "bar" }, { ifRevision: null }), ConflictError);
+            assert.equal((await store.getFile(file))?.contents, "foo");
+        });
+
+        it("doesn't report a folder in the way as a conflict", { timeout: 10000 }, async () => {
+            await store.putFile({ path: ["cond", "folder"], fileName: "file", contents: "foo" });
+            const error = await store.putFile({ path: ["cond"], fileName: "folder", contents: "bar" }, { ifRevision: null })
+                .then(() => null, (e: unknown) => e);
+            assert.ok(error, "the write should fail");
+            assert.ok(!(error instanceof ConflictError), "a folder in the way is not a conflict");
+        });
+
     });
 
 });

@@ -5,7 +5,8 @@ import * as minisync from "../../src/minisync.ts";
 import type { Document } from "../../src/document.ts";
 import { RemoteSync } from "../../src/storage/remote.ts";
 import { type MemoryFolder, MemoryStore } from "../../src/storage/stores/memorystore.ts";
-import type { FileData, RemoteFileHandle } from "../../src/storage/types.ts";
+import { ConflictError } from "../../src/storage/errors.ts";
+import type { FileData, FileHandle, PutFileOptions, RemoteFileHandle } from "../../src/storage/types.ts";
 
 describe("storage - remote sync", () => {
 
@@ -351,6 +352,251 @@ describe("storage - remote sync", () => {
         assert.deepEqual(client1.get("/foo").getData(), ["A", "B", "C"]);
     });
 
+
+    describe("conditional writes of the master index", () => {
+
+        let pausing: PausingStore;
+        const peerP = { url: "test://peerP/master-index.json", latestUpdate: null, label: "P" };
+        const peerQ = { url: "test://peerQ/master-index.json", latestUpdate: null, label: "Q" };
+
+        beforeEach(() => {
+            pausing = new PausingStore();
+            sync = new RemoteSync(pausing);
+        });
+
+        /** Two devices of the same user, with documents of their own (different client ids) */
+        async function twoDevices() {
+            const deviceA = minisync.create({foo: ["A"]});
+            const deviceB = minisync.create(deviceA.getChanges());
+            return { deviceA, deviceB };
+        }
+
+        async function masterIndex(document: Document) {
+            return sync.getMasterIndex(document.getID());
+        }
+
+        it("lists both clients when two new clients save at once (cases 1 and 4)", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            const paused = pausing.pauseAfterReading("master-index.json");
+            const saveA = sync.saveRemote(deviceA);
+            await paused.reached;
+            await new RemoteSync(pausing).saveRemote(deviceB);
+            paused.resume();
+            await saveA;
+            const index = await masterIndex(deviceA);
+            assert.deepEqual(Object.keys(index.clients).sort(),
+                [deviceA.getClientID(), deviceB.getClientID()].sort());
+            // A committed last
+            assert.equal(index.latestUpdate!.clientID, deviceA.getClientID());
+        });
+
+        it("lists a new client when a listed one saves at the same time (case 2)", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await sync.saveRemote(deviceA);
+            deviceA.get("/foo").push("B");
+            const paused = pausing.pauseAfterReading("master-index.json");
+            const saveA = sync.saveRemote(deviceA);
+            await paused.reached;
+            await new RemoteSync(pausing).saveRemote(deviceB);
+            paused.resume();
+            await saveA;
+            assert.ok((await masterIndex(deviceA)).clients[deviceB.getClientID()], "B is listed");
+        });
+
+        it("keeps the newer entry of a client that saved at the same time (case 3)", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            const syncB = new RemoteSync(pausing);
+            await sync.saveRemote(deviceA);
+            await syncB.saveRemote(deviceB);
+            deviceA.get("/foo").push("B");
+            deviceB.get("/foo").push("C");
+            const paused = pausing.pauseAfterReading("master-index.json");
+            const saveA = sync.saveRemote(deviceA);
+            await paused.reached;
+            await syncB.saveRemote(deviceB);
+            paused.resume();
+            await saveA;
+            assert.equal((await masterIndex(deviceA)).clients[deviceB.getClientID()].lastReceived, deviceB.getDocVersion());
+        });
+
+        it("keeps a peer that a later save doesn't know, and that save's document gets it (case 5)", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            deviceA.addPeer(peerP);
+            await sync.saveRemote(deviceA);
+            await sync.saveRemote(deviceB);
+            assert.deepEqual((await masterIndex(deviceA)).peers.map((p) => p.url), [peerP.url]);
+            assert.deepEqual(deviceB.getPeers().map((p) => p.url), [peerP.url]);
+        });
+
+        it("keeps both peers when two devices add different ones at the same time (case 6)", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            deviceA.addPeer(peerP);
+            deviceB.addPeer(peerQ);
+            const paused = pausing.pauseAfterReading("master-index.json");
+            const saveA = sync.saveRemote(deviceA);
+            await paused.reached;
+            await new RemoteSync(pausing).saveRemote(deviceB);
+            paused.resume();
+            await saveA;
+            assert.deepEqual((await masterIndex(deviceA)).peers.map((p) => p.url).sort(), [peerP.url, peerQ.url].sort());
+        });
+
+        it("keeps the newer latestUpdate of a peer", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            const older = { clientID: "X", updated: "20260101000000000", version: "1" };
+            const newer = { clientID: "X", updated: "20260201000000000", version: "2" };
+            deviceA.addPeer({ ...peerP, latestUpdate: newer });
+            deviceB.addPeer({ ...peerP, latestUpdate: older });
+            await sync.saveRemote(deviceA);
+            await sync.saveRemote(deviceB);
+            assert.deepEqual((await masterIndex(deviceA)).peers.map((p) => p.latestUpdate), [newer]);
+        });
+
+        describe("two writers under the same client id (case 8)", () => {
+
+            /** the original document, and the same client restored on a second device */
+            async function sameClientTwice() {
+                const original = minisync.create({foo: ["A"]});
+                await sync.saveRemote(original);
+                const syncY = new RemoteSync(pausing);
+                const copy = await syncY.createFromRemote(original.getID(), original.getClientID());
+                return { original, copy, syncY };
+            }
+
+            it("fails when the other writer saved in between, before writing anything", async () => {
+                const { original, copy, syncY } = await sameClientTwice();
+                copy.get("/foo").push("Y");
+                await syncY.saveRemote(copy);
+                const before = structuredClone(pausing.files);
+                original.get("/foo").push("X");
+                await assert.rejects(sync.saveRemote(original), ConflictError);
+                assert.deepEqual(pausing.files, before, "nothing written");
+            });
+
+            it("fails when the other writer saves at the same time, before writing the master index", async () => {
+                const { original, copy, syncY } = await sameClientTwice();
+                original.get("/foo").push("X");
+                copy.get("/foo").push("Y");
+                const paused = pausing.pauseAfterReading("client-index.json");
+                const saveX = sync.saveRemote(original);
+                await paused.reached;
+                await syncY.saveRemote(copy);
+                const masterBefore = await masterIndex(original);
+                const masterWrites = pausing.writesOf("master-index.json");
+                paused.resume();
+                await assert.rejects(saveX, ConflictError);
+                assert.equal(pausing.writesOf("master-index.json"), masterWrites, "no master index write");
+                assert.deepEqual(await masterIndex(original), masterBefore);
+            });
+
+            it("doesn't fail after the reply of a client index write was lost", async () => {
+                const { original } = await sameClientTwice();
+                original.get("/foo").push("B");
+                pausing.loseReplyOf("client-index.json");
+                await assert.rejects(sync.saveRemote(original), (e) => !(e instanceof ConflictError));
+                original.get("/foo").push("C");
+                await sync.saveRemote(original);
+                const restored = await sync.createFromRemote(original.getID());
+                assert.deepEqual(restored.getData(), {foo: ["A", "B", "C"]});
+            });
+
+            it("doesn't fail when its client's files were deleted, and saves them again", async () => {
+                const { original } = await sameClientTwice();
+                const folder = pausing.files.documents as MemoryFolder;
+                delete (folder["document-" + original.getID()] as MemoryFolder)["client-" + original.getClientID()];
+                original.get("/foo").push("B");
+                await sync.saveRemote(original);
+                const restored = await sync.createFromRemote(original.getID());
+                assert.deepEqual(restored.getData(), {foo: ["A", "B"]});
+            });
+
+            it("doesn't fail when two RemoteSyncs save the same document in turns", async () => {
+                const { original } = await sameClientTwice();
+                const other = new RemoteSync(pausing);
+                for (const value of ["B", "C", "D"]) {
+                    original.get("/foo").push(value);
+                    await (value === "C" ? other : sync).saveRemote(original);
+                }
+                const restored = await sync.createFromRemote(original.getID());
+                assert.deepEqual(restored.getData(), {foo: ["A", "B", "C", "D"]});
+            });
+
+            it("doesn't fail for a single writer that saves many times", async () => {
+                const { original } = await sameClientTwice();
+                for (const value of ["B", "C", "D"]) {
+                    original.get("/foo").push(value);
+                    await sync.saveRemote(original);
+                }
+                const restored = await sync.createFromRemote(original.getID());
+                assert.deepEqual(restored.getData(), {foo: ["A", "B", "C", "D"]});
+            });
+
+        });
+
+        it("rejects after 3 conflicts, and the next save lists the client", async () => {
+            const { deviceA } = await twoDevices();
+            pausing.conflictsFor("master-index.json", 3);
+            await assert.rejects(sync.saveRemote(deviceA), ConflictError);
+            assert.equal(pausing.writesOf("master-index.json"), 0);
+            deviceA.get("/foo").push("B");
+            await sync.saveRemote(deviceA);
+            assert.ok((await masterIndex(deviceA)).clients[deviceA.getClientID()], "listed");
+        });
+
+        it("retries after fewer than 3 conflicts", async () => {
+            const { deviceA } = await twoDevices();
+            pausing.conflictsFor("master-index.json", 2);
+            await sync.saveRemote(deviceA);
+            assert.ok((await masterIndex(deviceA)).clients[deviceA.getClientID()], "listed");
+        });
+
+        it("reports progress that never goes down and ends at 1, also with retries and without changes", async () => {
+            const { deviceA } = await twoDevices();
+            const progressOf = async () => {
+                const progress: number[] = [];
+                await sync.saveRemote(deviceA, { onProgress: (p) => progress.push(p) });
+                assert.deepEqual(progress, [...progress].sort((a, b) => a - b), "never goes down");
+                assert.equal(progress.at(-1), 1, "ends at 1");
+                return progress;
+            };
+            await progressOf();
+            deviceA.get("/foo").push("B");
+            pausing.conflictsFor("master-index.json", 2);
+            assert.ok((await progressOf()).includes(0.8), "reports reading the master index");
+            // nothing new to write
+            await progressOf();
+        });
+
+        it("writes unconditionally to a store without revisions, with the merged peers", async () => {
+            const plain = new PausingStore({}, { revisions: false, enforce: false });
+            sync = new RemoteSync(plain);
+            const { deviceA, deviceB } = await twoDevices();
+            deviceA.addPeer(peerP);
+            await sync.saveRemote(deviceA);
+            await sync.saveRemote(deviceB);
+            deviceB.get("/foo").push("B");
+            await sync.saveRemote(deviceB);
+            const index = await masterIndex(deviceA);
+            assert.deepEqual(Object.keys(index.clients).sort(), [deviceA.getClientID(), deviceB.getClientID()].sort());
+            assert.deepEqual(index.peers.map((p) => p.url), [peerP.url]);
+        });
+
+        it("doesn't write a file that exists without a revision as if it were missing", async () => {
+            // returns no revisions, but enforces ifRevision: null
+            const strict = new PausingStore({}, { revisions: false, enforce: true });
+            sync = new RemoteSync(strict);
+            const { deviceA } = await twoDevices();
+            await sync.saveRemote(deviceA);
+            deviceA.get("/foo").push("B");
+            await sync.saveRemote(deviceA);
+            // and after a restart
+            deviceA.get("/foo").push("C");
+            await new RemoteSync(strict).saveRemote(deviceA);
+            const restored = await sync.createFromRemote(deviceA.getID());
+            assert.deepEqual(restored.getData(), {foo: ["A", "B", "C"]});
+        });
+
+    });
 });
 
 /** A memory store which allows updating content behind static url's */
@@ -365,8 +611,8 @@ class TestStore extends MemoryStore {
         TestStore.stores[this.id] = this;
     }
 
-    public putFile(file: FileData): Promise<RemoteFileHandle> {
-        return super.putFile(file).then((handle) => {
+    public putFile(file: FileData, options?: PutFileOptions): Promise<RemoteFileHandle> {
+        return super.putFile(file, options).then((handle) => {
             handle.url = "test://" + this.id + "/" +
                 file.path.join("/") + "/" + file.fileName;
             return handle;
@@ -385,3 +631,72 @@ class TestStore extends MemoryStore {
         return store.getFile({ path, fileName }).then((file) => file ? file.contents : "");
     }
  }
+
+/**
+ * A memory store that can pause a save right after it read a file, so saves interleave exactly,
+ * report conflicts that the test asks for, and act as a store without revisions
+ */
+class PausingStore extends MemoryStore {
+    private pause?: { fileName: string, reached: () => void, resumed: Promise<void> };
+    private conflicts = new Map<string, number>();
+    private writes = new Map<string, number>();
+    private lostReply?: string;
+    private readonly options: { revisions: boolean, enforce: boolean };
+
+    constructor(files: MemoryFolder = {}, options = { revisions: true, enforce: true }) {
+        super(files);
+        this.options = options;
+    }
+
+    /** The next read of a file with this name pauses until `resume()` is called */
+    public pauseAfterReading(fileName: string) {
+        let reached!: () => void, resume!: () => void;
+        const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+        const resumed = new Promise<void>((resolve) => { resume = resolve; });
+        this.pause = { fileName, reached, resumed };
+        return { reached: reachedPromise, resume };
+    }
+
+    /** The next `count` conditional writes of a file with this name fail with a conflict */
+    public conflictsFor(fileName: string, count: number) {
+        this.conflicts.set(fileName, count);
+    }
+
+    /** The next write of a file with this name is done, but then fails as if the reply was lost */
+    public loseReplyOf(fileName: string) {
+        this.lostReply = fileName;
+    }
+
+    /** How many times a file with this name was written */
+    public writesOf(fileName: string): number {
+        return this.writes.get(fileName) ?? 0;
+    }
+
+    public async getFile(file: FileHandle): Promise<FileData|null> {
+        const result = await super.getFile(file);
+        if (result && !this.options.revisions) delete result.revision;
+        const pause = this.pause;
+        if (pause && pause.fileName === file.fileName) {
+            this.pause = undefined;
+            pause.reached();
+            await pause.resumed;
+        }
+        return result;
+    }
+
+    public async putFile(file: FileData, options?: PutFileOptions): Promise<RemoteFileHandle> {
+        const conflicts = this.conflicts.get(file.fileName) ?? 0;
+        if (conflicts > 0 && options?.ifRevision !== undefined) {
+            this.conflicts.set(file.fileName, conflicts - 1);
+            throw new ConflictError("a conflict for the test");
+        }
+        const handle = await super.putFile(file, this.options.enforce ? options : {});
+        this.writes.set(file.fileName, this.writesOf(file.fileName) + 1);
+        if (!this.options.revisions) delete handle.revision;
+        if (this.lostReply === file.fileName) {
+            this.lostReply = undefined;
+            throw new Error("the connection was lost");
+        }
+        return handle;
+    }
+}
