@@ -238,7 +238,8 @@ const theirs = await bobsRemote.createFromUrl(link);
 await bobsRemote.mergeFromRemotePeers(theirs);
 ```
 
-- **Peers.** `mergeFromRemotePeers` reads the peers from what was last saved, so after `doc.addPeer({ url, label, latestUpdate: null })` (to follow someone who shared their link with you), call `saveRemote` before merging.
+- **Peers.** After `doc.addPeer({ url, label, latestUpdate: null })` (to follow someone who shared their link with you), call `saveRemote` before `mergeFromRemotePeers`.
+- **Names.** Name the device with `clientName` and the user with `label`: `saveRemote(doc, { clientName, label })`. A save without them keeps the saved ones. Show them with `await remote.listClients(doc)` (this user's devices: `{ clientID, label, ours }`) and `await remote.listPeers(doc)` (the other users: `{ url, label }`, up to date after `mergeFromRemotePeers`, rather than `doc.getPeers()`, whose labels can lag). Peers can read these names.
 - **Saving after merging.** Call `saveRemote` after a merge too, so the others see what was merged.
 - **One writer per client id.** A document restored as an existing client (`createFromRemote(id, clientID)`) must not save on two devices at once: they overwrite each other's files. When `saveRemote` notices, it rejects with a `minisync.storage.ConflictError`; restart one of them with `createFromRemote(id)`, as a new client.
 - **Other stores.** `new RemoteSync(store, allStores)` downloads other users' links through `allStores` (by default only `store`). A store of your own implements `Store` (`putFile`, `getFile`), or for `RemoteSync` the `RemoteStore` interface, which adds published links (`src/storage/types.ts`). `MemoryStore` is one in memory, for tests: its links are `data:` URLs, so they are a copy of the file at the time it was saved.

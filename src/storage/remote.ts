@@ -6,7 +6,7 @@ import {
 import { dateToString } from "../time-utils.ts";
 import { ConflictError } from "./errors.ts";
 import type {
-    ClientIndex, FileData, FileHandle, MasterIndex, ProgressFunction,
+    ClientIndex, ClientInfo, FileData, FileHandle, MasterIndex, PeerInfo, ProgressFunction,
     RemoteClientIndex, RemoteStore
 } from "./types.ts";
 
@@ -116,6 +116,8 @@ export class RemoteSync {
         // write changes to the part file, if necessary (version is newer than part file)
         if (writeToPart.fromVersion && writeToPart.toVersion && document.getDocVersion() <= writeToPart.toVersion) {
             this.logger.debug(`saveRemote - no changes to write for document ${document.getID()}`);
+            // only the names that differ from the stored ones (usually none)
+            await this.renameInMasterIndex(document, options);
             onProgress(1);
             return null;
         }
@@ -151,7 +153,7 @@ export class RemoteSync {
         }
         onProgress(0.6); // 3 of 5 steps done
         const masterIndexFile = await this.updateMasterIndex(
-            document, clientIndex, savedClientIndex.url, this.store,
+            document, clientIndex, savedClientIndex.url, options,
             () => onProgress(0.8)); // 4 of 5 steps done: the master index was read (retries don't count again)
         onProgress(1);
         this.logger.debug(`saveRemote - saved changes for document ${document.getID()}`);
@@ -191,7 +193,7 @@ export class RemoteSync {
             // (restored as that client if asked for, otherwise merged into a new client)
             const document = documentFromParts(files as string[], !!forClientID);
             // the master index has this user's latest peers (later parts are deltas, which have none)
-            for (const peer of masterIndex.peers ?? []) document.addPeer(peer);
+            adoptPeers(document, masterIndex.peers ?? []);
             return document;
         }
     }
@@ -288,25 +290,38 @@ export class RemoteSync {
             onProgress(p);
         };
         const myMasterIndex = await this.getMasterIndex(document.getID());
+        const myPeers = myMasterIndex.peers ?? [];
 
         let completed = 1; // 1 = fetch of master index
-        let total = (1 + myMasterIndex.peers.length);
+        let total = (1 + myPeers.length);
         logProgress(0.25 * (completed / total)); // first part = 25% of work
-        // construct the list of peers to obtain changes from (from masterindex)
-        // filter to those peers we need to sync with (are newer than we've synced with)
-        // and can sync with (actually responds when we try to fetch their master index)
-        const peers = (await Promise.all(myMasterIndex.peers.map(async (peer) => {
+        // fetch the master index of every peer we can sync with (actually responds when we try to fetch it)
+        const theirMasterIndexes = (await Promise.all(myPeers.map(async (peer) => {
             if (!peer.url) return null;
             try {
                 const file = await this.getRemoteFile(peer.url, this.allStores);
                 const theirMasterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex)!;
                 logProgress(0.25 * (++completed / total));
-                // have we already seen this version, then ignore it, otherwise sync with it
-                return document.isNewerThan(theirMasterIndex.latestUpdate!) ? null : theirMasterIndex;
+                return { peer, theirMasterIndex };
             } catch (e) {
                 return this.errorAsNull(e); // ignore any master index we couldn't fetch
             }
         }))).filter((s) => !!s); // remove nulls
+        // refresh the labels that the peers changed (usually none, and then nothing is written)
+        const labels = new Map(theirMasterIndexes
+            .filter(({ peer, theirMasterIndex }) =>
+                typeof theirMasterIndex.label === "string" && theirMasterIndex.label !== peer.label)
+            .map(({ peer, theirMasterIndex }) => [peer.url, theirMasterIndex.label]));
+        if (labels.size > 0) {
+            await this.writeMasterIndex(document, (masterIndex) => {
+                for (const peer of masterIndex.peers ?? []) peer.label = labels.get(peer.url) ?? peer.label;
+            });
+        }
+        // filter to those peers we need to sync with (are newer than we've synced with)
+        const peers = theirMasterIndexes
+            .map(({ theirMasterIndex }) => theirMasterIndex)
+            // have we already seen this version, then ignore it, otherwise sync with it
+            .filter((theirMasterIndex) => !document.isNewerThan(theirMasterIndex.latestUpdate!));
 
         completed = 0;
         total = peers.length + 1; // include merge operation
@@ -329,6 +344,28 @@ export class RemoteSync {
         return this.mergeClients(document, clientIndexes, this.allStores,
             // last part = remaining 50% of work
             (completion: number) => { logProgress(0.5 + 0.5 * completion); });
+    }
+
+    /**
+     * List this user's clients of a document, with their names, from the master index
+     * (empty if the document was never saved to this store)
+     */
+    public async listClients(document: Document): Promise<ClientInfo[]> {
+        const masterIndex = await this.getMasterIndex(document.getID());
+        return Object.entries(masterIndex?.clients ?? {}).map(([clientID, client]) => ({
+            clientID, label: client.label, ours: clientID === document.getClientID()
+        }));
+    }
+
+    /**
+     * List the saved peers of a document (those with a url), with their latest labels, from the master index
+     * (empty if the document was never saved to this store)
+     */
+    public async listPeers(document: Document): Promise<PeerInfo[]> {
+        const masterIndex = await this.getMasterIndex(document.getID());
+        return (masterIndex?.peers ?? [])
+            .filter((peer) => peer.url !== null)
+            .map((peer) => ({ url: peer.url!, label: peer.label }));
     }
 
     public async getMasterIndex(documentID: ObjectID): Promise<MasterIndex> {
@@ -420,24 +457,35 @@ export class RemoteSync {
     }
 
     /**
-     * Read the master index, merge this save into it, and write it only if nobody wrote it in between
-     * (when the store supports that). On a conflict with another save, start again, up to 3 attempts.
+     * Write the client's name and the user's label into the master index, where they differ from the stored ones.
+     * Only the names: the client's entry and the latest update stay as they are.
      */
-    private async updateMasterIndex(
-        document: Document, clientIndex: ClientIndex, clientIndexUrl: string, store: RemoteStore,
+    private async renameInMasterIndex(document: Document, { clientName, label }: SaveRemoteOptions): Promise<void> {
+        if (!clientName && label === undefined) return;
+        await this.writeMasterIndex(document, (masterIndex) => {
+            // a master index without this user's saves is left to the next save with changes
+            if (!masterIndex.latestUpdate) return false;
+            const client = masterIndex.clients[document.getClientID()];
+            const renamed = !!clientName && !!client && client.label !== clientName;
+            const relabeled = label !== undefined && masterIndex.label !== label;
+            if (renamed) client.label = clientName;
+            if (relabeled) masterIndex.label = label;
+            return renamed || relabeled;
+        });
+    }
+
+    /** Merge a save into the master index (see `writeMasterIndex`) */
+    private updateMasterIndex(
+        document: Document, clientIndex: ClientIndex, clientIndexUrl: string, { clientName, label }: SaveRemoteOptions,
         onFirstRead: () => void
     ): Promise<MasterIndex> {
-        const handle = { path: pathFor(document.getID()), fileName: "master-index.json" };
-        for (let attempt = 1; ; attempt++) {
-            const file = await store.getFile(handle);
-            if (attempt === 1) onFirstRead();
-            // if we've never written to this store for this client, create a fresh master index
-            const masterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex) || newMasterIndex();
-            // update this client's info in the master index (only this client writes its entry)
+        return this.writeMasterIndex(document, (masterIndex) => {
+            // update this client's info in the master index (only this client writes its entry),
+            // keeping its name unless given (a rename in a save without changes is only written there)
             masterIndex.clients[clientIndex.clientID] = {
                 url: clientIndexUrl,
                 lastReceived: clientIndex.latest,
-                label: clientIndex.clientName
+                label: clientName || masterIndex.clients[clientIndex.clientID]?.label || clientIndex.clientName
             };
             // the save that commits last is the latest
             masterIndex.latestUpdate = {
@@ -445,23 +493,44 @@ export class RemoteSync {
                 updated: clientIndex.updated,
                 version: clientIndex.latest
             };
-            masterIndex.peers = mergePeers(document, masterIndex.peers ?? []);
+            if (label !== undefined) masterIndex.label = label;
+            adoptPeers(document, masterIndex.peers ?? []);
+            masterIndex.peers = peersToWrite(document, masterIndex.peers ?? []);
+        }, onFirstRead);
+    }
+
+    /**
+     * Read the master index (or start a new one), apply a change to it, and write it only if nobody wrote it in
+     * between (when the store supports that). On a conflict with another write, start again, up to 3 attempts.
+     * @param change Changes the index read in-place; called again on every attempt. Returning false writes nothing.
+     * @param onFirstRead Called once the master index was first read
+     */
+    private async writeMasterIndex(
+        document: Document, change: (masterIndex: MasterIndex) => boolean|void, onFirstRead?: () => void
+    ): Promise<MasterIndex> {
+        const handle = { path: pathFor(document.getID()), fileName: "master-index.json" };
+        for (let attempt = 1; ; attempt++) {
+            const file = await this.store.getFile(handle);
+            if (attempt === 1) onFirstRead?.();
+            // if we've never written to this store for this client, create a fresh master index
+            const masterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex) || newMasterIndex();
+            if (change(masterIndex) === false) return masterIndex;
             try {
                 // null only for a missing file: one that exists without a revision is written unconditionally
-                const saved = await store.putFile(
+                const saved = await this.store.putFile(
                     { ...handle, contents: JSON.stringify(masterIndex) },
                     { ifRevision: file ? file.revision : null });
                 // if the file was published at a new url, save it again with that url embedded
                 if (masterIndex.url !== saved.url) {
                     masterIndex.url = saved.url;
-                    await store.putFile(
+                    await this.store.putFile(
                         { ...handle, contents: JSON.stringify(masterIndex) },
                         { ifRevision: saved.revision });
                 }
                 return masterIndex;
             } catch (e) {
                 if (!(e instanceof ConflictError) || attempt >= MASTER_INDEX_ATTEMPTS) throw e;
-                this.logger.debug(`saveRemote - master index changed by another save, attempt ${attempt + 1}`);
+                this.logger.debug(`writeMasterIndex - master index changed by another write, attempt ${attempt + 1}`);
                 await new Promise((resolve) => setTimeout(resolve, Math.random() * RETRY_DELAY * 2 ** (attempt - 1)));
             }
         }
@@ -475,8 +544,13 @@ export class RemoteSync {
 }
 
 interface SaveRemoteOptions {
-    /** human-readable name of the client doing the syncing */
+    /** human-readable name of the client doing the syncing (a save without it keeps the previous one) */
     clientName ?: string;
+    /**
+     * Human-readable name of this user, as peers see it (a save without it keeps the previous one, and the last
+     * save with it wins, from any of the user's clients)
+     */
+    label ?: string;
     /** soft limit for the maximum size in bytes of a part saved to a remote store */
     partSizeLimit ?: number;
     /**
@@ -524,19 +598,33 @@ function errorFor(handle: FileHandle|string, message: string): Error {
 }
 
 /**
- * The peers of the master index after a save: the union, by url, of the stored peers and the document's,
- * keeping the newer latestUpdate of each. The document adds the stored peers it didn't know,
- * so that its next full changes carry them.
+ * The document takes the peers of the master index, which has this user's latest peers and their latest labels:
+ * the label of every stored peer, and the stored peers it didn't know (so that its next full changes carry them).
+ * Done in saves and restores; elsewhere the labels of the document's peers can lag.
  */
-function mergePeers(document: Document, stored: Peer[]): Peer[] {
+function adoptPeers(document: Document, stored: Peer[]): void {
+    const peers = document.getPeers();
     for (const peer of stored) {
-        if (!document.getPeers().some((known) => known.url === peer.url)) document.addPeer(peer);
+        const known = peers.find((p) => p.url === peer.url);
+        if (known) {
+            known.label = peer.label;
+        } else {
+            document.addPeer(peer);
+        }
     }
+}
+
+/**
+ * The peers that a save writes to the master index: the document's peers, where for a peer in the stored index
+ * its label comes from there and its latestUpdate is the newer of both (so that a document with an older label
+ * can't write it back). Peers only in the document (added with addPeer, not saved yet) are written as they are.
+ */
+function peersToWrite(document: Document, stored: Peer[]): Peer[] {
     return document.getPeers().map((peer) => {
         const other = stored.find((p) => p.url === peer.url);
-        return other && isNewer(other.latestUpdate, peer.latestUpdate)
-            ? { url: other.url, latestUpdate: other.latestUpdate, label: other.label }
-            : peer;
+        if (!other) return peer;
+        const latestUpdate = isNewer(other.latestUpdate, peer.latestUpdate) ? other.latestUpdate : peer.latestUpdate;
+        return { url: peer.url, latestUpdate, label: other.label };
     });
 }
 

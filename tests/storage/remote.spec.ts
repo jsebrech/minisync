@@ -470,13 +470,6 @@ describe("storage - remote sync", () => {
             sync = new RemoteSync(pausing);
         });
 
-        /** Two devices of the same user, with documents of their own (different client ids) */
-        async function twoDevices() {
-            const deviceA = minisync.create({foo: ["A"]});
-            const deviceB = minisync.create(deviceA.getChanges());
-            return { deviceA, deviceB };
-        }
-
         async function masterIndex(document: Document) {
             return sync.getMasterIndex(document.getID());
         }
@@ -703,7 +696,162 @@ describe("storage - remote sync", () => {
         });
 
     });
+
+    describe("names of clients and peers", () => {
+
+        let alice: RemoteSync;
+        let bob: RemoteSync;
+        let bobStore: TestStore;
+
+        beforeEach(() => {
+            alice = new RemoteSync(new TestStore());
+            bobStore = new TestStore();
+            bob = new RemoteSync(bobStore);
+        });
+
+        const labelOf = async (sync: RemoteSync, document: Document) => (await sync.getMasterIndex(document.getID())).label;
+
+        /** Alice shares a document with Bob, who saved it */
+        async function shared(label = "Alice") {
+            const { deviceA: aliceDoc } = await twoDevices();
+            const published = await alice.saveRemote(aliceDoc, { label });
+            const bobDoc = await bob.createFromUrl(published!.masterIndexUrl!);
+            await bob.saveRemote(bobDoc);
+            return { aliceDoc, bobDoc, aliceUrl: published!.masterIndexUrl! };
+        }
+
+        it("keeps the user's label, '' at first, until a save with another one", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await alice.saveRemote(deviceA);
+            assert.equal(await labelOf(alice, deviceA), "");
+            deviceA.get("/foo").push("B");
+            await alice.saveRemote(deviceA, { label: "Alice" });
+            assert.equal(await labelOf(alice, deviceA), "Alice");
+            // a save without it, from another device
+            await alice.saveRemote(deviceB);
+            assert.equal(await labelOf(alice, deviceA), "Alice");
+            deviceA.get("/foo").push("C");
+            await alice.saveRemote(deviceA, { label: "Alice S." });
+            assert.equal(await labelOf(alice, deviceA), "Alice S.");
+        });
+
+        it("saves new names without new changes, without making the client the latest", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await alice.saveRemote(deviceA, { clientName: "Laptop" });
+            // a second part (a first part is rewritten at every save)
+            deviceA.get("/foo").push("B");
+            await alice.saveRemote(deviceA, { partSizeLimit: 1 });
+            await alice.saveRemote(deviceB);
+            // a full part: a save without changes starts no part for it
+            const putFile = mock.method(alice.store, "putFile");
+            try {
+                await alice.saveRemote(deviceA, { clientName: "Laptop 2", label: "Alice", partSizeLimit: 1 });
+                // only the master index
+                assert.deepEqual(putFile.mock.calls.map((call) => call.arguments[0].fileName), ["master-index.json"]);
+            } finally {
+                putFile.mock.restore();
+            }
+            const index = await alice.getMasterIndex(deviceA.getID());
+            assert.equal(index.label, "Alice");
+            assert.equal(index.clients[deviceA.getClientID()].label, "Laptop 2");
+            assert.equal(index.latestUpdate!.clientID, deviceB.getClientID());
+            assert.equal((await alice.getClientIndex(deviceA.getID(), deviceA.getClientID())).parts.length, 2);
+            // and the client still saves (keeping its name) and restores
+            deviceA.get("/foo").push("C");
+            await alice.saveRemote(deviceA);
+            assert.equal((await alice.getMasterIndex(deviceA.getID())).clients[deviceA.getClientID()].label, "Laptop 2");
+            const restored = await alice.createFromRemote(deviceA.getID());
+            assert.deepEqual(restored.getData(), { foo: ["A", "B", "C"] });
+        });
+
+        it("writes nothing when a save without changes repeats the stored names", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await alice.saveRemote(deviceA, { clientName: "Laptop", label: "Alice" });
+            // a second part (a first part is rewritten at every save)
+            deviceA.get("/foo").push("B");
+            await alice.saveRemote(deviceA, { partSizeLimit: 1 });
+            // the label as another device stored it
+            await alice.saveRemote(deviceB, { label: "Alice S." });
+            const putFile = mock.method(alice.store, "putFile");
+            try {
+                await alice.saveRemote(deviceA, { clientName: "Laptop", label: "Alice S." });
+                assert.equal(putFile.mock.callCount(), 0);
+            } finally {
+                putFile.mock.restore();
+            }
+        });
+
+        it("gives a peer created from a url the user's label", async () => {
+            const { bobDoc } = await shared("Alice");
+            assert.deepEqual(bobDoc.getPeers().map((p) => p.label), ["Alice"]);
+        });
+
+        it("refreshes a peer's label when merging from peers, also without new content", async () => {
+            const { aliceDoc, bobDoc, aliceUrl } = await shared("Alice");
+            // Bob's other device, which has the old label
+            const bobDoc2 = await bob.createFromRemote(bobDoc.getID());
+            aliceDoc.get("/foo").push("B");
+            await alice.saveRemote(aliceDoc, { label: "Alice S." });
+            // Bob already has Alice's content
+            bobDoc.applyChanges(aliceDoc.getChangesForClient(bobDoc.getClientID()));
+            await bob.mergeFromRemotePeers(bobDoc);
+            assert.deepEqual((await bob.getMasterIndex(bobDoc.getID())).peers.map((p) => p.label), ["Alice S."]);
+            // the other device lists it without merging from peers
+            assert.deepEqual(await bob.listPeers(bobDoc2), [{ url: aliceUrl, label: "Alice S." }]);
+            // and saving with its document's older copy doesn't write the old label back
+            assert.deepEqual(bobDoc2.getPeers().map((p) => p.label), ["Alice"]);
+            bobDoc2.get("/foo").push("D");
+            await bob.saveRemote(bobDoc2);
+            assert.deepEqual((await bob.getMasterIndex(bobDoc.getID())).peers.map((p) => p.label), ["Alice S."]);
+            assert.deepEqual(bobDoc2.getPeers().map((p) => p.label), ["Alice S."]);
+        });
+
+        it("writes nothing when merging from peers whose labels didn't change", async () => {
+            const { bobDoc } = await shared("Alice");
+            const putFile = mock.method(bobStore, "putFile");
+            try {
+                await bob.mergeFromRemotePeers(bobDoc);
+                assert.equal(putFile.mock.callCount(), 0);
+            } finally {
+                putFile.mock.restore();
+            }
+        });
+
+        it("lists the clients with their names, and which one is ours", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            assert.deepEqual(await alice.listClients(deviceA), []);
+            await alice.saveRemote(deviceA, { clientName: "Laptop" });
+            await alice.saveRemote(deviceB, { clientName: "Phone" });
+            deviceB.get("/foo").push("B");
+            await alice.saveRemote(deviceB, { clientName: "Tablet" });
+            const byID = (a: { clientID: string }, b: { clientID: string }) => a.clientID < b.clientID ? -1 : 1;
+            assert.deepEqual((await alice.listClients(deviceA)).sort(byID), [
+                { clientID: deviceA.getClientID(), label: "Laptop", ours: true },
+                { clientID: deviceB.getClientID(), label: "Tablet", ours: false },
+            ].sort(byID));
+            assert.deepEqual((await alice.listClients(deviceB)).filter((c) => c.ours).map((c) => c.clientID),
+                [deviceB.getClientID()]);
+        });
+
+        it("lists the saved peers with their labels", async () => {
+            const { deviceA } = await twoDevices();
+            deviceA.addPeer({ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
+            deviceA.addPeer({ url: null, latestUpdate: null, label: "nowhere" });
+            // not saved yet
+            assert.deepEqual(await alice.listPeers(deviceA), []);
+            await alice.saveRemote(deviceA);
+            deviceA.addPeer({ url: "test://peer2/master-index.json", latestUpdate: null, label: "Carol" });
+            assert.deepEqual(await alice.listPeers(deviceA), [{ url: "test://peer1/master-index.json", label: "Bob" }]);
+        });
+    });
 });
+
+/** Two devices of the same user, with documents of their own (different client ids) */
+async function twoDevices() {
+    const deviceA = minisync.create({foo: ["A"]});
+    const deviceB = minisync.create(deviceA.getChanges());
+    return { deviceA, deviceB };
+}
 
 /** A memory store which allows updating content behind static url's */
 class TestStore extends MemoryStore {

@@ -108,7 +108,7 @@ Types of files:
 - `latest`: string = latest version
 - `updated`: string = timestamp of last update
 - `clientID`: string = unique id of the client that owns this file (generated)
-- `clientName`: string = label for this client (user-editable)
+- `clientName`: string = label for this client (user-editable), as of its last save with changes (the master index has the current one)
 - `parts`: array of the part files, in order
   - `id`: number = sequence number of the part
   - `fromVersion`, `toVersion`: string = the range of versions in the part
@@ -122,16 +122,16 @@ Types of files:
 - A new file is started when the latest is over 1 MB (configurable)
 
 `master-index.json` file:
-- `label`: the user-visible string to label this peer to other peers
+- `label`: the user-visible string to label this peer to other peers (set by `saveRemote`'s `label`, kept by saves without it)
 - `url`: the url this file is published at
 - `clients[client id]`: information about this user's clients
   - `url`: points to client index file
   - `lastReceived`: string = latest version
-  - `label`: the client's label
+  - `label`: the client's label (its `clientName`; a rename in a save without changes is only written here)
 - `peers`: array of information about other peers
   - `url`: points to master-index file
   - `latestUpdate`: their latest update when last synced
-  - `label`: last label downloaded from their master-index.json
+  - `label`: last label downloaded from their master-index.json (see "Names of peers" below)
 - `latestUpdate`: the client of this user that was updated last
   - `clientID`: string = client id
   - `updated`: string = timestamp of the update
@@ -187,6 +187,11 @@ Next syncs:
 3. Bob publishes his changes to his linked storage account
 
 > Note: a peer only keeps track of master index url's for other peers, not of url's for specific client indexes
+
+**Names of peers.** A peer's label is the `label` of their master index. `mergeFromRemotePeers` reads every peer's
+master index and writes changed labels into ours. Our master index has the latest peers and labels: saves and
+restores bring the document's peers up to date with it, and saves never write a document's older label back.
+In between, the labels in the document's peers can lag behind; `listPeers` reads the master index.
 
 ### Gotcha's
 

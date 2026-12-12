@@ -141,6 +141,23 @@ export interface ClientIndexPart {
     size: number;
 }
 
+/** A client of this user, as `RemoteSync.listClients` lists it */
+export interface ClientInfo {
+    clientID: ClientID;
+    /** the client's name, from the last save that gave one (`saveRemote`'s `clientName`) */
+    label: string;
+    /** true for the client of the document it was listed for */
+    ours: boolean;
+}
+
+/** A peer (another user sharing the document), as `RemoteSync.listPeers` lists it */
+export interface PeerInfo {
+    /** url of the peer's master index */
+    url: string;
+    /** the peer's own name for themselves (their `saveRemote`'s `label`) */
+    label: string;
+}
+
 /**
  * Called to indicate the completion of the running operation.
  * Parameter is 0 to 1.
