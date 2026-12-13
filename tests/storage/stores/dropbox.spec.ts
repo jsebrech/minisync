@@ -98,6 +98,21 @@ describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not 
         assert.equal(data, "foo");
     });
 
+    it("should list only the files directly in a folder, and nothing for a missing folder", { timeout: 10000 }, async () => {
+        await putFile("list", "file1", "foo");
+        await putFile("list/sub", "file2", "bar");
+        assert.deepEqual((await store.listFiles(["list"])).map((f) => f.fileName), ["file1"]);
+        assert.deepEqual(await store.listFiles(["no-such-path"]), []);
+    });
+
+    it("should delete a file, and succeed for a missing one", { timeout: 10000 }, async () => {
+        await putFile("delete", "file1", "foo");
+        await store.deleteFile({ path: ["delete"], fileName: "file1" });
+        assert.equal(await store.getFile({ path: ["delete"], fileName: "file1" }), null);
+        await store.deleteFile({ path: ["delete"], fileName: "file1" });
+        await store.deleteFile({ path: ["no-such-path"], fileName: "file1" });
+    });
+
     describe("conditional writes", () => {
 
         it("returns a revision when reading and writing, and a write changes it", { timeout: 10000 }, async () => {

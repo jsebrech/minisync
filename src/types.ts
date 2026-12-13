@@ -4,7 +4,19 @@ import type { StreamMessage } from "./publisher.ts";
 export type Version = string;
 export type ClientID = string;
 export type ObjectID = string;
+/**
+ * The time of a change inside a document, which merging compares as a string ("latest change wins"): UTC as
+ * `YYYYMMDDhhmmss` (`dateToString`), or for the change of a key, a placement or a removal, followed by a counter
+ * (`YYYYMMDDhhmmss.NNNN`, from `nextTime`) that makes each change later than the previous one, also within the same
+ * second. Internal: the format is part of how merging works, and is kept short because every key carries one.
+ */
 export type Timestamp = string;
+/**
+ * A time in the store's files and in what `RemoteSync` returns (when a client saved, or was retired): ISO 8601 in
+ * UTC to the millisecond, as `Date.toISOString()` gives it (`2026-12-13T17:39:42.123Z`), so `new Date(time)` reads it.
+ * Always this width, so that times compare as strings too.
+ */
+export type ISOTimestamp = string;
 
 /**
  * Which versions of the documet a remote client is aware of
@@ -21,8 +33,8 @@ export interface ClientState {
 export interface LatestUpdate {
     /** the client ID for a client latest update info (something we have or will sync with) */
     clientID: ClientID;
-    /** the timestamp that latest update was generated */
-    updated: Timestamp;
+    /** when that latest update was saved */
+    updated: ISOTimestamp;
     /** the version of that latest update */
     version: Version;
 }

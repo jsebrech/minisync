@@ -239,22 +239,28 @@ await bobsRemote.mergeFromRemotePeers(theirs);
 ```
 
 - **Peers.** After `doc.addPeer({ url, label, latestUpdate: null })` (to follow someone who shared their link with you), call `saveRemote` before `mergeFromRemotePeers`.
-- **Names.** Name the device with `clientName` and the user with `label`: `saveRemote(doc, { clientName, label })`. A save without them keeps the saved ones. Show them with `await remote.listClients(doc)` (this user's devices: `{ clientID, label, ours }`) and `await remote.listPeers(doc)` (the other users: `{ url, label }`, up to date after `mergeFromRemotePeers`, rather than `doc.getPeers()`, whose labels can lag). Peers can read these names.
+- **Names.** Name the device with `clientName` and the user with `label`: `saveRemote(doc, { clientName, label })`. A save without them keeps the saved ones. Show them with `await remote.listClients(doc)` (this user's devices: `{ clientID, label, ours, updated }`) and `await remote.listPeers(doc)` (the other users: `{ url, label }`, up to date after `mergeFromRemotePeers`, rather than `doc.getPeers()`, whose labels can lag). Peers can read these names.
 - **Saving after merging.** Call `saveRemote` after a merge too, so the others see what was merged.
 - **One writer per client id.** A document restored as an existing client (`createFromRemote(id, clientID)`) must not save on two devices at once: they overwrite each other's files. When `saveRemote` notices, it rejects with a `minisync.storage.ConflictError`; restart one of them with `createFromRemote(id)`, as a new client.
-- **Other stores.** `new RemoteSync(store, allStores)` downloads other users' links through `allStores` (by default only `store`). A store of your own implements `Store` (`putFile`, `getFile`), or for `RemoteSync` the `RemoteStore` interface, which adds published links (`src/storage/types.ts`). `MemoryStore` is one in memory, for tests: its links are `data:` URLs, so they are a copy of the file at the time it was saved.
+- **Other stores.** `new RemoteSync(store, allStores)` downloads other users' links through `allStores` (by default only `store`). A store of your own implements `Store` (`putFile`, `getFile`, `deleteFile`, `listFiles`), or for `RemoteSync` the `RemoteStore` interface, which adds published links (`src/storage/types.ts`). Deleting a missing file succeeds, and listing a missing folder gives `[]`; `listFiles` lists only the files directly in the folder. `MemoryStore` is one in memory, for tests: its links refer to the file in the store.
 - **Conditional writes in other stores.** A remote store should support `revision` and `ifRevision` (`PutFileOptions`), so that devices saving at the same time don't overwrite each other's entries in the store. A store whose backend can't do this ignores them, and works without that protection.
 
-### History compaction by rejoining
+### Storage compaction
+
+#### Rejoining
 
 A client's files in a remote store only grow: every save adds to its chain of parts by adding more changes. Existing devices only download new or updated parts, but a new device needs to download and replay all parts which can be time- and resource-consuming. To compact the history of changes, a client can **rejoin**: join the document as a new client, from a full snapshot of the document. This then becomes the chain that new clients will download for their initial load.
 
 ```js
-let index = await remote.saveRemote(doc);
-if (index && isLong(index)) {
-    doc = minisync.create(doc.getChanges());   // synchronous: no edit can land on the old document in between
-    await local.saveLocal(doc);                // locally first
-    index = await remote.saveRemote(doc);      // the new chain starts with a full snapshot
+const index = await remote.saveRemote(doc, options);
+if (index && isLong(index)) doc = await rejoin(doc);
+
+async function rejoin(old) {
+    const doc = minisync.create(old.getChanges()); // synchronous: no edit can land on the old document in between
+    await local.saveLocal(doc);                    // locally first
+    await remote.saveRemote(doc, options);         // the new chain starts with a full snapshot
+    await remote.retireClient(doc, old.getClientID());
+    return doc;
 }
 
 // a reasonable trigger: the changes after the first part add up to 4 times the first part, and to a part's size
@@ -268,8 +274,55 @@ const isLong = ({ parts: [first, ...rest] }, partSizeLimit = 1024 * 1024) => {
 - **`getClientID()` changes.** Don't keep it across a rejoin.
 - **Swap the Document everywhere.** Open streams and selections again on the new one. A Mirror follows it as after a restart of its authority (`docs/mirror-server.md`): its tabs send their unconfirmed edits again.
 - **Save locally before remotely.** After a crash in between, the app comes back as the old client, which goes on as before; the new chain is left as a valid copy that nobody needs.
-- **The old client's files** are read by nobody after that. They can stay.
+- **The old client's files** are read by nobody after that. `retireClient` marks the old client as retired, and its files can then be deleted (see below). Without that, they stay, which costs only storage.
 - **The trigger is up to the app.** With the one above, a new device downloads at most about 5 snapshots' worth, and every other client one snapshot per rejoin. A document smaller than `partSizeLimit` keeps a single part, rewritten at each save, and never needs to rejoin. Each rejoin leaves the old client's state (about 60 bytes) in the document.
+
+#### Retiring clients
+
+Every client that ever saved keeps its files in the store: the old ids of rejoins, and devices that were lost or whose browser storage was cleared. For a document under `partSizeLimit` that is a snapshot per dead client, and not worth cleaning up. A larger document that is edited regularly grows in the store by tens of MB a year without it. To avoid this indefinite growth stale clients can be retired and later deleted by still active clients.
+
+- **Retiring.** `await remote.listClients(doc, { includeRetired: true })` lists this user's clients with `updated` (when each last saved), and the retired ones after the others, with `retired: { at, by }`. Both times are ISO strings (`new Date(client.updated)`). `await remote.retireClient(doc, clientID)` retires a client: nobody reads it from then on, and its files stay until they are deleted. It deletes nothing, and doesn't save, so make sure to merge remote changes and save first from a different client than the to-be-retired one. Clients cannot retire themselves.
+- **`RetiredError`.** A retired client that is still alive finds out at its next save: `saveRemote` throws a `minisync.storage.RetiredError`. Clients are recommended to handle this error by rejoining:
+
+  ```js
+  try {
+      await remote.saveRemote(doc, options);
+  } catch (e) {
+      if (!(e instanceof minisync.storage.RetiredError)) throw e;
+      doc = await rejoin(doc);  // as above: the new client's snapshot has the edits the old one couldn't save
+  }
+  ```
+- **Deleting the files.** `await remote.deleteRetiredClient(doc, clientID)` deletes every file of a retired client.
+- **Example recipe.** minisync never retires or deletes by itself. This function does the housekeeping; run it where it suits the app (after a save, once a day, or from a "free up storage" button):
+
+  ```js
+  async function cleanUpClients(doc) {
+      await remote.mergeFromRemoteClients(doc);  // so that the stale clients' data is in this document
+      await remote.saveRemote(doc, options);     // and in its saved chain
+      for (const client of await remote.listClients(doc, { includeRetired: true })) {
+          try {
+              if (client.retired) {
+                  // wait 30 days, so that no reader is still reading its files, and they can be restored by hand
+                  // if needed; stop after 180, by when its folder has long been empty, to not list it forever
+                  const age = ageInDays(client.retired.at);
+                  if (age > 30 && age < 180) await remote.deleteRetiredClient(doc, client.clientID);
+              } else if (!client.ours && ageInDays(client.updated) > 180) {
+                  // a device that hasn't saved for 180 days is most likely gone
+                  await remote.retireClient(doc, client.clientID);
+              }
+          } catch (e) {
+              // a refusal or a failed delete: the next run tries again, and the other clients go on
+              console.warn(`cleaning up client ${client.clientID} failed`, e);
+          }
+      }
+  }
+
+  function ageInDays(time) {
+      return (Date.now() - Date.parse(time)) / (24 * 60 * 60 * 1000);
+  }
+  ```
+
+  Pick the 180 days without a save well beyond the longest a device of the app is normally left unused: a device that is only offline for a while gets retired, and has to rejoin when it comes back. A client whose data this device can't merge is refused on every run, and stays, with its files.
 
 > **Saving is up to the app.** Save after every exchange with a peer (after `applyChanges`, and before sending what `getChanges` gave): a document restored from an older save reuses version numbers its peers have already seen, and they won't converge (see `docs/design.md`).
 

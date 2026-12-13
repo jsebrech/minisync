@@ -1,7 +1,10 @@
 import { ConflictError } from "../errors.ts";
 import type { FileData, FileHandle, PutFileOptions, RemoteFileHandle, RemoteStore } from "../types.ts";
 
-const DATA_URI_PREFIX = "data:text/plain;base64,";
+const URL_PREFIX = "memory://";
+/** every MemoryStore, by its id in its urls, so that a store can download another's urls (as peers do) */
+const stores = new Map<number, WeakRef<MemoryStore>>();
+let nextStoreID = 1;
 
 /** A folder in a MemoryStore: file names map to contents, folder names to nested folders */
 export interface MemoryFolder {
@@ -10,15 +13,19 @@ export interface MemoryFolder {
 
 /**
  * Memory-based store mostly useful for testing.
+ * Its urls (`memory://{store}/{path}`) refer to the file in its store: they download its current contents, and fail
+ * once it is deleted.
  */
 export class MemoryStore implements RemoteStore {
     readonly files: MemoryFolder;
+    readonly #id = nextStoreID++;
     /** per file, its revision and the contents it had at that revision (a file changed in `files` gets a new one) */
     private readonly revisions = new Map<string, { revision: string, contents: string }>();
     private nextRevision = 1;
 
     constructor(files: MemoryFolder = {}) {
         this.files = files;
+        stores.set(this.#id, new WeakRef(this));
     }
 
     public async getFile(file: FileHandle): Promise<FileData|null> {
@@ -52,7 +59,7 @@ export class MemoryStore implements RemoteStore {
         return {
             path: file.path,
             fileName: file.fileName,
-            url: DATA_URI_PREFIX + btoa(file.contents),
+            url: URL_PREFIX + this.#id + "/" + [...file.path, file.fileName].map(encodeURIComponent).join("/"),
             revision
         };
     }
@@ -65,12 +72,21 @@ export class MemoryStore implements RemoteStore {
             .map((fileName) => ({ path, fileName }));
     }
 
+    public async deleteFile(file: FileHandle): Promise<void> {
+        const folder = this.valueAtPath(file.path);
+        if (typeof folder === "object" && typeof folder[file.fileName] === "string") delete folder[file.fileName];
+        this.revisions.delete(keyOf(file));
+    }
+
     public async canDownloadUrl(url: string): Promise<boolean> {
-        return url.startsWith("data:text") && !!(await this.downloadUrl(url));
+        return !!storeAndPathOf(url);
     }
 
     public async downloadUrl(url: string): Promise<string> {
-        return atob(url.substring(DATA_URI_PREFIX.length));
+        const target = storeAndPathOf(url);
+        const file = target && await target.store.getFile(target.file);
+        if (!file) throw new Error(`unable to download ${url}: no such file`);
+        return file.contents;
     }
 
     /** The revision of a file with these contents, a new one if it was changed outside the store */
@@ -95,4 +111,13 @@ export class MemoryStore implements RemoteStore {
 
 function keyOf(file: FileHandle): string {
     return [...file.path, file.fileName].join("/");
+}
+
+/** The store and the file a MemoryStore url refers to, or null if it isn't one */
+function storeAndPathOf(url: string): { store: MemoryStore, file: FileHandle } | null {
+    if (!url.startsWith(URL_PREFIX)) return null;
+    const [id, ...path] = url.slice(URL_PREFIX.length).split("/").map(decodeURIComponent);
+    const store = stores.get(Number(id))?.deref();
+    const fileName = path.pop();
+    return store && fileName ? { store, file: { path, fileName } } : null;
 }

@@ -8,3 +8,18 @@ export class ConflictError extends Error {
         this.name = "ConflictError";
     }
 }
+
+/**
+ * Thrown by `saveRemote` and `createFromRemote` for a client that was retired from the store (with `retireClient`):
+ * nothing was written to the master index.
+ */
+export class RetiredError extends Error {
+    /** the retired client */
+    readonly clientID: string;
+
+    constructor(clientID: string) {
+        super(`client ${clientID} was retired from the store`);
+        this.name = "RetiredError";
+        this.clientID = clientID;
+    }
+}

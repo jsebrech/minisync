@@ -5,8 +5,9 @@ import * as minisync from "../../src/minisync.ts";
 import type { Document } from "../../src/document.ts";
 import { RemoteSync } from "../../src/storage/remote.ts";
 import { type MemoryFolder, MemoryStore } from "../../src/storage/stores/memorystore.ts";
-import { ConflictError } from "../../src/storage/errors.ts";
-import type { FileData, FileHandle, PutFileOptions, RemoteFileHandle } from "../../src/storage/types.ts";
+import { readFileSync } from "node:fs";
+import { ConflictError, RetiredError } from "../../src/storage/errors.ts";
+import type { FileData, FileHandle, MasterIndex, PutFileOptions, RemoteFileHandle } from "../../src/storage/types.ts";
 
 describe("storage - remote sync", () => {
 
@@ -60,7 +61,7 @@ describe("storage - remote sync", () => {
         assert.equal(typeOf(clientEntry), "object");
         assert.equal(clientEntry.label, "Bob");
         assert.equal(typeOf(clientEntry.lastReceived), "string");
-        assert.match(clientEntry.url, /^data:/);
+        assert.match(clientEntry.url, /^memory:/);
 
         const clientIndex = await sync.getClientIndex(document.getID(), document.getClientID());
         assert.equal(typeOf(clientIndex), "object");
@@ -102,7 +103,7 @@ describe("storage - remote sync", () => {
         assert.equal(clientIndex.parts.length, 1);
         assert.equal(clientIndex.parts[0].id, 0);
         assert.equal(clientIndex.parts[0].toVersion, document.getDocVersion());
-        assert.match(clientIndex.parts[0].url ?? "", /^data:/);
+        assert.match(clientIndex.parts[0].url ?? "", /^memory:/);
 
         const partFile = await store.getFile({
             path: ["documents", "document-" + document.getID(), "client-" + document.getClientID()],
@@ -370,21 +371,7 @@ describe("storage - remote sync", () => {
             return next;
         };
 
-        /** the client folders of the store that an operation reads */
-        const foldersRead = async (operation: () => Promise<unknown>) => {
-            const getFile = mock.method(store, "getFile");
-            const downloadUrl = mock.method(store, "downloadUrl");
-            try {
-                await operation();
-                return [
-                    ...getFile.mock.calls.map((call) => call.arguments[0].path.join("/")),
-                    ...downloadUrl.mock.calls.map((call) => call.arguments[0]),
-                ].filter((path) => path.includes("client-"));
-            } finally {
-                getFile.mock.restore();
-                downloadUrl.mock.restore();
-            }
-        };
+        const foldersRead = (operation: () => Promise<unknown>) => clientFoldersRead(store, operation);
 
         it("lets readers that are up to date or behind, and a peer, converge, and readers skip the old id", async () => {
             const old = minisync.create({ rows: ["A"] });
@@ -542,8 +529,8 @@ describe("storage - remote sync", () => {
 
         it("keeps the newer latestUpdate of a peer", async () => {
             const { deviceA, deviceB } = await twoDevices();
-            const older = { clientID: "X", updated: "20260101000000000", version: "1" };
-            const newer = { clientID: "X", updated: "20260201000000000", version: "2" };
+            const older = { clientID: "X", updated: "2026-01-01T00:00:00.000Z", version: "1" };
+            const newer = { clientID: "X", updated: "2026-02-01T00:00:00.000Z", version: "2" };
             deviceA.addPeer({ ...peerP, latestUpdate: newer });
             deviceB.addPeer({ ...peerP, latestUpdate: older });
             await sync.saveRemote(deviceA);
@@ -825,7 +812,7 @@ describe("storage - remote sync", () => {
             deviceB.get("/foo").push("B");
             await alice.saveRemote(deviceB, { clientName: "Tablet" });
             const byID = (a: { clientID: string }, b: { clientID: string }) => a.clientID < b.clientID ? -1 : 1;
-            assert.deepEqual((await alice.listClients(deviceA)).sort(byID), [
+            assert.deepEqual((await alice.listClients(deviceA)).map(({ clientID, label, ours }) => ({ clientID, label, ours })).sort(byID), [
                 { clientID: deviceA.getClientID(), label: "Laptop", ours: true },
                 { clientID: deviceB.getClientID(), label: "Tablet", ours: false },
             ].sort(byID));
@@ -844,7 +831,585 @@ describe("storage - remote sync", () => {
             assert.deepEqual(await alice.listPeers(deviceA), [{ url: "test://peer1/master-index.json", label: "Bob" }]);
         });
     });
+
+    describe("updated in the master index", () => {
+
+        it("writes the time of each save into the client's entry", async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+            const { deviceA } = await twoDevices();
+            await sync.saveRemote(deviceA);
+            const clientIndex = await sync.getClientIndex(deviceA.getID(), deviceA.getClientID());
+            const entry = (await sync.getMasterIndex(deviceA.getID())).clients[deviceA.getClientID()];
+            assert.match(entry.updated, ISO);
+            assert.equal(clientIndex.updated, new Date(clientIndex.updated).toISOString());
+            assert.equal(entry.updated, clientIndex.updated);
+        });
+
+    });
+
+    it("skips a client with a part without a url when merging, instead of applying the parts after the gap", async () => {
+        store = new MemoryStore();
+        sync = new RemoteSync(store);
+        const writer = minisync.create({ rows: ["A"] });
+        await sync.saveRemote(writer);
+        const reader = await sync.createFromRemote(writer.getID());
+        for (const row of ["B", "C"]) {
+            writer.get("/rows").push(row);
+            await sync.saveRemote(writer, { partSizeLimit: 1 });
+        }
+        const handle = { path: ["documents", "document-" + writer.getID(), "client-" + writer.getClientID()], fileName: "client-index.json" };
+        const clientIndex = JSON.parse((await store.getFile(handle))!.contents);
+        const url = clientIndex.parts[1].url;
+        clientIndex.parts[1].url = null;
+        await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
+        await sync.mergeFromRemoteClients(reader);
+        assert.deepEqual(reader.get("/rows").getData(), ["A"]);
+        // once the part is there again, nothing is missing
+        clientIndex.parts[1].url = url;
+        await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
+        await sync.mergeFromRemoteClients(reader);
+        assert.deepEqual(reader.get("/rows").getData(), ["A", "B", "C"]);
+    });
+
+    describe("retiring clients", () => {
+
+        let pausing: PausingStore;
+        let syncA: RemoteSync;
+        let syncB: RemoteSync;
+
+        beforeEach(() => {
+            pausing = new PausingStore();
+            syncA = new RemoteSync(pausing);
+            syncB = new RemoteSync(pausing);
+        });
+
+        const masterIndex = (document: Document) => syncA.getMasterIndex(document.getID());
+        const folderOf = (document: Document, clientID: string) =>
+            ((pausing.files.documents as MemoryFolder)["document-" + document.getID()] as MemoryFolder)["client-" + clientID] as MemoryFolder;
+        const filesIn = async (document: Document, clientID: string) =>
+            (await pausing.listFiles(["documents", "document-" + document.getID(), "client-" + clientID])).map((f) => f.fileName).sort();
+        /** rewrites the master index in the store, as specs do to set times back */
+        const editMasterIndex = async (document: Document, edit: (index: MasterIndex) => void) => {
+            const index = await masterIndex(document);
+            edit(index);
+            const folder = (pausing.files.documents as MemoryFolder)["document-" + document.getID()] as MemoryFolder;
+            folder["master-index.json"] = JSON.stringify(index);
+        };
+
+        /**
+         * Device A and device B (each with a RemoteSync of its own) saved, and B saved an edit after that ("B"),
+         * which A merged and saved (in a part of its own, so that its next save can have nothing to write)
+         */
+        async function aMergedB() {
+            const { deviceA: a, deviceB: b } = await twoDevices();
+            await syncA.saveRemote(a);
+            await syncB.saveRemote(b);
+            b.get("/foo").push("B");
+            await syncB.saveRemote(b, { partSizeLimit: 1 });
+            await syncA.mergeFromRemoteClients(a);
+            await syncA.saveRemote(a, { partSizeLimit: 1 });
+            return { a, b };
+        }
+
+        describe("retireClient", () => {
+
+            it("marks the client as retired, deletes nothing, and readers converge without reading it", async () => {
+                const { deviceA: a, deviceB: b } = await twoDevices();
+                await syncA.saveRemote(a);
+                await syncB.saveRemote(b, { clientName: "Phone" });
+                // a reader that is behind
+                const behind = await syncA.createFromRemote(a.getID());
+                await new RemoteSync(pausing).saveRemote(behind);
+                b.get("/foo").push("B");
+                await syncB.saveRemote(b, { partSizeLimit: 1 });
+                await syncA.mergeFromRemoteClients(a);
+                await syncA.saveRemote(a);
+                const filesBefore = await filesIn(a, b.getClientID());
+
+                await syncA.retireClient(a, b.getClientID());
+
+                const index = await masterIndex(a);
+                // still listed, with its entry as it was, and marked as retired
+                const retired = index.clients[b.getClientID()];
+                assert.equal(retired.label, "Phone");
+                assert.equal(retired.retired!.by, a.getClientID());
+                assert.match(retired.retired!.at, ISO);
+                assert.equal(typeof retired.updated, "string");
+                assert.deepEqual(await filesIn(a, b.getClientID()), filesBefore, "nothing deleted");
+                // the reader that is behind gets B's edit without reading B
+                const read = await clientFoldersRead(pausing, () => syncA.mergeFromRemoteClients(behind));
+                assert.ok(!read.some((f) => f.includes("client-" + b.getClientID())));
+                assert.deepEqual(behind.get("/foo").getData(), ["A", "B"]);
+                // and so does a new client
+                assert.deepEqual((await syncA.createFromRemote(a.getID())).get("/foo").getData(), ["A", "B"]);
+            });
+
+            describe("refuses, and changes nothing", () => {
+
+                const refuses = async (retiring: Promise<void>, message: RegExp) => {
+                    const before = structuredClone(pausing.files);
+                    await assert.rejects(retiring, message);
+                    assert.deepEqual(pausing.files, before, "nothing changed");
+                };
+
+                it("for a document that was never saved to the store", async () => {
+                    const { b } = await aMergedB();
+                    const neverSaved = await syncA.createFromRemote(b.getID());
+                    await refuses(syncA.retireClient(neverSaved, b.getClientID()), /saveRemote/);
+                });
+
+                it("for a client with unmerged data", async () => {
+                    const { a, b } = await aMergedB();
+                    b.get("/foo").push("C");
+                    await syncB.saveRemote(b);
+                    await refuses(syncA.retireClient(a, b.getClientID()), /merge/);
+                });
+
+                it("for a client whose client index is ahead of its master index entry", async () => {
+                    const { a, b } = await aMergedB();
+                    b.get("/foo").push("C");
+                    pausing.conflictsFor("master-index.json", 3);
+                    await assert.rejects(syncB.saveRemote(b));
+                    await refuses(syncA.retireClient(a, b.getClientID()), /merge/);
+                });
+
+                it("for a document with unsaved edits", async () => {
+                    const { a, b } = await aMergedB();
+                    a.get("/foo").push("D");
+                    await refuses(syncA.retireClient(a, b.getClientID()), /saveRemote/);
+                });
+
+                it("for a peer's client id, and an unknown id", async () => {
+                    const { a } = await aMergedB();
+                    const peer = minisync.create(a.getChanges());
+                    peer.get("/foo").push("P");
+                    a.applyChanges(peer.getChangesForClient(a.getClientID()));
+                    await syncA.saveRemote(a);
+                    await refuses(syncA.retireClient(a, peer.getClientID()), /not a client of this store/);
+                    await refuses(syncA.retireClient(a, "unknown"), /not a client of this store/);
+                });
+
+                it("for the document's own client", async () => {
+                    const { a } = await aMergedB();
+                    await refuses(syncA.retireClient(a, a.getClientID()), /own client/);
+                });
+
+                it("for a store without revisions", async () => {
+                    pausing = new PausingStore({}, { revisions: false, enforce: false });
+                    syncA = new RemoteSync(pausing);
+                    syncB = new RemoteSync(pausing);
+                    const { a, b } = await aMergedB();
+                    await refuses(syncA.retireClient(a, b.getClientID()), /revision/);
+                });
+
+            });
+
+            it("works after a merge of the client that brought nothing new, without saving again", async () => {
+                const { a, b } = await aMergedB();
+                // C's edit reaches A and B directly: B's version moves, and B's chain then has nothing new for A
+                const c = minisync.create(a.getChanges());
+                c.set("/c", 1);
+                a.applyChanges(c.getChangesForClient(a.getClientID()));
+                b.applyChanges(c.getChangesForClient(b.getClientID()));
+                await syncA.saveRemote(a);
+                await syncB.saveRemote(b);
+                const version = a.getDocVersion();
+                await syncA.mergeFromRemoteClients(a);
+                assert.equal(a.getDocVersion(), version, "nothing new");
+                await syncA.retireClient(a, b.getClientID());
+                assert.ok((await masterIndex(a)).clients[b.getClientID()].retired);
+            });
+
+            it("moves latestUpdate to the document's save when it pointed to the retired client, and peers converge", async () => {
+                const { deviceA: a, deviceB: b } = await twoDevices();
+                await syncA.saveRemote(a);
+                await syncB.saveRemote(b);
+                const peerSync = new RemoteSync(new MemoryStore());
+                const peer = await peerSync.createFromUrl((await masterIndex(a)).url!);
+                await peerSync.saveRemote(peer);
+                // B syncs directly with A, then saves last: A's merge of B's chain brings nothing new
+                b.get("/foo").push("B");
+                a.applyChanges(b.getChangesForClient(a.getClientID()));
+                await syncA.saveRemote(a, { partSizeLimit: 1 });
+                await syncB.saveRemote(b);
+                assert.equal((await masterIndex(a)).latestUpdate!.clientID, b.getClientID());
+                await syncA.mergeFromRemoteClients(a);
+                assert.equal(await syncA.saveRemote(a), null, "nothing to write");
+
+                await syncA.retireClient(a, b.getClientID());
+
+                const latest = (await masterIndex(a)).latestUpdate!;
+                assert.equal(latest.clientID, a.getClientID());
+                assert.equal(latest.version, a.getDocVersion());
+                await peerSync.mergeFromRemotePeers(peer);
+                assert.deepEqual(peer.get("/foo").getData(), ["A", "B"]);
+                const newPeer = await peerSync.createFromUrl((await masterIndex(a)).url!);
+                assert.deepEqual(newPeer.get("/foo").getData(), ["A", "B"]);
+            });
+
+            it("leaves latestUpdate alone when it points to another client", async () => {
+                const { a, b } = await aMergedB();
+                const c = await new RemoteSync(pausing).createFromRemote(a.getID());
+                c.get("/foo").push("C");
+                await new RemoteSync(pausing).saveRemote(c);
+                await syncA.retireClient(a, b.getClientID());
+                assert.equal((await masterIndex(a)).latestUpdate!.clientID, c.getClientID());
+            });
+
+            it("sets the document's entry and latestUpdate to its saved chain after a failed master index write", async () => {
+                const { deviceA: a, deviceB: b } = await twoDevices();
+                await syncA.saveRemote(a);
+                await syncB.saveRemote(b);
+                const behind = await syncA.createFromRemote(a.getID());
+                await new RemoteSync(pausing).saveRemote(behind);
+                const peerSync = new RemoteSync(new MemoryStore());
+                const peer = await peerSync.createFromUrl((await masterIndex(a)).url!);
+                await peerSync.saveRemote(peer);
+                b.get("/foo").push("B");
+                await syncB.saveRemote(b);
+                await syncA.mergeFromRemoteClients(a);
+                pausing.conflictsFor("master-index.json", 3);
+                await assert.rejects(syncA.saveRemote(a, { partSizeLimit: 1 }));
+                assert.equal(await syncA.saveRemote(a), null, "nothing to write");
+
+                await syncA.retireClient(a, b.getClientID());
+
+                const index = await masterIndex(a);
+                assert.equal(index.clients[a.getClientID()].lastReceived, a.getDocVersion());
+                assert.deepEqual([index.latestUpdate!.clientID, index.latestUpdate!.version], [a.getClientID(), a.getDocVersion()]);
+                await syncA.mergeFromRemoteClients(behind);
+                assert.deepEqual(behind.get("/foo").getData(), ["A", "B"]);
+                await peerSync.mergeFromRemotePeers(peer);
+                assert.deepEqual(peer.get("/foo").getData(), ["A", "B"]);
+            });
+
+            it("throws, with nothing retired, when a save of the client commits just before the retirement", async () => {
+                const { a, b } = await aMergedB();
+                // the retirement read the master index and B's client index, and is about to write
+                const paused = pausing.pauseAfterReading("client-index.json");
+                const retiring = syncA.retireClient(a, b.getClientID());
+                await paused.reached;
+                b.get("/foo").push("C");
+                await syncB.saveRemote(b);
+                paused.resume();
+                await assert.rejects(retiring, /merge/);
+                assert.ok(!(await masterIndex(a)).clients[b.getClientID()].retired);
+                assert.ok((await masterIndex(a)).clients[b.getClientID()]);
+            });
+
+            it("writes nothing for a client that is already retired, also when two devices retire it at once", async () => {
+                const { a, b } = await aMergedB();
+                const c = await new RemoteSync(pausing).createFromRemote(a.getID());
+                const syncC = new RemoteSync(pausing);
+                await syncC.saveRemote(c);
+                const paused = pausing.pauseAfterReading("master-index.json");
+                const retiringA = syncA.retireClient(a, b.getClientID());
+                await paused.reached;
+                const writes = pausing.writesOf("master-index.json");
+                await syncC.retireClient(c, b.getClientID());
+                paused.resume();
+                await retiringA;
+                assert.equal(pausing.writesOf("master-index.json"), writes + 1, "only C's retirement wrote");
+                assert.equal((await masterIndex(a)).clients[b.getClientID()].retired!.by, c.getClientID());
+                await syncA.retireClient(a, b.getClientID());
+                assert.equal(pausing.writesOf("master-index.json"), writes + 1);
+            });
+
+        });
+
+        describe("listClients", () => {
+
+            it("gives each client's updated, and leaves out the retired ones", async () => {
+                const { a, b } = await aMergedB();
+                const before = await syncA.listClients(a);
+                const index = await masterIndex(a);
+                for (const client of before) assert.equal(client.updated, index.clients[client.clientID].updated);
+                assert.equal(before.length, 2);
+                await syncA.retireClient(a, b.getClientID());
+                assert.deepEqual((await syncA.listClients(a)).map((c) => c.clientID), [a.getClientID()]);
+            });
+
+            it("lists the retired clients too with includeRetired, after the others", async () => {
+                const { a, b } = await aMergedB();
+                await syncB.saveRemote(b, { clientName: "Phone" });
+                const updated = (await masterIndex(a)).clients[b.getClientID()].updated;
+                await syncA.retireClient(a, b.getClientID());
+                const listed = await syncA.listClients(a, { includeRetired: true });
+                assert.equal(listed.length, 2);
+                assert.equal(listed[0].clientID, a.getClientID());
+                assert.equal(listed[0].retired, undefined);
+                const { retired, ...rest } = listed[1];
+                assert.deepEqual(rest, { clientID: b.getClientID(), label: "Phone", ours: false, updated });
+                assert.equal(retired!.by, a.getClientID());
+                assert.match(retired!.at, ISO);
+            });
+
+        });
+
+        describe("RetiredError", () => {
+
+            async function retiredB() {
+                const { a, b } = await aMergedB();
+                await syncA.retireClient(a, b.getClientID());
+                return { a, b };
+            }
+
+            it("is thrown by a save of a retired client, which writes nothing to the master index", async () => {
+                const { a, b } = await retiredB();
+                const index = await masterIndex(a);
+                const writes = pausing.writesOf("master-index.json");
+                b.get("/foo").push("C");
+                await assert.rejects(syncB.saveRemote(b), (e) => e instanceof RetiredError && e.clientID === b.getClientID());
+                assert.equal(pausing.writesOf("master-index.json"), writes);
+                assert.deepEqual(await masterIndex(a), index);
+            });
+
+            it("is thrown by a save with nothing to write that renames, and the label is unchanged", async () => {
+                const { a, b } = await retiredB();
+                await editMasterIndex(a, (index) => { index.label = "Alice"; });
+                await assert.rejects(syncB.saveRemote(b, { clientName: "Phone 2" }), RetiredError);
+                await assert.rejects(syncB.saveRemote(b, { label: "Mallory" }), RetiredError);
+                assert.equal((await masterIndex(a)).label, "Alice");
+            });
+
+            it("is thrown before writing anything by a retired client whose files were deleted", async () => {
+                const { a, b } = await retiredB();
+                await syncA.deleteRetiredClient(a, b.getClientID());
+                const before = structuredClone(pausing.files);
+                b.get("/foo").push("C");
+                await assert.rejects(syncB.saveRemote(b), RetiredError);
+                assert.deepEqual(pausing.files, before, "nothing written");
+            });
+
+            it("is thrown, and not the two-writers error, when the client index is deleted during the save", async () => {
+                const { a, b } = await retiredB();
+                b.get("/foo").push("C");
+                const paused = pausing.pauseAfterReading("client-index.json");
+                const saving = syncB.saveRemote(b);
+                await paused.reached;
+                delete folderOf(a, b.getClientID())["client-index.json"];
+                paused.resume();
+                await assert.rejects(saving, RetiredError);
+            });
+
+            it("is thrown by createFromRemote as a retired client", async () => {
+                const { a, b } = await retiredB();
+                await assert.rejects(syncA.createFromRemote(a.getID(), b.getClientID()), RetiredError);
+            });
+
+        });
+
+        describe("deleteRetiredClient", () => {
+
+            async function retiredB() {
+                const { a, b } = await aMergedB();
+                await syncA.retireClient(a, b.getClientID());
+                // a part that no client index lists
+                folderOf(a, b.getClientID())["part-00000009.json"] = "{}";
+                return { a, b };
+            }
+
+            it("deletes every file in the client's folder, and leaves it retired, and readers converge", async () => {
+                const { a, b } = await retiredB();
+                assert.ok((await filesIn(a, b.getClientID())).length >= 3);
+                await syncA.deleteRetiredClient(a, b.getClientID());
+                assert.deepEqual(await filesIn(a, b.getClientID()), []);
+                assert.ok((await masterIndex(a)).clients[b.getClientID()].retired);
+                assert.deepEqual((await syncA.createFromRemote(a.getID())).get("/foo").getData(), ["A", "B"]);
+            });
+
+            it("refuses, and deletes nothing, for a client in clients, a peer's client id, and an unknown id", async () => {
+                const { a } = await aMergedB();
+                const peer = minisync.create(a.getChanges());
+                a.applyChanges(peer.getChangesForClient(a.getClientID()));
+                const before = structuredClone(pausing.files);
+                for (const clientID of [a.getClientID(), peer.getClientID(), "unknown"]) {
+                    await assert.rejects(syncA.deleteRetiredClient(a, clientID), /not retired/);
+                }
+                assert.deepEqual(pausing.files, before);
+            });
+
+            it("throws when a delete fails, and a second call finishes the job, deleting the client index last", async () => {
+                for (let n = 1; ; n++) {
+                    pausing = new PausingStore();
+                    syncA = new RemoteSync(pausing);
+                    syncB = new RemoteSync(pausing);
+                    const { a, b } = await retiredB();
+                    const count = (await filesIn(a, b.getClientID())).length;
+                    if (n > count) break;
+                    pausing.failDelete(n);
+                    await assert.rejects(syncA.deleteRetiredClient(a, b.getClientID()), /delete failed/);
+                    const left = await filesIn(a, b.getClientID());
+                    assert.ok(left.includes("client-index.json"), `the client index is deleted last (n = ${n})`);
+                    await syncA.deleteRetiredClient(a, b.getClientID());
+                    assert.deepEqual(await filesIn(a, b.getClientID()), [], `n = ${n}`);
+                }
+            });
+
+            it("lets a second call delete the part that a retired client writes after the listing", async () => {
+                const { a, b } = await retiredB();
+                b.get("/foo").push("C");
+                // B read its client index, and is about to write its part
+                const paused = pausing.pauseAfterReading("client-index.json");
+                const saving = syncB.saveRemote(b, { partSizeLimit: 1 });
+                await paused.reached;
+                await syncA.deleteRetiredClient(a, b.getClientID());
+                paused.resume();
+                await assert.rejects(saving, RetiredError);
+                assert.equal((await filesIn(a, b.getClientID())).length, 1, "the part");
+                await syncA.deleteRetiredClient(a, b.getClientID());
+                assert.deepEqual(await filesIn(a, b.getClientID()), []);
+            });
+
+        });
+
+        describe("the recipe of the readme", () => {
+
+            /** the readme's code: `cleanUpClients(doc)`, and the rejoin handler */
+            const readmeCode = (remote: RemoteSync, options: object) => {
+                const readme = readFileSync(new URL("../../readme.md", import.meta.url), "utf8");
+                const code = (name: string) => {
+                    const start = readme.indexOf("async function " + name);
+                    assert.ok(start >= 0, `the readme has ${name}`);
+                    return readme.slice(start, readme.indexOf("```", start));
+                };
+                // the readme's code is JavaScript that runs as it is
+                // (local saves are left out here)
+                const local = { saveLocal: async () => {} };
+                // eslint-disable-next-line @typescript-eslint/no-implied-eval
+                return new Function("remote", "local", "options", "minisync",
+                    code("cleanUpClients") + "\n" + code("rejoin") + "\nreturn { cleanUpClients, rejoin };"
+                )(remote, local, options, minisync) as {
+                    cleanUpClients: (doc: Document) => Promise<void>,
+                    rejoin: (doc: Document) => Promise<Document>
+                };
+            };
+            const setUpdated = (document: Document, clientID: string, days: number) =>
+                editMasterIndex(document, (index) => { index.clients[clientID].updated = daysAgo(days); });
+            const setRetired = (document: Document, clientID: string, days: number) =>
+                editMasterIndex(document, (index) => { index.clients[clientID].retired!.at = daysAgo(days); });
+
+            /** a device of the user, that joined from this document, and saved an edit (that the others haven't merged) */
+            async function device(of: Document, key: string) {
+                const sync = new RemoteSync(pausing);
+                const document = minisync.create(of.getChanges());
+                document.set("/" + key, true);
+                await sync.saveRemote(document);
+                return { document, sync };
+            }
+
+            it("retires the clients that haven't saved for 180 days, and leaves the others alone", async () => {
+                const { a } = await aMergedB();
+                // its data is only in its own chain, until the recipe merges it
+                const stale = await device(a, "stale");
+                const recent = await device(a, "recent");
+                await setUpdated(a, stale.document.getClientID(), 181);
+                await setUpdated(a, recent.document.getClientID(), 179);
+                await setUpdated(a, a.getClientID(), 1000);
+                await readmeCode(syncA, {}).cleanUpClients(a);
+                const index = await masterIndex(a);
+                assert.deepEqual(retiredIn(index), [stale.document.getClientID()]);
+                assert.ok(index.clients[a.getClientID()]);
+                assert.ok(index.clients[recent.document.getClientID()]);
+                assert.equal(a.get("/stale"), true, "its data is merged");
+            });
+
+            it("deletes the files of a client retired 30 to 180 days ago", async () => {
+                const { a } = await aMergedB();
+                const devices = [await device(a, "29"), await device(a, "31"), await device(a, "181")];
+                await syncA.mergeFromRemoteClients(a);
+                await syncA.saveRemote(a);
+                for (const [i, days] of [29, 31, 181].entries()) {
+                    await syncA.retireClient(a, devices[i].document.getClientID());
+                    await setRetired(a, devices[i].document.getClientID(), days);
+                }
+                await readmeCode(syncA, {}).cleanUpClients(a);
+                const counts = await Promise.all(devices.map(({ document }) => filesIn(a, document.getClientID())));
+                assert.deepEqual(counts.map((files) => files.length > 0), [true, false, true]);
+            });
+
+            it("logs a refusal, and goes on with the other clients", async () => {
+                const { a } = await aMergedB();
+                const broken = await device(a, "broken");
+                const stale = await device(a, "stale");
+                // its data can't be merged here
+                delete folderOf(a, broken.document.getClientID())["part-00000000.json"];
+                await setUpdated(a, broken.document.getClientID(), 181);
+                await setUpdated(a, stale.document.getClientID(), 181);
+                const clientIDs = Object.keys((await masterIndex(a)).clients);
+                assert.ok(clientIDs.indexOf(broken.document.getClientID()) < clientIDs.indexOf(stale.document.getClientID()));
+                const warn = mock.method(console, "warn", () => {});
+                const error = mock.method(console, "error", () => {});
+                try {
+                    await readmeCode(syncA, {}).cleanUpClients(a);
+                    assert.equal(warn.mock.callCount(), 1);
+                } finally {
+                    warn.mock.restore();
+                    error.mock.restore();
+                }
+                const index = await masterIndex(a);
+                assert.deepEqual(retiredIn(index), [stale.document.getClientID()]);
+            });
+
+            it("makes a device it retired rejoin at its next save, and every reader converges", async () => {
+                const { a, b } = await aMergedB();
+                const reader = await new RemoteSync(pausing).createFromRemote(a.getID());
+                await new RemoteSync(pausing).saveRemote(reader);
+                await setUpdated(a, b.getClientID(), 181);
+                await readmeCode(syncA, {}).cleanUpClients(a);
+                // B comes back, with an edit
+                b.get("/foo").push("C");
+                const { rejoin } = readmeCode(syncB, {});
+                let doc = b;
+                try {
+                    await syncB.saveRemote(doc, {});
+                } catch (e) {
+                    if (!(e instanceof RetiredError)) throw e;
+                    doc = await rejoin(doc);
+                }
+                assert.notEqual(doc.getClientID(), b.getClientID());
+                for (const document of [a, reader]) {
+                    await syncA.mergeFromRemoteClients(document);
+                    assert.deepEqual(document.get("/foo").getData(), ["A", "B", "C"]);
+                }
+                assert.deepEqual((await syncA.createFromRemote(a.getID())).get("/foo").getData(), ["A", "B", "C"]);
+            });
+
+        });
+
+    });
+
 });
+
+/** The client folders of a store that an operation reads */
+async function clientFoldersRead(store: MemoryStore, operation: () => Promise<unknown>): Promise<string[]> {
+    const getFile = mock.method(store, "getFile");
+    const downloadUrl = mock.method(store, "downloadUrl");
+    try {
+        await operation();
+        return [
+            ...getFile.mock.calls.map((call) => call.arguments[0].path.join("/")),
+            ...downloadUrl.mock.calls.map((call) => call.arguments[0]),
+        ].filter((path) => path.includes("client-"));
+    } finally {
+        getFile.mock.restore();
+        downloadUrl.mock.restore();
+    }
+}
+
+/** The ids of the retired clients in a master index */
+function retiredIn(index: MasterIndex): string[] {
+    return Object.keys(index.clients).filter((clientID) => index.clients[clientID].retired);
+}
+
+/** An ISO timestamp, in UTC to the millisecond, as the stores' times are */
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/** The ISO timestamp of this many days ago */
+function daysAgo(days: number): string {
+    return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
 
 /** Two devices of the same user, with documents of their own (different client ids) */
 async function twoDevices() {
@@ -895,6 +1460,7 @@ class PausingStore extends MemoryStore {
     private conflicts = new Map<string, number>();
     private writes = new Map<string, number>();
     private lostReply?: string;
+    private deletes?: { count: number, failAt: number };
     private readonly options: { revisions: boolean, enforce: boolean };
 
     constructor(files: MemoryFolder = {}, options = { revisions: true, enforce: true }) {
@@ -919,6 +1485,16 @@ class PausingStore extends MemoryStore {
     /** The next write of a file with this name is done, but then fails as if the reply was lost */
     public loseReplyOf(fileName: string) {
         this.lostReply = fileName;
+    }
+
+    /** The n-th delete from now fails, without deleting */
+    public failDelete(n: number) {
+        this.deletes = { count: 0, failAt: n };
+    }
+
+    public async deleteFile(file: FileHandle): Promise<void> {
+        if (this.deletes && ++this.deletes.count === this.deletes.failAt) throw new Error("delete failed");
+        return super.deleteFile(file);
     }
 
     /** How many times a file with this name was written */

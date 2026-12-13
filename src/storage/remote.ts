@@ -3,10 +3,9 @@ import { defaultLogger, type Logger } from "../logging.ts";
 import {
     type ChangesObject, type ClientID, type LatestUpdate, ObjectDataType, type ObjectID, type Peer
 } from "../types.ts";
-import { dateToString } from "../time-utils.ts";
-import { ConflictError } from "./errors.ts";
+import { ConflictError, RetiredError } from "./errors.ts";
 import type {
-    ClientIndex, ClientInfo, FileData, FileHandle, MasterIndex, PeerInfo, ProgressFunction,
+    ClientIndex, ClientInfo, FileData, FileHandle, ListClientsOptions, MasterIndex, PeerInfo, ProgressFunction,
     RemoteClientIndex, RemoteStore
 } from "./types.ts";
 
@@ -69,6 +68,8 @@ export class RemoteSync {
         };
         const clientIndexFile = await this.store.getFile(clientIndexHandle);
         let clientIndex = parseJsonAs<ClientIndex>(clientIndexFile, ObjectDataType.ClientIndex);
+        // a first save, or a client whose files were deleted after it was retired: that one writes nothing
+        if (!clientIndexFile) await this.throwIfRetired(document);
         // the client index has only one writer: this document. When someone else wrote it since this document did,
         // another document saves under the same client id, and saving would overwrite its parts.
         // (a missing client index is no other writer: its files were deleted, and this save starts them again)
@@ -133,7 +134,7 @@ export class RemoteSync {
         writeToPart.url = remotePartFile.url;
         // update the client index and master index
         clientIndex.latest = writeToPart.toVersion;
-        clientIndex.updated = dateToString(new Date());
+        clientIndex.updated = new Date().toISOString();
         if (options.clientName) clientIndex.clientName = options.clientName;
         let savedClientIndex;
         try {
@@ -141,7 +142,11 @@ export class RemoteSync {
                 { ...clientIndexHandle, contents: JSON.stringify(clientIndex) }, { ifRevision });
         } catch (e) {
             // not retried: the other writer's history can't be merged with this one
-            if (e instanceof ConflictError) throw twoWritersError(document);
+            // (or the client was retired, and its files deleted while it saved)
+            if (e instanceof ConflictError) {
+                await this.throwIfRetired(document);
+                throw twoWritersError(document);
+            }
             // the write may have happened with its reply lost: the next save takes the revision it reads
             revisions.delete(this.store);
             throw e;
@@ -166,6 +171,7 @@ export class RemoteSync {
      * @param forClientID Instead of restoring the latest version as a new client,
      * restore as this client ID from that client's remote version
      * @throws if a part file of that client is missing (a chain with a gap would silently lose its changes)
+     * @throws RetiredError if `forClientID` was retired
      */
     public async createFromRemote(
         documentID: ObjectID, forClientID ?: ObjectID
@@ -175,6 +181,7 @@ export class RemoteSync {
         for (let attempt = 1; ; attempt++) {
             // get our master index and find the right client's index
             const masterIndex = await this.getMasterIndex(documentID);
+            if (forClientID && masterIndex?.clients[forClientID]?.retired) throw new RetiredError(forClientID);
             const clientID = forClientID || masterIndex.latestUpdate!.clientID;
             const clientIndex = await this.getClientIndex(documentID, clientID);
             // get that client's data parts (changes object files), in parallel
@@ -248,8 +255,9 @@ export class RemoteSync {
         const masterIndex = await this.getMasterIndex(document.getID());
         const clientStates = document.getClientStates();
 
-        // filter to those clients we need to sync with (are newer than we've synced with)
+        // filter to those clients we need to sync with (are newer than we've synced with), never a retired one
         const clients = Object.entries(masterIndex.clients).filter(([clientID, client]) => {
+            if (client.retired) return false;
             const previous = clientStates.find((s) => s.clientID === clientID);
             return !previous || !previous.lastReceived || previous.lastReceived < client.lastReceived;
         }).map((v) => v[0]);
@@ -347,14 +355,110 @@ export class RemoteSync {
     }
 
     /**
-     * List this user's clients of a document, with their names, from the master index
+     * List this user's clients of a document, with their names and when they last saved, from the master index
      * (empty if the document was never saved to this store)
+     * @param options.includeRetired Also list the retired clients, after the others, with when and by whom
      */
-    public async listClients(document: Document): Promise<ClientInfo[]> {
+    public async listClients(
+        document: Document, { includeRetired = false }: ListClientsOptions = {}
+    ): Promise<ClientInfo[]> {
         const masterIndex = await this.getMasterIndex(document.getID());
-        return Object.entries(masterIndex?.clients ?? {}).map(([clientID, client]) => ({
-            clientID, label: client.label, ours: clientID === document.getClientID()
+        const clients: ClientInfo[] = Object.entries(masterIndex?.clients ?? {}).map(([clientID, client]) => ({
+            clientID, label: client.label, ours: clientID === document.getClientID(), updated: client.updated,
+            ...(client.retired ? { retired: { ...client.retired } } : {})
         }));
+        // the retired ones after the others
+        return [
+            ...clients.filter((client) => !client.retired),
+            ...(includeRetired ? clients.filter((client) => client.retired) : [])
+        ];
+    }
+
+    /**
+     * Retire one of this user's clients from the store: its entry in the master index is marked as retired,
+     * nobody reads it from then on, and its next save throws a `RetiredError`. Deletes nothing.
+     *
+     * Only when the document's saved chain has everything the client saved (merge it with `mergeFromRemoteClients`
+     * and `saveRemote` first), so that its data stays in a chain that readers read: the document has nothing
+     * unsaved, and has received everything the client saved. Retiring a client that is already retired does nothing.
+     * @throws (retiring nothing) with unsaved edits, when the document doesn't have the client's data, for the
+     * document's own client, for a client id that isn't one of this store's (such as a peer's), and for a store
+     * that gives no revisions (without conditional writes, a save of the client could undo the retirement)
+     */
+    public async retireClient(document: Document, clientID: ClientID): Promise<void> {
+        const unable = `unable to retire client ${clientID} of document ${document.getID()}`;
+        const ownID = document.getClientID();
+        if (clientID === ownID) throw new Error(`${unable}: it is the document's own client`);
+        await this.writeMasterIndex(document, async (masterIndex, file) => {
+            if (masterIndex.clients[clientID]?.retired) return false;
+            // read after the master index: a save that writes its client index later has to write the master
+            // index after this read too, so it either conflicts with the retirement or finds itself retired
+            const [saved, clientIndex] = file ? await Promise.all([
+                this.getClientIndex(document.getID(), ownID), this.getClientIndex(document.getID(), clientID)
+            ]) : [null, null];
+            // a merge after the save that brought nothing new leaves the version: the chain has what it received
+            if (saved?.latest !== document.getDocVersion()) {
+                throw new Error(`${unable}: the document has changes that aren't saved to this store. ` +
+                    "Call saveRemote(document) first.");
+            }
+            const entry = masterIndex.clients[clientID];
+            if (!entry && !clientIndex) {
+                throw new Error(`${unable}: it is not a client of this store (peers' clients are not retired)`);
+            }
+            if (file?.revision === undefined) {
+                throw new Error(`${unable}: the store gives no revision for the master index, ` +
+                    "so a save of the client could overwrite the retirement");
+            }
+            // the client index is written before the master index, and can be ahead of it
+            const latest = [entry?.lastReceived ?? "", clientIndex?.latest ?? ""].reduce((a, b) => a > b ? a : b);
+            const received = document.getClientStates().find((state) => state.clientID === clientID)?.lastReceived;
+            if (!received || received < latest) {
+                throw new Error(`${unable}: the document's last save doesn't have everything the client saved. ` +
+                    "Merge it (mergeFromRemoteClients) and save (saveRemote), then retire it.");
+            }
+            // the document's own entry, at least at the saved chain (a save with nothing to write doesn't write it)
+            const own = masterIndex.clients[ownID];
+            if (!own || own.lastReceived < saved.latest) {
+                if (!own) {
+                    throw new Error(`${unable}: the document isn't listed in the master index. ` +
+                        "Save it with changes first.");
+                }
+                masterIndex.clients[ownID] = { ...own, lastReceived: saved.latest, updated: saved.updated };
+            }
+            masterIndex.clients[clientID] = {
+                url: entry?.url ?? "",
+                lastReceived: latest,
+                label: entry?.label ?? clientIndex?.clientName ?? "",
+                updated: entry?.updated ?? clientIndex?.updated ?? "",
+                retired: { at: new Date().toISOString(), by: ownID }
+            };
+            // peers read only the latest update: never a retired client, nor an older chain of the document
+            const update = masterIndex.latestUpdate;
+            if (!update || update.clientID === clientID || (update.clientID === ownID && update.version < saved.latest)) {
+                masterIndex.latestUpdate = { clientID: ownID, updated: saved.updated, version: saved.latest };
+            }
+        });
+    }
+
+    /**
+     * Delete every file in the folder of a retired client (it stays listed as retired).
+     * Safe to call again, also after an interrupted call: it deletes what is left.
+     * @throws (deleting nothing) for a client that isn't retired
+     */
+    public async deleteRetiredClient(document: Document, clientID: ClientID): Promise<void> {
+        const masterIndex = await this.getMasterIndex(document.getID());
+        if (!masterIndex?.clients[clientID]?.retired) {
+            throw new Error(`unable to delete the files of client ${clientID} of document ${document.getID()}: ` +
+                "it is not retired from this store (retireClient retires it)");
+        }
+        const files = await this.store.listFiles(pathFor(document.getID(), clientID));
+        const isClientIndex = (file: FileHandle) => file.fileName === "client-index.json";
+        const results = await Promise.allSettled(
+            files.filter((file) => !isClientIndex(file)).map((file) => this.store.deleteFile(file)));
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed) throw failed.reason;
+        // last, so that an interrupted call leaves a folder that is visibly not done
+        for (const file of files.filter(isClientIndex)) await this.store.deleteFile(file);
     }
 
     /**
@@ -403,14 +507,17 @@ export class RemoteSync {
                     clientIndex.parts.filter(
                         (part) => (!previous || !previous.lastReceived || previous.lastReceived < part.toVersion!)
                     );
+                // applying the parts after a gap would set lastReceived past changes that were never merged
+                if (parts.some((part) => !part.url)) {
+                    throw new Error(`client ${clientIndex.clientID} has a part without a url, skipped`);
+                }
                 let completedParts = 0;
                 // fetch in parallel
-                const files = (await Promise.all(parts.map(async (part) => {
-                    if (!part.url) return null;
-                    const res = JSON.parse(await this.getRemoteFile(part.url, stores));
+                const files = await Promise.all(parts.map(async (part) => {
+                    const res = JSON.parse(await this.getRemoteFile(part.url!, stores));
                     onProgress((completedClients + (++completedParts / parts.length)) / total);
                     return res;
-                }))).filter((f) => f);
+                }));
                 onProgress(++completedClients / total);
                 // for this client, we must merge these change parts
                 return {
@@ -463,6 +570,8 @@ export class RemoteSync {
     private async renameInMasterIndex(document: Document, { clientName, label }: SaveRemoteOptions): Promise<void> {
         if (!clientName && label === undefined) return;
         await this.writeMasterIndex(document, (masterIndex) => {
+            // a retired client never changes the user's label
+            if (masterIndex.clients[document.getClientID()]?.retired) throw new RetiredError(document.getClientID());
             // a master index without this user's saves is left to the next save with changes
             if (!masterIndex.latestUpdate) return false;
             const client = masterIndex.clients[document.getClientID()];
@@ -480,12 +589,15 @@ export class RemoteSync {
         onFirstRead: () => void
     ): Promise<MasterIndex> {
         return this.writeMasterIndex(document, (masterIndex) => {
+            // a retired client never becomes a live client again
+            if (masterIndex.clients[clientIndex.clientID]?.retired) throw new RetiredError(clientIndex.clientID);
             // update this client's info in the master index (only this client writes its entry),
             // keeping its name unless given (a rename in a save without changes is only written there)
             masterIndex.clients[clientIndex.clientID] = {
                 url: clientIndexUrl,
                 lastReceived: clientIndex.latest,
-                label: clientName || masterIndex.clients[clientIndex.clientID]?.label || clientIndex.clientName
+                label: clientName || masterIndex.clients[clientIndex.clientID]?.label || clientIndex.clientName,
+                updated: clientIndex.updated
             };
             // the save that commits last is the latest
             masterIndex.latestUpdate = {
@@ -502,11 +614,14 @@ export class RemoteSync {
     /**
      * Read the master index (or start a new one), apply a change to it, and write it only if nobody wrote it in
      * between (when the store supports that). On a conflict with another write, start again, up to 3 attempts.
-     * @param change Changes the index read in-place; called again on every attempt. Returning false writes nothing.
+     * @param change Changes the index read in-place, given the file read (null if missing); called again on every
+     * attempt. Returning false writes nothing, and throwing writes nothing and stops.
      * @param onFirstRead Called once the master index was first read
      */
     private async writeMasterIndex(
-        document: Document, change: (masterIndex: MasterIndex) => boolean|void, onFirstRead?: () => void
+        document: Document,
+        change: (masterIndex: MasterIndex, file: FileData|null) => boolean|void|Promise<boolean|void>,
+        onFirstRead?: () => void
     ): Promise<MasterIndex> {
         const handle = { path: pathFor(document.getID()), fileName: "master-index.json" };
         for (let attempt = 1; ; attempt++) {
@@ -514,7 +629,7 @@ export class RemoteSync {
             if (attempt === 1) onFirstRead?.();
             // if we've never written to this store for this client, create a fresh master index
             const masterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex) || newMasterIndex();
-            if (change(masterIndex) === false) return masterIndex;
+            if (await change(masterIndex, file) === false) return masterIndex;
             try {
                 // null only for a missing file: one that exists without a revision is written unconditionally
                 const saved = await this.store.putFile(
@@ -534,6 +649,12 @@ export class RemoteSync {
                 await new Promise((resolve) => setTimeout(resolve, Math.random() * RETRY_DELAY * 2 ** (attempt - 1)));
             }
         }
+    }
+
+    /** Throws a RetiredError if the document's client was retired from the store */
+    private async throwIfRetired(document: Document): Promise<void> {
+        const masterIndex = await this.getMasterIndex(document.getID());
+        if (masterIndex?.clients[document.getClientID()]?.retired) throw new RetiredError(document.getClientID());
     }
 
     private errorAsNull(e: unknown): null {

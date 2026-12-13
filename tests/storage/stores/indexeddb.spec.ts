@@ -80,6 +80,19 @@ describe("storage - IndexedDB", () => {
         assert.deepEqual(result[0].path, ["path1"]);
     });
 
+    it("should list nothing for a missing folder", async () => {
+        assert.deepEqual(await store.listFiles(["no-such-path"]), []);
+    });
+
+    it("should delete a file, and succeed for a missing one", async () => {
+        await putFile("path1", "file1", "foo");
+        await putFile("path1", "file2", "bar");
+        await store.deleteFile({ path: ["path1"], fileName: "file1" });
+        assert.equal(await store.getFile({ path: ["path1"], fileName: "file1" }), null);
+        assert.deepEqual((await store.listFiles(["path1"])).map((f) => f.fileName), ["file2"]);
+        await store.deleteFile({ path: ["path1"], fileName: "file1" });
+    });
+
     it("should save and restore a document", async () => {
         const original = minisync.create({v: [1, 2, {foo: "bar"}, 4, 5]});
         const sync = new storage.LocalSync(store);

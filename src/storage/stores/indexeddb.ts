@@ -83,6 +83,12 @@ export class IndexedDBStore implements Store {
         }));
     }
 
+    public async deleteFile(file: FileHandle): Promise<void> {
+        const db = await this.openDB();
+        const tr = db.transaction(objectStore1, "readwrite");
+        await request2promise(tr.objectStore(objectStore1).delete(this.handleToKey(file)), tr);
+    }
+
     public openDB(): Promise<IDBDatabase> {
         return new Promise((resolve, reject) => {
             if (this.db) {

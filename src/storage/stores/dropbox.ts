@@ -27,6 +27,7 @@ export interface DropboxClient {
         strict_conflict?: boolean
     }): Promise<{ result: { rev: string } }>;
     filesDownload(arg: { path: string }): Promise<{ result: DropboxFileResult }>;
+    filesDeleteV2(arg: { path: string }): Promise<unknown>;
     filesListFolder(arg: { path: string }): Promise<{ result: DropboxListFolderResult }>;
     filesListFolderContinue(arg: { cursor: string }): Promise<{ result: DropboxListFolderResult }>;
     sharingCreateSharedLink(arg: { path: string }): Promise<{ result: { url: string } }>;
@@ -97,8 +98,26 @@ export class DropboxStore implements RemoteStore {
         }
     }
 
+    public async deleteFile(file: FileHandle): Promise<void> {
+        try {
+            await this.dropbox.filesDeleteV2({ path: this.pathToString(file.path) + file.fileName });
+        } catch (err) {
+            // already gone
+            if (errorSummaryOf(err).startsWith("path_lookup/not_found")) return;
+            throw err;
+        }
+    }
+
     public async listFiles(path: string[]): Promise<FileHandle[]> {
-        let { result } = await this.dropbox.filesListFolder({ path: this.pathToString(path) });
+        let result: DropboxListFolderResult;
+        try {
+            // without the trailing slash, which Dropbox refuses for a folder
+            ({ result } = await this.dropbox.filesListFolder({ path: this.pathToString(path).replace(/\/$/, "") }));
+        } catch (err) {
+            // a missing folder
+            if (errorSummaryOf(err).startsWith("path/not_found")) return [];
+            throw err;
+        }
         const entries = [...result.entries];
         while (result.has_more) {
             ({ result } = await this.dropbox.filesListFolderContinue({ cursor: result.cursor }));

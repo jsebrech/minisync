@@ -28,8 +28,12 @@ export class LocalStorageStore implements Store {
     public async listFiles(path: string[]): Promise<FileHandle[]> {
         const internalPath = this.prefix + "//" + path.join("/") + "/";
         return this.allKeys()
-            .filter((key) => key.startsWith(internalPath))
+            .filter((key) => key.startsWith(internalPath) && !key.slice(internalPath.length).includes("/"))
             .map((key) => ({ path, fileName: key.slice(internalPath.length) }));
+    }
+
+    public async deleteFile(file: FileHandle): Promise<void> {
+        window.localStorage.removeItem(this.prefix + "//" + this.encode(file));
     }
 
     private allKeys(): string[] {

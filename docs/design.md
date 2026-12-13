@@ -106,7 +106,7 @@ Types of files:
 
 `client-index.json` file contents:
 - `latest`: string = latest version
-- `updated`: string = timestamp of last update
+- `updated`: string = ISO time of the last save with changes (UTC, to the millisecond, as `Date.toISOString()` gives it)
 - `clientID`: string = unique id of the client that owns this file (generated)
 - `clientName`: string = label for this client (user-editable), as of its last save with changes (the master index has the current one)
 - `parts`: array of the part files, in order
@@ -128,13 +128,17 @@ Types of files:
   - `url`: points to client index file
   - `lastReceived`: string = latest version
   - `label`: the client's label (its `clientName`; a rename in a save without changes is only written here)
+  - `updated`: string = ISO time of its last save with changes
+  - `retired`: only for a retired client (see "Retiring clients" below), never cleared
+    - `at`: string = ISO time of the retirement
+    - `by`: string = id of the client that retired it
 - `peers`: array of information about other peers
   - `url`: points to master-index file
   - `latestUpdate`: their latest update when last synced
   - `label`: last label downloaded from their master-index.json (see "Names of peers" below)
 - `latestUpdate`: the client of this user that was updated last
   - `clientID`: string = client id
-  - `updated`: string = timestamp of the update
+  - `updated`: string = ISO time of the update
   - `version`: string = version of the update
 
 ### Syncing (single user)
@@ -157,6 +161,28 @@ To upload changes, for every linked cloud storage account:
 > written if nobody wrote it since step 3, and otherwise the save starts again at step 3. On other stores the syncing
 > still works, but may not be aware of some clients until those save again. The client index is written the same way,
 > to detect two documents saving under the same client id, which would overwrite each other's parts.
+
+### Retiring clients
+
+A gone client (a lost device, the old id after a rejoin) keeps its files and its master index entry. `retireClient`
+marks its entry as `retired`, after which nobody reads it; `deleteRetiredClient` later deletes its files. minisync
+never does either by itself: the readme has the app's recipe.
+
+**Retire, then delete.** Each client folder has one writer, its client, so another client never deletes its files
+behind its back. Retiring is a decision in the master index, which every save reads and which is written
+conditionally: a retired client that is still alive finds out at its next save (`RetiredError`), and rejoins with its
+edits. Deleting is then a cleanup of files nobody reads, safe to repeat at any later time.
+
+**Only what the saved chain has.** Readers read chains in the store, not the retiring document, so a client is only
+retired when the document's *saved* chain has everything it saved: the document has nothing unsaved (its version is
+the `latest` of its own client index; a merge after the save that brought nothing new leaves the version as it is),
+and its `lastReceived` of the client is at least the client's own client index and entry. It reads those after the
+master index, in its conditional write, so a save of the client that races with it either conflicts with it or
+finds itself retired.
+
+**Invariant: nobody reads a retired client.** The user's readers skip retired entries, and the retirement moves
+`latestUpdate`, the only client peers read, to the retiring document's chain. A retired entry never becomes a live one
+again.
 
 ### Storing (single user)
 

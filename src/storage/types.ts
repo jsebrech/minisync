@@ -1,4 +1,4 @@
-import type { ChangesObjectVersion, ClientID, Peer, Timestamp, Version } from "../types.ts";
+import type { ChangesObjectVersion, ClientID, ISOTimestamp, Peer, Version } from "../types.ts";
 
 /**
  * A descriptor for a file in a store
@@ -57,6 +57,10 @@ export interface Store {
     putFile(file: FileData, options?: PutFileOptions): Promise<FileHandle>;
     /** Download a file from a store, returns null if no such file exists */
     getFile(file: FileHandle): Promise<FileData|null>;
+    /** Delete a file from a store; deleting a file that doesn't exist succeeds */
+    deleteFile(file: FileHandle): Promise<void>;
+    /** List the files directly in a folder (not those in its subfolders); a missing folder gives [] */
+    listFiles(path: string[]): Promise<FileHandle[]>;
 }
 
 /**
@@ -82,6 +86,13 @@ export interface RemoteClient {
     lastReceived: Version;
     /** Human-visible description of this client */
     label: string;
+    /** When the client last saved */
+    updated: ISOTimestamp;
+    /**
+     * Only for a retired client: when, and by which client (nobody reads a retired client, and it never saves
+     * again; never cleared)
+     */
+    retired?: { at: ISOTimestamp, by: ClientID };
 }
 
 /** Group of remote client descriptions, indexed by client id */
@@ -95,7 +106,7 @@ export interface RemoteClients {
 export interface MasterIndex extends Peer {
     /** file format identifier */
     _minisync: ChangesObjectVersion;
-    /** List of all the clients of this peer */
+    /** List of all the clients of this peer, the retired ones included */
     clients: RemoteClients;
     /** List of all the other peers' clients this peer knows */
     peers: Peer[];
@@ -109,8 +120,8 @@ export interface ClientIndex {
     _minisync: ChangesObjectVersion;
     /** version that was last saved for this client */
     latest: Version;
-    /** timestamp that the last save occurred (ISO) */
-    updated: Timestamp;
+    /** when the last save with changes occurred */
+    updated: ISOTimestamp;
     /** ID of the client that owns this folder */
     clientID: ClientID;
     /** user-readable description of the client */
@@ -148,6 +159,16 @@ export interface ClientInfo {
     label: string;
     /** true for the client of the document it was listed for */
     ours: boolean;
+    /** when it last saved */
+    updated: ISOTimestamp;
+    /** only with `includeRetired`, for a retired client: when it was retired, and by which client */
+    retired?: { at: ISOTimestamp, by: ClientID };
+}
+
+/** Options for `RemoteSync.listClients` */
+export interface ListClientsOptions {
+    /** also list the retired clients, after the others (default false) */
+    includeRetired?: boolean;
 }
 
 /** A peer (another user sharing the document), as `RemoteSync.listPeers` lists it */
