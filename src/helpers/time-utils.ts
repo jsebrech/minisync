@@ -1,4 +1,4 @@
-import type { Timestamp } from "./types.ts";
+import type { Timestamp } from "../types.ts";
 
 /**
  * Return a date string which can be compared using < and >

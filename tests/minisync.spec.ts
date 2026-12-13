@@ -4,7 +4,7 @@ import { typeOf } from "./support/test-utils.ts";
 import * as minisync from "../src/minisync.ts";
 import type { SyncableArray } from "../src/syncable.ts";
 import { type AnyValue } from "../src/types.ts";
-import { dateToString } from "../src/time-utils.ts";
+import { dateToString } from "../src/helpers/time-utils.ts";
 
 // don't log debug output
 minisync.defaultLogger().level = 'warn';

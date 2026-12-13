@@ -1,4 +1,4 @@
-import { isNewerVersion, nextVersion } from "./base64.ts";
+import { isNewerVersion, nextVersion } from "./helpers/base64.ts";
 import {Document} from "./document.ts";
 import { copyData, plainData } from "./json/helpers.ts";
 import { parsePointer } from "./json/pointer.ts";
@@ -6,8 +6,8 @@ import {
     type AnyValue, type AnyWithState, type ArrayWithState,
     type ClientState, type DataOptions, type KeyStates, type Located, type Placement, type ObjectID, type RemovedItems, type SentArray, type SentObject, type SentState, type State, type Timestamp, type Version,
 } from "./types.ts";
-import { dateToString, latestTime, nextTime } from "./time-utils.ts";
-import * as uid from "./uid.ts";
+import { dateToString, latestTime, nextTime } from "./helpers/time-utils.ts";
+import * as uid from "./helpers/uid.ts";
 
 // the first version of a document, the version objects without a placement were created in
 const FIRST_VERSION: Version = nextVersion(undefined, 10);

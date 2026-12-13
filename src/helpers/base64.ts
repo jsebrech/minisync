@@ -1,4 +1,4 @@
-import type { Version } from "./types.ts";
+import type { Version } from "../types.ts";
 
 /**
  * Base 64 encode/decode (6 bits per character)

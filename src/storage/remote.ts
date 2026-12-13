@@ -1,5 +1,5 @@
 import { Document } from "../document.ts";
-import { defaultLogger, type Logger } from "../logging.ts";
+import { defaultLogger, type Logger } from "../helpers/logging.ts";
 import {
     type ChangesObject, type ClientID, type LatestUpdate, ObjectDataType, type ObjectID, type Peer
 } from "../types.ts";

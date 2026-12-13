@@ -1,5 +1,5 @@
 import {Document} from "./document.ts";
-import { defaultLogger } from "./logging.ts";
+import { defaultLogger } from "./helpers/logging.ts";
 import * as storage from "./storage/index.ts";
 import type { ChangesObject } from "./types.ts";
 

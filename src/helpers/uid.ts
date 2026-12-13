@@ -3,7 +3,7 @@
  */
 
 import * as base64 from "./base64.ts";
-import type { ClientID } from "./types.ts";
+import type { ClientID } from "../types.ts";
 
 interface LastUid {
     at: number;

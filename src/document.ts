@@ -1,4 +1,4 @@
-import * as base64 from "./base64.ts";
+import * as base64 from "./helpers/base64.ts";
 import { type Container, copyData, isContainer, keyOf } from "./json/helpers.ts";
 import { applyOps, type PatchOp } from "./json/patch.ts";
 import { formatPointer, parsePointer } from "./json/pointer.ts";
@@ -8,8 +8,8 @@ import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
-import { dateToString } from "./time-utils.ts";
-import * as uid from "./uid.ts";
+import { dateToString } from "./helpers/time-utils.ts";
+import * as uid from "./helpers/uid.ts";
 
 /**
  * Represents a single syncable document (top-level JSON object or array).
