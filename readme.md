@@ -101,7 +101,7 @@ There are three ways to change a document. Each is synchronized, and each shows 
 **`set` and Syncables.**
 - `set(pointer, value)` sets any object's property, or an entry in an array (`"/rows/-"` appends).
 - An array's Syncable has the methods that change an array: `push()`, `pop()`, `shift()`, `unshift()`, `splice()`, `reverse()`, `sort()`. For everything else, use `getProxy()`.
-- `remove(key)` removes a key of an object.
+- `remove(key)` removes a key of an object. On an array, `remove(index)` replaces the entry by `null` and keeps the length (JSON has no holes in arrays, and `delete` on a plain array also keeps the length); use `splice(index, 1)` to remove an entry and shorten the array.
 
 **The proxy.** All array methods and iteration work, and what they give back is also tracked:
 ```js
@@ -207,7 +207,7 @@ A minisync document can be persisted client-side (as local offline client cache)
 
 ### On the device
 
-`LocalSync` saves a document (its `getChanges()`) under its id, in `IndexedDBStore` or `LocalStorageStore`, and restores it as the same client.
+`LocalSync` saves a document (its `getChanges()`) under its id, in `IndexedDBStore` or `LocalStorageStore`, and restores it as the same client. `LocalStorageStore` takes an optional `Storage` as second constructor argument (default `globalThis.localStorage`); without one available it throws "localStorage not supported here".
 
 ```js
 const { LocalSync, IndexedDBStore } = minisync.storage;

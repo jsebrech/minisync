@@ -52,6 +52,11 @@ export interface PeerActions {
      * (and loses nothing), from another's, it is a new device (and the replaced client's unsynced edits are lost)
      */
     joinStep: (client: number, from: number, clientID: string) => Step;
+    /**
+     * Two clients both generate changes before either applies them (crossing messages):
+     * first generates for second, second generates for first, then both apply
+     */
+    crossingStep: (first: number, second: number) => Step;
 }
 
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
@@ -94,6 +99,22 @@ export function peerActions(fuzz: PeerContext): PeerActions {
             run: (clients) => {
                 tick(client);
                 clients[client] = fuzz.create(json(clients[from].getChanges()), clientID);
+            }
+        };
+    }
+
+    function crossingStep(first: number, second: number): Step {
+        return {
+            description: `cross c${first} <-> c${second}`,
+            sync: { from: first, to: second },
+            run: (clients) => {
+                // both generate changes before either applies them
+                tick(first);
+                const changesFirst = json(clients[first].getChangesForClient(clients[second].getClientID()));
+                tick(second);
+                const changesSecond = json(clients[second].getChangesForClient(clients[first].getClientID()));
+                clients[first].applyChanges(changesSecond);
+                clients[second].applyChanges(changesFirst);
             }
         };
     }
@@ -276,5 +297,5 @@ export function peerActions(fuzz: PeerContext): PeerActions {
         }
     }
 
-    return { randomEdit, syncStep, joinStep };
+    return { randomEdit, syncStep, joinStep, crossingStep };
 }

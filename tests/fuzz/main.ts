@@ -4,7 +4,7 @@
  * should have the same data.
  *
  * usage: npm run fuzz -- [--runs 1000] [--seed 1] [--steps 40] [--mode serial|concurrent] [--clock tick|same] [--moves 0.2]
- *                         [--joins 0.03] [--skew 90] [--tabs 0|2] [--run N] [--print]
+ *                         [--joins 0.03] [--crossing 0] [--skew 90] [--tabs 0|2] [--run N] [--print]
  *
  * --mode serial      every edit is synchronized to all clients before the next edit
  * --mode concurrent  edits and synchronizations happen in random order (concurrent edits)
@@ -16,6 +16,10 @@
  *                    client (a new device joins, and the unsynced edits of the replaced client are lost). With tabs,
  *                    A (the authority) isn't replaced. Drawn from its own generator: --joins 0 replays the seeds of
  *                    before the joins
+ * --crossing         the chance per peer step (in concurrent mode) that two clients both generate changes before
+ *                    either applies them (crossing messages). At the end of a run A and B must also converge through
+ *                    crossing messages only, before all clients sync one by one (which hides clients that keep swapping
+ *                    their values). Drawn from its own generator: --crossing 0 replays the seeds of before it
  * --skew             the most seconds the clock of a client is ahead or behind (0: all clocks are the same).
  *                    In two of three runs, c1 and c2 get a random skew (c0 none), so every run count also covers skew.
  * --tabs 2           (the default) c0 is an authority with two mirrored tabs, and A and B have observers (tabs.ts).
@@ -60,6 +64,7 @@ const { values: args } = parseArgs({
         clock: { type: "string", default: "tick" },
         moves: { type: "string", default: "0.2" },
         joins: { type: "string", default: "0.03" },
+        crossing: { type: "string", default: "0" },
         skew: { type: "string", default: "90" },
         tabs: { type: "string", default: "2" },
         run: { type: "string" },
@@ -136,6 +141,9 @@ const tabRandom = () => ((tabSeed = lcg(tabSeed)) / 2147483648);
 // and so do the joins: without joins (--joins 0) a run is the same as before they existed
 let joinSeed = 0;
 const joinRandom = () => ((joinSeed = lcg(joinSeed)) / 2147483648);
+// and the crossing steps: without them (--crossing 0) a run is the same as before they existed
+let crossingSeed = 0;
+const crossingRandom = () => ((crossingSeed = lcg(crossingSeed)) / 2147483648);
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 // stringify with sorted keys, so key order doesn't count as a difference
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
@@ -155,7 +163,7 @@ const runStep = async (step: Step, clients: Document[], tabs: TabWorld|null) => 
     await new Promise<void>((resolve) => setImmediate(resolve));
 };
 
-const { randomEdit, syncStep, joinStep } = peerActions({
+const { randomEdit, syncStep, joinStep, crossingStep } = peerActions({
     random,
     tick,
     moves: Number(args.moves),
@@ -167,6 +175,8 @@ const { randomEdit, syncStep, joinStep } = peerActions({
     },
 });
 const joins = Number(args.joins);
+// in serial mode there are no concurrent edits, so nothing to cross
+const crossing = (args.mode === "concurrent") ? Number(args.crossing) : 0;
 const { tabStep, networkStep } = tabActions({ random: tabRandom, tick, isArray: (value) => value instanceof SyncableArray });
 
 /** The tabs and observers of a run, on its clients (null without --tabs), once they have their first snapshot */
@@ -206,6 +216,7 @@ async function generateRun(steps: number): Promise<Step[]> {
     idSeed = runSeed;
     tabSeed = lcg(runSeed ^ 0x7ab5);
     joinSeed = lcg(runSeed ^ 0x101e);
+    crossingSeed = lcg(runSeed ^ 0xc255);
     const clients = createClients();
     const tabs = await createTabs(clients);
     const result: Step[] = [];
@@ -246,6 +257,12 @@ async function generateRun(steps: number): Promise<Step[]> {
                 await maybeNetwork();
             } else if (random() < 0.5) {
                 await add(randomEdit(clients, Math.floor(random() * 3)));
+                await maybeTabs();
+            } else if ((crossing > 0) && (crossingRandom() < crossing)) {
+                // two clients both generate changes before either applies them
+                const first = Math.floor(crossingRandom() * 3);
+                const second = (first + 1 + Math.floor(crossingRandom() * 2)) % 3;
+                await add(crossingStep(first, second));
                 await maybeTabs();
             } else {
                 const from = Math.floor(random() * 3);
@@ -328,6 +345,15 @@ async function diverges(steps: Step[]): Promise<string[] | null> {
         // the network delivers everything, then the peers sync (and the network delivers what each sync sends)
         await tabs?.settle();
         tabs?.check(clients);
+        if (crossing > 0) {
+            for (let round = 0; round < 6; round++) {
+                await runStep(crossingStep(0, 1), clients, tabs);
+                await tabs?.settle();
+                tabs?.check(clients);
+            }
+            const [a, b] = clients.map((client) => canonical(client.getData()));
+            if (a !== b) return [`c0 after crossing messages: ${a}`, `c1 after crossing messages: ${b}`];
+        }
         for (let round = 0; round < 4; round++) {
             for (let from = 0; from < 3; from++) {
                 for (let to = 0; to < 3; to++) {

@@ -102,4 +102,71 @@ describe("storage - IndexedDB", () => {
         assert.equal(original.getClientID(), restored.getClientID());
     });
 
+    it("should reject putFile when the transaction aborts after the request succeeds", async () => {
+        await putFile("path", "file", "original");
+        const db = await store.openDB();
+        // Monkey-patch the transaction to abort after the request succeeds
+        const originalTransaction = db.transaction.bind(db);
+        let aborted = false;
+        db.transaction = (...args: Parameters<IDBDatabase["transaction"]>) => {
+            const tr = originalTransaction(...args);
+            const store = tr.objectStore("files");
+            const originalPut = store.put.bind(store);
+            store.put = (...putArgs: Parameters<IDBObjectStore["put"]>) => {
+                const req = originalPut(...putArgs);
+                req.addEventListener("success", () => { aborted = true; tr.abort(); });
+                return req;
+            };
+            return tr;
+        };
+        try {
+            await assert.rejects(
+                Promise.race([
+                    store.putFile({ path: ["path"], fileName: "file", contents: "changed" }),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 500)),
+                ]),
+                (e: Error) => e.message !== "timeout"
+            );
+            assert.ok(aborted, "transaction should have been aborted");
+            // The file must be unchanged
+            const result = await store.getFile({ path: ["path"], fileName: "file" });
+            assert.equal(result?.contents, "original");
+        } finally {
+            db.transaction = originalTransaction;
+        }
+    });
+
+    it("should reject deleteFile when the transaction aborts after the request succeeds", async () => {
+        await putFile("path", "file", "original");
+        const db = await store.openDB();
+        const originalTransaction = db.transaction.bind(db);
+        let aborted = false;
+        db.transaction = (...args: Parameters<IDBDatabase["transaction"]>) => {
+            const tr = originalTransaction(...args);
+            const store = tr.objectStore("files");
+            const originalDelete = store.delete.bind(store);
+            store.delete = (...delArgs: Parameters<IDBObjectStore["delete"]>) => {
+                const req = originalDelete(...delArgs);
+                req.addEventListener("success", () => { aborted = true; tr.abort(); });
+                return req;
+            };
+            return tr;
+        };
+        try {
+            await assert.rejects(
+                Promise.race([
+                    store.deleteFile({ path: ["path"], fileName: "file" }),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 500)),
+                ]),
+                (e: Error) => e.message !== "timeout"
+            );
+            assert.ok(aborted, "transaction should have been aborted");
+            // The file must still be there
+            const result = await store.getFile({ path: ["path"], fileName: "file" });
+            assert.equal(result?.contents, "original");
+        } finally {
+            db.transaction = originalTransaction;
+        }
+    });
+
 });

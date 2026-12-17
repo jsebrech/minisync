@@ -22,6 +22,30 @@ describe("storage - LocalStorage", () => {
         window.localStorage.clear();
     });
 
+    it("should throw a clear error when there is no localStorage", () => {
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage")!;
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+        try {
+            assert.throws(() => new storage.LocalStorageStore("test"), /localStorage not supported/);
+        } finally {
+            Object.defineProperty(globalThis, "localStorage", descriptor);
+        }
+    });
+
+    it("should use a Storage passed to the constructor", async () => {
+        const memory = new MemoryStorage();
+        const custom = new storage.LocalStorageStore("custom", memory);
+        await custom.putFile({ path: ["p"], fileName: "f", contents: "v" });
+        assert.equal(memory.getItem("custom//p/f"), "v");
+        const file = await custom.getFile({ path: ["p"], fileName: "f" });
+        assert.equal(file?.contents, "v");
+        memory.setItem("custom//p/g", "w");
+        memory.setItem("custom//p/sub/h", "x");
+        assert.deepEqual((await custom.listFiles(["p"])).map((f) => f.fileName).sort(), ["f", "g"]);
+        await custom.deleteFile({ path: ["p"], fileName: "f" });
+        assert.equal(memory.getItem("custom//p/f"), null);
+    });
+
     it("should load a file", async () => {
         window.localStorage.setItem("test//path/file", "foo");
         const result = await store.getFile({ path: ["path"], fileName: "file"});

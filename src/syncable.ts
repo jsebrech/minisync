@@ -1,7 +1,7 @@
 import { isNewerVersion, nextVersion } from "./helpers/base64.ts";
 import {Document} from "./document.ts";
 import { copyData, plainData } from "./json/helpers.ts";
-import { parsePointer } from "./json/pointer.ts";
+import { ARRAY_INDEX, parsePointer } from "./json/pointer.ts";
 import {
     type AnyValue, type AnyWithState, type ArrayWithState,
     type ClientState, type DataOptions, type KeyStates, type Located, type Placement, type ObjectID, type RemovedItems, type SentArray, type SentObject, type SentState, type State, type Timestamp, type Version,
@@ -253,7 +253,7 @@ export class Syncable {
                 if (!rest.length) return { id: value.getID() };
                 return ((rest.length === 1) && (rest[0] === "id")) ? value.getID() : undefined;
             }
-            if (isArray && !/^(0|[1-9]\d*)$/.test(token)) return undefined;
+            if (isArray && !ARRAY_INDEX.test(token)) return undefined;
             const data = value.data;
             value = this.wrap(Object.hasOwn(data, token) ? data[token] : undefined);
         }
@@ -677,9 +677,12 @@ export class SyncableArray extends Syncable {
                     // and the local data version is older the last local document version
                     // that was acknowledged by the remote (no conflict)
                     !isNewerVersion(this.getVersion(), clientState.lastAcknowledged) ||
-                    // or the remote timestamp is not older than the local timestamp
+                    // or the remote timestamp is newer than the local timestamp
                     // (conflict solved in favor of remote value)
-                    (remoteTime >= localTime)
+                    (remoteTime > localTime) ||
+                    // or they are just as new, and the fixed choice between them is the remote value
+                    // (both sides make the same choice, otherwise they swap their values)
+                    ((remoteTime === localTime) && (arrayOrder(changes.v) > arrayOrder(before)))
                 ));
 
             // the objects removed from the array, on both sides (the latest removal of each object)
@@ -758,19 +761,22 @@ export class SyncableArray extends Syncable {
                     }
                 }
 
-                // put the objects that exist on both sides in the remote order,
-                // with each interval between them merged with the corresponding local range
-                const merged: unknown[] = [];
+                // put the objects that exist on both sides in the order of the side that wins,
+                // with the values behind each of them (null: before the first one) merged from both sides
                 const create = (value: unknown) => this.createFromRemote(value, changesSince, clientState);
-                for (const interval of intervals) {
-                    const local = ranges.get(interval.after)!;
+                const remoteRanges = new Map(intervals.map((interval) => [interval.after, interval.values]));
+                const order = [...(otherIsNewer ? remoteRanges : ranges).keys()];
+                const merged: unknown[] = [];
+                for (const id of order) {
+                    if (id !== null) merged.push(localObjects.get(id));
+                    const local = ranges.get(id)!;
+                    const remote = remoteRanges.get(id)!;
                     // the remote values win, followed by the local objects and arrays (but not primitives),
                     // or the local values win, followed by the objects added remotely
                     const values = otherIsNewer
-                        ? [...interval.values.map(create), ...local.filter(stateOf)]
-                        : [...local, ...interval.values.filter(stateOf).map(create)];
+                        ? [...remote.map(create), ...local.filter(stateOf)]
+                        : [...local, ...remote.filter(stateOf).map(create)];
                     for (const value of values) merged.push(value);
-                    if (interval.before !== null) merged.push(localObjects.get(interval.before));
                 }
                 replaceValues(this.data, merged);
             }
@@ -815,7 +821,7 @@ export class SyncableArray extends Syncable {
             this.setLength(Number(value));
             return true;
         }
-        if (!/^\d+$/.test(key)) throw new Error("arrays can't have properties");
+        if (!ARRAY_INDEX.test(key)) throw new Error("arrays can't have properties");
         const index = Number(key);
         if (index > this.data.length) this.setLength(index);
         // through splice(), which passes on the removal of an object that is replaced to other clients
@@ -839,7 +845,7 @@ export class SyncableArray extends Syncable {
      * @return the removed value (a Syncable for an object or array, which is moved when it is put back in the document)
      */
     public remove(key: string): AnyValue {
-        if (!/^\d+$/.test(key) || (Number(key) >= this.data.length)) return undefined;
+        if (!ARRAY_INDEX.test(key) || (Number(key) >= this.data.length)) return undefined;
         return this.splice(Number(key), 1, null)[0];
     }
 
@@ -1025,6 +1031,13 @@ function valueOrder(value: unknown): string {
     if (value === undefined) return "z";
     const state = sentStateOf(value);
     return state ? "o" + state.id : "v" + JSON.stringify(value);
+}
+
+/**
+ * An arbitrary but fixed order of the contents of an array, to choose between changes that are just as new
+ */
+function arrayOrder(values: unknown[]): string {
+    return values.map(valueOrder).join(",");
 }
 
 /**

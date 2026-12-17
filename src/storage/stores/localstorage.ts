@@ -2,13 +2,17 @@ import type { FileData, FileHandle, Store } from "../types.ts";
 
 export class LocalStorageStore implements Store {
     readonly prefix: string;
+    private readonly storage: Storage;
 
-    constructor(prefix: string = "minisync") {
+    constructor(prefix: string = "minisync", storage?: Storage) {
         this.prefix = prefix;
+        const resolved = storage ?? globalThis.localStorage;
+        if (!resolved) throw new Error("localStorage not supported here");
+        this.storage = resolved;
     }
 
     public async getFile(file: FileHandle): Promise<FileData|null> {
-        const stored = window.localStorage.getItem(this.prefix + "//" + this.encode(file));
+        const stored = this.storage.getItem(this.prefix + "//" + this.encode(file));
         if (stored === null) return null;
         return {
             path: file.path,
@@ -18,7 +22,7 @@ export class LocalStorageStore implements Store {
     }
 
     public async putFile(file: FileData): Promise<FileHandle> {
-        window.localStorage.setItem(this.prefix + "//" + this.encode(file), file.contents);
+        this.storage.setItem(this.prefix + "//" + this.encode(file), file.contents);
         return {
             path: file.path,
             fileName: file.fileName
@@ -33,13 +37,13 @@ export class LocalStorageStore implements Store {
     }
 
     public async deleteFile(file: FileHandle): Promise<void> {
-        window.localStorage.removeItem(this.prefix + "//" + this.encode(file));
+        this.storage.removeItem(this.prefix + "//" + this.encode(file));
     }
 
     private allKeys(): string[] {
         const result: string[] = [];
-        for (let i = 0, len = localStorage.length; i < len; ++i) {
-            const name = localStorage.key(i);
+        for (let i = 0, len = this.storage.length; i < len; ++i) {
+            const name = this.storage.key(i);
             if (name !== null) result.push(name);
         }
         return result;

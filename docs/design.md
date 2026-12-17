@@ -84,6 +84,8 @@ For objects, the state records per key the time and version it was last set or r
 
 For arrays, the whole order is sent if the array changed since the version a changes object reports changes from: all of its values, with the objects and arrays that didn't change as only their id. If the array itself didn't change, only the objects and arrays that changed inside of it are sent. A large list whose order changes often is therefore cheaper as a map of objects with an order key, which only sends the rows that changed.
 
+When two clients concurrently change the order of an array, the merge keeps the order of the side whose change wins (the newer timestamp, or a fixed tie-break on equal times that both sides compute the same way from the ids of the objects and the JSON of the primitives). The winning side's order of the shared objects is kept; objects that only the other side has are inserted behind the same shared object they follow on that side (or at the start). The values between shared objects are merged with the winning side's values first, then the other side's objects and arrays (primitives from the losing side are dropped, having no identity to merge by).
+
 Arrays record the objects removed from them, by id, with the time they were put in the array (`ri`): an object is only put back in an array by a later move. Objects and arrays record where they were placed (`p`): the version they were created in (if after the document) or moved in, and for a move its time, which decides between concurrent moves of the object. A created or moved object is sent completely to clients that didn't see it there yet, and merging matches objects by id in the whole document, so it ends up in one place on every client.
 
 Persistence strategy

@@ -359,9 +359,12 @@ describe("peer to peer", () => {
                     assert.deepEqual(c2.getData(), c1.getData());
                 });
 
-                it("should keep an object removed by a client that gets a stub of it", () => {
+                it("should keep an object removed by a client that gets a stub of it", (t) => {
+                    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                     const [c1, c2] = synced({a: rows()});
                     c2.get("/a").splice(0, 1);
+                    // the change of c1 is newer, so the primitive value it adds is kept
+                    t.mock.timers.tick(2000);
                     c1.get("/a").push(5);
                     send(c1, c2);
                     send(c2, c1);
@@ -382,10 +385,13 @@ describe("peer to peer", () => {
                     assert.deepEqual(c2.getData(), c1.getData());
                 });
 
-                it("should move an object that the remote only sent a stub of", () => {
+                it("should move an object that the remote only sent a stub of", (t) => {
+                    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                     const [c1, c2] = synced({a: [{o: 1}, {o: 2}], b: [{o: 3}]});
                     // c1 moves it, and passes on the move, then c2 sends a stub of it from the old place
                     c1.get("/b").push(c1.get("/a").shift());
+                    // the change of c2 is newer, so the primitive value it adds is kept
+                    t.mock.timers.tick(2000);
                     c2.get("/a").push(5);
                     send(c2, c1);
                     send(c1, c2);
@@ -1146,6 +1152,146 @@ describe("peer to peer", () => {
                 assert.deepEqual(c2.getData(), {a: [{o: 3}, {o: 2}, {o: 1}]});
             });
 
+            it("should let the newer concurrent array reorder win when the older side syncs first", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+                // A reverses first, B reorders two seconds later (newer)
+                const c1 = minisync.create({a: [{o: 1}, {o: 2}, {o: 3}]});
+                const c2 = minisync.create(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                c2.applyChanges(json(c1.getChanges()));
+                // c1 reverses at T+0
+                c1.get("/a").reverse();
+                t.mock.timers.tick(2000);
+                // c2 moves first to last at T+2s (newer): [2,3,1]
+                const first = c2.get("/a").splice(0, 1)[0];
+                c2.get("/a").push(first);
+                // Sync A to B first, then back
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
+                assert.deepEqual(c1.getData(), c2.getData(), "clients should converge");
+                assert.deepEqual(c1.getData(), {a: [{o: 2}, {o: 3}, {o: 1}]}, "newer order should win");
+            });
+
+            it("should let the newer concurrent array reorder win when the newer side syncs first", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+                const c1 = minisync.create({a: [{o: 1}, {o: 2}, {o: 3}]});
+                const c2 = minisync.create(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                c2.applyChanges(json(c1.getChanges()));
+                c1.get("/a").reverse();
+                t.mock.timers.tick(2000);
+                const first = c2.get("/a").splice(0, 1)[0];
+                c2.get("/a").push(first);
+                // Sync B to A first, then back
+                c1.applyChanges(json(c2.getChangesForClient(c1.getClientID())));
+                c2.applyChanges(json(c1.getChangesForClient(c2.getClientID())));
+                assert.deepEqual(c1.getData(), c2.getData(), "clients should converge");
+                assert.deepEqual(c1.getData(), {a: [{o: 2}, {o: 3}, {o: 1}]}, "newer order should win");
+            });
+
+            it("should converge when crossing messages carry concurrent array reorders", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+                const c1 = minisync.create({a: [{o: 1}, {o: 2}, {o: 3}]});
+                const c2 = minisync.create(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                c2.applyChanges(json(c1.getChanges()));
+                c1.get("/a").reverse();
+                t.mock.timers.tick(2000);
+                const first = c2.get("/a").splice(0, 1)[0];
+                c2.get("/a").push(first);
+                // Both generate changes before either applies
+                const changes1 = json(c1.getChangesForClient(c2.getClientID()));
+                const changes2 = json(c2.getChangesForClient(c1.getClientID()));
+                c1.applyChanges(changes2);
+                c2.applyChanges(changes1);
+                assert.deepEqual(c1.getData(), c2.getData(), "should converge after one round");
+                // And stay the same in the next round
+                const next1 = json(c1.getChangesForClient(c2.getClientID()));
+                const next2 = json(c2.getChangesForClient(c1.getClientID()));
+                c1.applyChanges(next2);
+                c2.applyChanges(next1);
+                assert.deepEqual(c1.getData(), c2.getData(), "should stay converged");
+            });
+
+            it("should converge on concurrent array reorders with equal times", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+                const c1 = minisync.create({a: [{o: 1}, {o: 2}, {o: 3}]});
+                const c2 = minisync.create(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                c2.applyChanges(json(c1.getChanges()));
+                // Both change at the same time
+                c1.get("/a").reverse();
+                const first = c2.get("/a").splice(0, 1)[0];
+                c2.get("/a").push(first);
+                // Crossing messages
+                const changes1 = json(c1.getChangesForClient(c2.getClientID()));
+                const changes2 = json(c2.getChangesForClient(c1.getClientID()));
+                c1.applyChanges(changes2);
+                c2.applyChanges(changes1);
+                assert.deepEqual(c1.getData(), c2.getData(), "should converge with equal times");
+                // And stay converged
+                const next1 = json(c1.getChangesForClient(c2.getClientID()));
+                const next2 = json(c2.getChangesForClient(c1.getClientID()));
+                c1.applyChanges(next2);
+                c2.applyChanges(next1);
+                assert.deepEqual(c1.getData(), c2.getData(), "should stay converged with equal times");
+            });
+
+            it("should converge on concurrent changes of primitive values with equal times", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+                const c1 = minisync.create({set: [1, 2], push: [1], mixed: [{o: 1}, 1, {o: 2}]});
+                const c2 = minisync.create(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                c2.applyChanges(json(c1.getChanges()));
+                c1.set("/set/0", 5);
+                c2.set("/set/0", 6);
+                c1.get("/push").push(5);
+                c2.get("/push").push(6);
+                c1.get("/mixed").reverse();
+                c2.set("/mixed/1", 7);
+                let previous: unknown;
+                for (let round = 0; round < 3; round++) {
+                    // crossing messages: both generate changes before either applies
+                    const changes1 = json(c1.getChangesForClient(c2.getClientID()));
+                    const changes2 = json(c2.getChangesForClient(c1.getClientID()));
+                    c1.applyChanges(changes2);
+                    c2.applyChanges(changes1);
+                    assert.deepEqual(c1.getData(), c2.getData(), `should converge in round ${round}`);
+                    if (round) assert.deepEqual(c1.getData(), previous, "should stay the same");
+                    previous = c1.getData();
+                }
+            });
+
+            it("should keep objects added on each side during concurrent reorders", (t) => {
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                const json = (o: unknown) => JSON.parse(JSON.stringify(o));
+                const c1 = minisync.create({a: [{o: 1}, {o: 2}, {o: 3}]});
+                const c2 = minisync.create(json(c1.getChanges()));
+                c1.applyChanges(json(c2.getChanges()));
+                c2.applyChanges(json(c1.getChanges()));
+                // c1 reverses and adds an object
+                c1.get("/a").reverse();
+                c1.get("/a").push({o: 4});
+                t.mock.timers.tick(2000);
+                // c2 reorders and adds a different object
+                const first = c2.get("/a").splice(0, 1)[0];
+                c2.get("/a").push(first);
+                c2.get("/a").push({o: 5});
+                // Crossing messages
+                const changes1 = json(c1.getChangesForClient(c2.getClientID()));
+                const changes2 = json(c2.getChangesForClient(c1.getClientID()));
+                c1.applyChanges(changes2);
+                c2.applyChanges(changes1);
+                assert.deepEqual(c1.getData(), c2.getData(), "should converge");
+                const ids = (c1.getData().a as {o: number}[]).map((v) => v.o).sort();
+                assert.deepEqual(ids, [1, 2, 3, 4, 5], "both added objects should be kept");
+            });
+
             it("should remove the primitive values around objects that were removed remotely", () => {
                 const c1 = minisync.create({a: [1, {o: 1}, 2, {o: 2}, 3]});
                 const c2 = minisync.create(c1.getChanges());
@@ -1666,6 +1812,16 @@ describe("peer to peer", () => {
             const doc = minisync.create({a: [1]});
             assert.throws(() => { doc.getProxy().a.foo = 1; });
             assert.throws(() => doc.set("/a/foo", 1));
+        });
+
+        it("should reject array indices with leading zeros", () => {
+            const doc = minisync.create({a: [1, 2, 3]});
+            // RFC 6901 forbids leading zeros in array indices
+            assert.throws(() => doc.set("/a/01", 5), /array index|properties/);
+            assert.equal(doc.get("/a/01"), undefined);
+            const arr = doc.get("/a");
+            assert.equal(arr.remove("01"), undefined);
+            assert.deepEqual(doc.getData(), {a: [1, 2, 3]});
         });
 
         it("should give tracked objects from read-only methods", () => {

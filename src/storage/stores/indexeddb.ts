@@ -8,7 +8,8 @@ interface IndexedDBFileWrapper {
     file: FileData;
 }
 
-/** Resolves with the request's result, or when a transaction is given, once that transaction completes */
+/** Resolves with the request's result, or when a transaction is given, once that transaction completes.
+ *  Rejects when the request fails, or when a given transaction aborts (even after the request succeeded). */
 function request2promise<T>(req: IDBRequest<T>, tr?: IDBTransaction): Promise<T> {
     return new Promise((resolve, reject) => {
         req.onerror = (e: Event) => {
@@ -19,7 +20,10 @@ function request2promise<T>(req: IDBRequest<T>, tr?: IDBTransaction): Promise<T>
         req.onsuccess = () => {
             if (!tr) resolve(req.result);
         };
-        if (tr) tr.oncomplete = () => resolve(req.result);
+        if (tr) {
+            tr.addEventListener("complete", () => resolve(req.result));
+            tr.addEventListener("abort", () => reject(tr.error ?? new Error("IndexedDB transaction aborted")));
+        }
     });
 }
 
@@ -55,13 +59,13 @@ export class IndexedDBStore implements Store {
 
     public async putFile(file: FileData): Promise<FileHandle> {
         const db = await this.openDB();
-        await request2promise(db.transaction(objectStore1, "readwrite")
-            .objectStore(objectStore1)
+        const tr = db.transaction(objectStore1, "readwrite");
+        await request2promise(tr.objectStore(objectStore1)
             .put({
                 name: file.fileName,
                 path: file.path.join("/"),
                 file
-            }, this.handleToKey(file))
+            }, this.handleToKey(file)), tr
         );
         return {
             path: file.path,
