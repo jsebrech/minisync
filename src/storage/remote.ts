@@ -46,7 +46,8 @@ export class RemoteSync {
      * Saves a document to a remote store for the current client (if changed)
      * @param document The document to save
      * @param options Additional configuration options
-     * @return the updated client index in case data was saved, null otherwise
+     * @return the updated client index in case data was saved (or the master index had missed an earlier save),
+     * null otherwise
      *
      * The remote store is organized like this:
      * - `documents/`
@@ -90,50 +91,19 @@ export class RemoteSync {
         if (!clientIndex) {
             clientIndex = newClientIndex(document.getClientID(), options.clientName);
         }
-        // determine the part file to write to (append latest or start new)
-        // the document is chunked across multiple files to keep files reasonably sized for network transfer
-        let writeToPart = clientIndex.parts.at(-1);
-        if (!writeToPart) {
-            // start first part
-            writeToPart = {
-                id: 0,
-                fromVersion: null,
-                toVersion: null,
-                url: null,
-                size: 0
-            };
-            clientIndex.parts.push(writeToPart);
-        } else if (writeToPart.size > (options.partSizeLimit || DEFAULT_PART_SIZE_LIMIT)) {
-            // part is full, start next part
-            writeToPart = {
-                id: writeToPart.id + 1,
-                fromVersion: writeToPart.toVersion,
-                toVersion: writeToPart.toVersion,
-                url: null,
-                size: 0
-            };
-            clientIndex.parts.push(writeToPart);
-        }
-        // write changes to the part file, if necessary (version is newer than part file)
-        if (writeToPart.fromVersion && writeToPart.toVersion && document.getDocVersion() <= writeToPart.toVersion) {
+        if (clientIndex.latest && document.getDocVersion() <= clientIndex.latest) {
             this.logger.debug(`saveRemote - no changes to write for document ${document.getID()}`);
-            // only the names that differ from the stored ones (usually none)
-            await this.renameInMasterIndex(document, options);
-            onProgress(1);
-            return null;
+            // only what differs from the stored master index (usually nothing)
+            if (await this.refreshMasterIndex(document, clientIndex, options)) {
+                onProgress(1);
+                return null;
+            }
+            // an earlier save didn't get to the master index: write the indexes again, without a part
+        } else {
+            await this.writePart(document, clientIndex, options);
         }
-        writeToPart.toVersion = document.getDocVersion();
-        const dataStr = JSON.stringify(document.getChanges(writeToPart.fromVersion || undefined));
-        writeToPart.size = dataStr.length;
-        const remotePartFile = await this.store.putFile({
-            path: pathFor(document.getID(), document.getClientID()),
-            fileName: "part-" + String(writeToPart.id).padStart(8, "0") + ".json",
-            contents: dataStr
-        });
         onProgress(0.4); // 2 of 5 steps done
-        writeToPart.url = remotePartFile.url;
         // update the client index and master index
-        clientIndex.latest = writeToPart.toVersion;
         clientIndex.updated = new Date().toISOString();
         if (options.clientName) clientIndex.clientName = options.clientName;
         let savedClientIndex;
@@ -563,24 +533,74 @@ export class RemoteSync {
         return stores.find((_, i) => canDownload[i]);
     }
 
+    /** Write the document's changes to its latest part file, or to a new one, and update the client index for it */
+    private async writePart(
+        document: Document, clientIndex: ClientIndex, { partSizeLimit }: SaveRemoteOptions
+    ): Promise<void> {
+        // determine the part file to write to (append latest or start new)
+        // the document is chunked across multiple files to keep files reasonably sized for network transfer
+        let writeToPart = clientIndex.parts.at(-1);
+        if (!writeToPart) {
+            // start first part
+            writeToPart = {
+                id: 0,
+                fromVersion: null,
+                toVersion: null,
+                url: null,
+                size: 0
+            };
+            clientIndex.parts.push(writeToPart);
+        } else if (writeToPart.size > (partSizeLimit || DEFAULT_PART_SIZE_LIMIT)) {
+            // part is full, start next part
+            writeToPart = {
+                id: writeToPart.id + 1,
+                fromVersion: writeToPart.toVersion,
+                toVersion: writeToPart.toVersion,
+                url: null,
+                size: 0
+            };
+            clientIndex.parts.push(writeToPart);
+        }
+        writeToPart.toVersion = document.getDocVersion();
+        const dataStr = JSON.stringify(document.getChanges(writeToPart.fromVersion || undefined));
+        writeToPart.size = dataStr.length;
+        const remotePartFile = await this.store.putFile({
+            path: pathFor(document.getID(), document.getClientID()),
+            fileName: "part-" + String(writeToPart.id).padStart(8, "0") + ".json",
+            contents: dataStr
+        });
+        writeToPart.url = remotePartFile.url;
+        clientIndex.latest = writeToPart.toVersion;
+    }
+
     /**
-     * Write the client's name and the user's label into the master index, where they differ from the stored ones.
-     * Only the names: the client's entry and the latest update stay as they are.
+     * For a save without changes: write the client's name, the user's label and the peers that were added into the
+     * master index, where they differ from the stored ones. The client's entry and the latest update stay as they are.
+     * @return false (writing nothing) if the master index misses the client's last save, because writing it failed
      */
-    private async renameInMasterIndex(document: Document, { clientName, label }: SaveRemoteOptions): Promise<void> {
-        if (!clientName && label === undefined) return;
+    private async refreshMasterIndex(
+        document: Document, clientIndex: ClientIndex, { clientName, label }: SaveRemoteOptions
+    ): Promise<boolean> {
+        let upToDate = true;
         await this.writeMasterIndex(document, (masterIndex) => {
-            // a retired client never changes the user's label
-            if (masterIndex.clients[document.getClientID()]?.retired) throw new RetiredError(document.getClientID());
-            // a master index without this user's saves is left to the next save with changes
-            if (!masterIndex.latestUpdate) return false;
-            const client = masterIndex.clients[document.getClientID()];
-            const renamed = !!clientName && !!client && client.label !== clientName;
+            const client = masterIndex.clients[clientIndex.clientID];
+            // a retired client never changes the user's label or peers
+            if (client?.retired) throw new RetiredError(clientIndex.clientID);
+            upToDate = !!client && client.lastReceived >= clientIndex.latest;
+            if (!upToDate) return false;
+            const stored = masterIndex.peers ?? [];
+            const renamed = !!clientName && client.label !== clientName;
             const relabeled = label !== undefined && masterIndex.label !== label;
+            const peersAdded = document.getPeers().some((peer) => !stored.some((p) => p.url === peer.url));
             if (renamed) client.label = clientName;
             if (relabeled) masterIndex.label = label;
-            return renamed || relabeled;
+            if (peersAdded) {
+                adoptPeers(document, stored);
+                masterIndex.peers = peersToWrite(document, stored);
+            }
+            return renamed || relabeled || peersAdded;
         });
+        return upToDate;
     }
 
     /** Merge a save into the master index (see `writeMasterIndex`) */

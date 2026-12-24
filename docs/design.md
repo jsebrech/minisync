@@ -159,6 +159,10 @@ To upload changes, for every linked cloud storage account:
   3. Fetch the master index file
   4. Update master index with all necessary info (merging the peers), write it
 
+> A save without changes (the document is at the version in its client index) skips steps 1 and 2, and only writes the
+> master index if the names it is given differ from the stored ones, or if the document has new peers. If the master index
+> doesn't have the client's last save, because writing it failed, the save writes both indexes again.
+
 > Several devices can save at the same time. Where the store supports conditional writes, the master index is only
 > written if nobody wrote it since step 3, and otherwise the save starts again at step 3. On other stores the syncing
 > still works, but may not be aware of some clients until those save again. The client index is written the same way,

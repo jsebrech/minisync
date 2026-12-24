@@ -152,6 +152,80 @@ describe("storage - remote sync", () => {
         assert.deepEqual(partData.changes.foo.v, ["A", "B"]);
     });
 
+    describe("a save without changes", () => {
+
+        const FILES = ["part-00000000.json", "part-00000001.json", "client-index.json", "master-index.json"];
+        const peer = { url: "memory://documents/peer", label: "Bob", latestUpdate: null };
+
+        let pausing: PausingStore;
+        let document: Document;
+
+        beforeEach(() => {
+            pausing = new PausingStore();
+            sync = new RemoteSync(pausing);
+            document = minisync.create({ foo: ["A"] });
+        });
+
+        /** the files written during an operation */
+        const written = async (operation: () => Promise<unknown>) => {
+            const before = FILES.map((name) => pausing.writesOf(name));
+            await operation();
+            return FILES.filter((name, i) => pausing.writesOf(name) > before[i]);
+        };
+
+        for (const [parts, partSizeLimit] of [["one part", undefined], ["several parts", 1]] as const) {
+            it(`writes nothing, with ${parts}`, async () => {
+                await sync.saveRemote(document, { partSizeLimit });
+                if (partSizeLimit) {
+                    document.get("/foo").push("B");
+                    await sync.saveRemote(document, { partSizeLimit });
+                }
+                assert.deepEqual(await written(async () => {
+                    assert.equal(await sync.saveRemote(document, { partSizeLimit }), null);
+                }), []);
+            });
+
+            it(`lists the client after a save that failed to write the master index, with ${parts}`, async () => {
+                if (partSizeLimit) {
+                    await sync.saveRemote(document, { partSizeLimit });
+                    document.get("/foo").push("B");
+                }
+                pausing.conflictsFor("master-index.json", 3);
+                await assert.rejects(sync.saveRemote(document, { partSizeLimit }), ConflictError);
+                assert.deepEqual(await written(async () => {
+                    const index = await sync.saveRemote(document, { partSizeLimit });
+                    assert.ok(index?.masterIndexUrl);
+                }), ["client-index.json", "master-index.json"]);
+                const { clients, latestUpdate } = await sync.getMasterIndex(document.getID());
+                assert.equal(clients[document.getClientID()].lastReceived, document.getDocVersion());
+                assert.equal(latestUpdate!.version, document.getDocVersion());
+                const restored = await sync.createFromRemote(document.getID());
+                assert.deepEqual(restored.getData(), document.getData());
+            });
+        }
+
+        it("still saves a peer that was added, without making the client the latest", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await sync.saveRemote(deviceA);
+            await sync.saveRemote(deviceB);
+            deviceA.addPeer(peer);
+            assert.deepEqual(await written(() => sync.saveRemote(deviceA)), ["master-index.json"]);
+            assert.deepEqual((await sync.listPeers(deviceA)).map((p) => p.url), [peer.url]);
+            assert.equal((await sync.getMasterIndex(deviceA.getID())).latestUpdate!.clientID, deviceB.getClientID());
+            assert.deepEqual(await written(() => sync.saveRemote(deviceA)), []);
+        });
+
+        it("throws a RetiredError for a retired client", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await sync.saveRemote(deviceB);
+            await sync.mergeFromRemoteClients(deviceA);
+            await sync.saveRemote(deviceA);
+            await sync.retireClient(deviceA, deviceB.getClientID());
+            await assert.rejects(sync.saveRemote(deviceB), RetiredError);
+        });
+
+    });
+
     it("merges from remote clients", async () => {
         const client1 = minisync.create({foo: ["A"]});
         await sync.saveRemote(client1);
@@ -725,7 +799,7 @@ describe("storage - remote sync", () => {
         it("saves new names without new changes, without making the client the latest", async () => {
             const { deviceA, deviceB } = await twoDevices();
             await alice.saveRemote(deviceA, { clientName: "Laptop" });
-            // a second part (a first part is rewritten at every save)
+            // a second part
             deviceA.get("/foo").push("B");
             await alice.saveRemote(deviceA, { partSizeLimit: 1 });
             await alice.saveRemote(deviceB);
@@ -754,7 +828,7 @@ describe("storage - remote sync", () => {
         it("writes nothing when a save without changes repeats the stored names", async () => {
             const { deviceA, deviceB } = await twoDevices();
             await alice.saveRemote(deviceA, { clientName: "Laptop", label: "Alice" });
-            // a second part (a first part is rewritten at every save)
+            // a second part
             deviceA.get("/foo").push("B");
             await alice.saveRemote(deviceA, { partSizeLimit: 1 });
             // the label as another device stored it
@@ -1071,7 +1145,6 @@ describe("storage - remote sync", () => {
                 await syncA.mergeFromRemoteClients(a);
                 pausing.conflictsFor("master-index.json", 3);
                 await assert.rejects(syncA.saveRemote(a, { partSizeLimit: 1 }));
-                assert.equal(await syncA.saveRemote(a), null, "nothing to write");
 
                 await syncA.retireClient(a, b.getClientID());
 
