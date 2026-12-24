@@ -92,8 +92,8 @@ export class DropboxStore implements RemoteStore {
                 revision: response.result.rev
             };
         } catch (err) {
-            // not found
-            if ((err as {status?: number}|null)?.status === 409) return null;
+            // a missing file or folder (other errors, such as restricted content, are not a missing file)
+            if (errorSummaryOf(err).startsWith("path/not_found")) return null;
             throw err;
         }
     }
