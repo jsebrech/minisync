@@ -327,6 +327,27 @@ Every client that ever saved keeps its files in the store: the old ids of rejoin
 
 > **Saving is up to the app.** Save after every exchange with a peer (after `applyChanges`, and before sending what `getChanges` gave): a document restored from an older save reuses version numbers its peers have already seen, and they won't converge (see `docs/design.md`).
 
+Debug logging
+-------------
+
+minisync can log what it does, for an app to collect and send along with a problem report: edits, patches, merges and their conflicts, syncing with a remote store, and what a mirror sends and receives. Turn it on at startup:
+
+```js
+import { getLogger } from '@jsebrech/minisync';
+
+const logger = getLogger();
+logger.level = "debug";                             // "none", "error", "warn" (default), "info" or "debug"
+logger.addEventListener("log", (event) => {
+    const { level, message, details } = event.detail;
+    keep(level, message, details);                  // up to the app
+    if (level === "debug") event.preventDefault();  // keep it out of the console
+});
+```
+
+- **The Mirror has its own logger**: do the same with `getLogger` from `@jsebrech/minisync/mirror`.
+- **`setLogger(myLogger)`** replaces the builtin logger by an object with a `level` and the methods `error`, `warn`, `info` and `debug`, called with `(message, details)`. `setLogger(null)` goes back to it.
+- **A logger or listener must not change a minisync document**: that logs more.
+
 Contributing
 ------------
 

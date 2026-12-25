@@ -14,7 +14,7 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
 - `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:coverage`.
 - `npm run test:dropbox`: Dropbox store tests against a real account (`DROPBOX_ACCESS_TOKEN` in `.env`).
 - `npm run fuzz -- --runs 1000 --clock tick|same --mode serial|concurrent [--tabs 0|2] [--moves 0.2] [--joins 0.03] [--crossing 0] [--skew 90] [--seed N] [--run N] [--print]`: randomized convergence test with three clients. With `--tabs 2` (the default) client A is an authority with two mirrored tabs over an unreliable network (delays, dropped connections, lost sends and replies, saves and restarts of the authority, tabs closing), and A and B have observer mirrors; `--tabs 0` runs without them and replays seeds recorded before the tabs (seeds of `--tabs 2` recorded before the faults don't replay). `--joins` is the chance per step that a client is replaced mid-run by a new one created from a full snapshot (its own: a rejoin; another's: a new device), with tabs never A; `--joins 0` replays seeds recorded before the joins. `--crossing` is the chance per step (in concurrent mode) that two clients both generate changes before either applies them (crossing messages), and also checks at the end of a run that A and B converge through crossing messages only; `--crossing 0` (the default) replays seeds recorded before it. It minimizes and prints the first run that diverges (removing network steps first, then tab steps, then peer steps), and the layer it diverged in (observer, tab or peers), and names the run: `--seed N --run N` with the same other options replays that run alone.
-- `npm run bench`: delta sizes and merge times for outline-shaped documents (an array of rows, and a map of rows), and the cost of streams and selections on a Document and a Mirror (none, one stream, one fanned out to 1000 subscribers, one selection, and 1000 selections).
+- `npm run bench`: delta sizes and merge times for outline-shaped documents (an array of rows, and a map of rows), and the cost of streams and selections on a Document and a Mirror (none, one stream, one fanned out to 1000 subscribers, one selection, and 1000 selections), and of debug logging in a merge.
 
 **The gate for a change to merge or sync behaviour:** `npm test`, `npm run typecheck` and `npm run lint` are clean; `npm run fuzz -- --runs 1000` (with tabs: the default `--tabs 2`) reports 0 diverged in all four combinations of `--clock tick|same` × `--mode serial|concurrent`, and also with `--mode concurrent --crossing 0.3` for both clocks; and `npm run bench` shows no regression.
 
@@ -35,13 +35,18 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
   versioned (`CHANGES_FORMAT_VERSION`), and other versions are rejected.
 - `Syncable` and `SyncableArray` (`src/syncable.ts`) wrap the plain data. Every object and array carries its state inline as `_s` (`State` in `src/types.ts`).
 
+**Logging.** Everything is logged through `log()` (`src/helpers/logging.ts`), which makes the details only when they
+are logged. A message is a fixed text, and details never have content (values, key names, names, links), except `error`. Logging
+must not change anything: read the state directly, as `getClientID()` and the like make what is missing. During a merge
+`Document.logConflict` collects the conflicts.
+
 **Storage** (`src/storage/`):
 - `LocalSync` saves to and restores from a device-local `Store` (localStorage, IndexedDB, memory).
 - `RemoteSync` saves to `RemoteStore`s (Dropbox, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files.
 
 **Tests.** The top level of `tests/` holds only specs, laid out like `src/`; code that isn't a spec goes in a
 folder named for what it does: `support/` (`test-utils.ts` has helpers such as `setClientID`, and
-`memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
+`log-keeper.ts` keeps what is logged, and `memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
 against, its header explaining how they fit together), `fuzz/` (`main.ts` is the fuzzer, `peers.ts` its peer actions, `tabs.ts` the tabs, observers and their invariants)
 and `bench/` (`main.ts`). The fuzzer is the main protection against divergence: run it after any change to merging.
 

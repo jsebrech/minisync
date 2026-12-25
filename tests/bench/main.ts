@@ -4,7 +4,8 @@
  * and of what streams cost: on a Document, with no stream and with one unread (the timings of before phase 7, kept
  * as they were so they compare across runs), and then with one stream read, one fanned out to 1000 subscribers, and
  * 1 and 1000 selections; on a Mirror, a local edit until its readers have it, and the round trip until it is
- * confirmed.
+ * confirmed. And of what debug logging costs in a merge: with it off, and with it on (as apps are told to leave it)
+ * with a listener.
  *
  * usage: npm run bench -- [--rows 10000]
  */
@@ -22,7 +23,7 @@ const { values: args } = parseArgs({
 const rows = Number(args.rows);
 
 const minisync = await import("../../src/minisync.ts");
-minisync.defaultLogger().level = "none";
+minisync.getLogger().level = "none";
 
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
 const size = (o: unknown) => JSON.stringify(o).length;
@@ -252,6 +253,46 @@ const layouts: [string, () => object, (i: number) => string][] = [
             report(`${name}: mirror round trip 1 row, ${listening}`, ms(confirmMs, edits));
         }
     }
+}
+
+// debug logging: the same merges with it off and on, of one row, and of a conflicting edit of every row (medians)
+{
+    const logger = minisync.getLogger();
+    const median = (times: number[]) => times.sort((a, b) => a - b)[Math.floor(times.length / 2)];
+    const merges = (data: object, edited: number, repeat: number): number => {
+        const doc = minisync.create(data);
+        const saved = json(doc.getChanges());
+        const joined = json(minisync.create(saved).getChanges());
+        const times: number[] = [];
+        for (let i = 0; i < repeat; i++) {
+            const [local, remote] = [minisync.restore(json(saved)), minisync.restore(json(joined))];
+            local.applyChanges(json(remote.getChangesForClient(local.getClientID())));
+            remote.applyChanges(json(local.getChangesForClient(remote.getClientID())));
+            for (let r = 0; r < edited; r++) {
+                remote.set(`/rows/r${r}`, "remote");
+                if (edited > 1) local.set(`/rows/r${r}`, "local");
+            }
+            const delta = json(remote.getChangesForClient(local.getClientID()));
+            times.push(time(() => local.applyChanges(delta))[1]);
+        }
+        return median(times);
+    };
+    const data = { rows: Object.fromEntries(Array.from({ length: rows }, (_, i) => ["r" + i, row(i)])) };
+    for (const logging of [false, true]) {
+        const listening = new AbortController();
+        let kept: unknown = null;
+        logger.level = logging ? "debug" : "none";
+        logger.addEventListener("log", (event) => {
+            kept = (event as CustomEvent).detail;
+            event.preventDefault();
+        }, { signal: listening.signal });
+        const name = `debug logging ${logging ? "on" : "off"}`;
+        report(`map: merge 1 row, ${name}`, `${merges(data, 1, 9).toFixed(2)} ms`);
+        report(`map: merge ${rows} conflicting rows, ${name}`, `${merges(data, rows, 9).toFixed(2)} ms`);
+        listening.abort();
+        if (!!kept !== logging) throw new Error("logging isn't as the bench needs it");
+    }
+    logger.level = "none";
 }
 
 console.log(`${rows} rows`);

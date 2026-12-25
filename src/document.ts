@@ -1,12 +1,13 @@
 import * as base64 from "./helpers/base64.ts";
+import { log, type LogDetails, logIDs, logs, since } from "./helpers/logging.ts";
 import { type Container, copyData, isContainer, keyOf } from "./json/helpers.ts";
-import { applyOps, type PatchOp } from "./json/patch.ts";
+import { applyOps, PatchError, type PatchOp } from "./json/patch.ts";
 import { formatPointer, parsePointer } from "./json/pointer.ts";
 import { nodeID, TreeIndex } from "./json/tree.ts";
 import { Publisher, type SelectOptions, Selection, type SelectionSource, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
-        type DocumentState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
+        type DocumentState, type KeyState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
 import { dateToString } from "./helpers/time-utils.ts";
 import * as uid from "./helpers/uid.ts";
@@ -29,6 +30,14 @@ export class Document extends Syncable implements PatchTarget {
     private index: Map<ObjectID, Located>|null = null;
     // while merging, the objects and arrays that moved to another place: their old place, and their new parent
     private moved: [Located, Syncable][] = [];
+    /** while patching or merging, which have a log entry of their own: their edits aren't logged */
+    private inBulkOperation = false;
+    /**
+     * While merging, logs a change of a key or array if it is a conflict, given when it last changed here and at the
+     * sender (null when it isn't logged)
+     * @internal
+     */
+    public logConflict: ((id: ObjectID, local: KeyState|undefined, remote: KeyState|undefined) => void)|null = null;
     // Streams and selections. Only while one is open (or subscribed) there is a publisher, with the published tree,
     // and changes are tracked. A selection read without subscribers leaves one with no readers, until the next change
     private publisher: Publisher|null = null;
@@ -88,6 +97,9 @@ export class Document extends Syncable implements PatchTarget {
             // and a state for all objects and arrays in it
             initState(this, root);
         }
+        log("debug", "document: open", () => ({
+            ...logIDs(this), how: shouldMerge ? "joined" : shouldRestore ? "restored" : "new", version: this.getState().v,
+        }));
     }
 
     /**
@@ -209,19 +221,36 @@ export class Document extends Syncable implements PatchTarget {
     public applyPatch(ops: PatchOp[], opts: PatchOptions = {}): { version: Version } {
         // the edits before it are a change of their own
         this.flush();
-        // check the patch on the published tree (with no stream open, on one built for this call),
-        // which gives the ops with concrete pointers, valid one after the other
-        const tree = this.publisher?.root ?? this.buildTree(null);
-        const { resolved } = applyOps(tree, this.publisher?.index ?? TreeIndex.of(tree), ops);
-        // then make the same edits to the document. The Syncables copy what is put in, with new ids,
-        // except an object or array taken out of the document, which they move (it keeps its id)
-        for (const op of resolved) {
-            if (op.op === "test") continue;
-            const value = (op.op === "move") ? this.takeAt(op.from!) : (op.op === "copy") ? this.get(op.from!) : op.value;
-            if (op.op === "remove") this.takeAt(op.path);
-            else this.putAt(op.path, value, op.op === "replace");
+        const source = opts.source ?? "local";
+        const versionBefore = this.getState().v;
+        const details = () => ({
+            ...logIDs(this), source, batchId: opts.batchId, ops: Array.isArray(ops) ? ops.length : undefined,
+            versionBefore, version: this.getState().v,
+        });
+        this.inBulkOperation = true;
+        try {
+            // check the patch on the published tree (with no stream open, on one built for this call),
+            // which gives the ops with concrete pointers, valid one after the other
+            const tree = this.publisher?.root ?? this.buildTree(null);
+            const { resolved } = applyOps(tree, this.publisher?.index ?? TreeIndex.of(tree), ops);
+            // then make the same edits to the document. The Syncables copy what is put in, with new ids,
+            // except an object or array taken out of the document, which they move (it keeps its id)
+            for (const op of resolved) {
+                if (op.op === "test") continue;
+                const value = (op.op === "move") ? this.takeAt(op.from!) : (op.op === "copy") ? this.get(op.from!) : op.value;
+                if (op.op === "remove") this.takeAt(op.path);
+                else this.putAt(op.path, value, op.op === "replace");
+            }
+        } catch (e) {
+            // anything but a refusal is a bug, and can leave the patch half applied
+            log((e instanceof PatchError) ? "debug" : "error", "document: patch", () => ({ ...details(), error: e }));
+            throw e;
+        } finally {
+            this.inBulkOperation = false;
         }
-        this.flush({ source: opts.source ?? "local", batchId: opts.batchId });
+        // before the readers get it, so what they log comes after it
+        log("debug", "document: patch", details);
+        this.flush({ source, batchId: opts.batchId });
         return { version: this.getDocVersion() };
     }
 
@@ -263,6 +292,10 @@ export class Document extends Syncable implements PatchTarget {
      * @internal
      */
     public markChanged(data: AnyWithState): void {
+        // Every edit ends here, so a direct one is logged here
+        if (!this.inBulkOperation) {
+            log("debug", "document: edit", () => ({ ...logIDs(this), id: data._s.id, version: this.getState().v }));
+        }
         if (!this.publisher) return;
         // a tree built for a selection read without subscribers is dropped at the first change
         if (!this.publisher.readerCount) {
@@ -564,50 +597,84 @@ export class Document extends Syncable implements PatchTarget {
                 throw new Error("unable to merge changes from a different document");
             }
 
-            // last known state of the remote client as stored in our copy of the document
-            const clientState: ClientState = this.getClientState(data.sentBy);
-            // last known state of this client as stored in the remote copy of the document
-            const remoteState = data.clientStates.find((s) => s.clientID === this.getClientID());
+            const start = performance.now();
+            const lastReceived = (this.data._s as DocumentState).remote?.find((s) => s.clientID === data.sentBy)?.lastReceived;
+            const versionBefore = this.getState().v;
+            const conflicts: LogDetails[] = [];
+            const details = () => ({
+                ...logIDs(this), sentBy: data.sentBy, changesSince: data.changesSince, fromVersion: data.fromVersion,
+                lastReceived, versionBefore, version: this.getState().v,
+                conflicts: this.logConflict ? conflicts : undefined, duration: since(start),
+            });
+            this.inBulkOperation = true;
+            try {
+                // last known state of the remote client as stored in our copy of the document
+                const clientState: ClientState = this.getClientState(data.sentBy);
+                // last known state of this client as stored in the remote copy of the document
+                const remoteState = data.clientStates.find((s) => s.clientID === this.getClientID());
 
-            // they have already seen a version of us before
-            if (remoteState && remoteState.lastReceived) {
-                // update which version of us that they had already seen
-                if (!clientState.lastAcknowledged || clientState.lastAcknowledged < remoteState.lastReceived) {
-                    clientState.lastAcknowledged = remoteState.lastReceived;
-                }
-            }
-            // had they already seen all our changes, and is there nothing in this merge they haven't seen?
-            // (a merge can change more than they sent, if it moves objects or keeps them in another place)
-            const allWasSent: boolean = !data.changes && (clientState.lastAcknowledged === this.getDocVersion());
-            // merge their actual changed data
-            if (data.changes) {
-                // the index stays as it is while merging, so objects can be found also if a removal is merged first
-                this.locate(this.getID());
-                const version = this.getDocVersion();
-                this.mergeChanges(data.changes, data.changesSince, clientState);
-                this.finishMerge();
-                // whatever a merge changes moves the version: then the next message is a remote change
-                if (this.publisher && (this.getDocVersion() !== version)) this.mergedSinceFlush = true;
-            }
-            clientState.lastReceived = data.fromVersion;
-
-            // for all the clients the remote client knew that aren't us, update our copy of their state
-            for (const otherState of data.clientStates) {
-                if (otherState.clientID !== this.getClientID()) {
-                    const localState: ClientState = this.getClientState(otherState.clientID);
-                    // update the version of that other client that we've now synced up to
-                    if (otherState.lastReceived && 
-                        (!localState.lastReceived || localState.lastReceived < otherState.lastReceived)
-                    ) {
-                        localState.lastReceived = otherState.lastReceived;
-                    }
-                    // if our state matches the state of the other client
-                    // and their state matches the state of the (indirect) third party
-                    // then we can safely assume the third party has received our version already
-                    if (allWasSent && (data.fromVersion === otherState.lastAcknowledged)) {
-                        localState.lastAcknowledged = this.getDocVersion();
+                // they have already seen a version of us before
+                if (remoteState && remoteState.lastReceived) {
+                    // update which version of us that they had already seen
+                    if (!clientState.lastAcknowledged || clientState.lastAcknowledged < remoteState.lastReceived) {
+                        clientState.lastAcknowledged = remoteState.lastReceived;
                     }
                 }
+                if (logs("debug")) {
+                    const { lastReceived, lastAcknowledged } = clientState;
+                    this.logConflict = (id, local, remote) => {
+                        if (!local || !remote || (conflicts.length >= 100)) return;
+                        const [[localTime, localVersion], [remoteTime, remoteVersion]] = [local, remote];
+                        // a conflict is new here, and made without knowing the change here. The same change can also arrive
+                        // through another client, with the same time (so two changes in the same second aren't logged)
+                        if ((localTime !== remoteTime) &&
+                            base64.isNewerVersion(remoteVersion, lastReceived) &&
+                            base64.isNewerVersion(localVersion, lastAcknowledged)) {
+                            conflicts.push({ id, winner: (remoteTime > localTime) ? "remote" : "local", localTime, remoteTime });
+                        }
+                    };
+                }
+                // had they already seen all our changes, and is there nothing in this merge they haven't seen?
+                // (a merge can change more than they sent, if it moves objects or keeps them in another place)
+                const allWasSent: boolean = !data.changes && (clientState.lastAcknowledged === this.getDocVersion());
+                // merge their actual changed data
+                if (data.changes) {
+                    // the index stays as it is while merging, so objects can be found also if a removal is merged first
+                    this.locate(this.getID());
+                    const version = this.getDocVersion();
+                    this.mergeChanges(data.changes, data.changesSince, clientState);
+                    this.finishMerge();
+                    // whatever a merge changes moves the version: then the next message is a remote change
+                    if (this.publisher && (this.getDocVersion() !== version)) this.mergedSinceFlush = true;
+                }
+                clientState.lastReceived = data.fromVersion;
+
+                // for all the clients the remote client knew that aren't us, update our copy of their state
+                for (const otherState of data.clientStates) {
+                    if (otherState.clientID !== this.getClientID()) {
+                        const localState: ClientState = this.getClientState(otherState.clientID);
+                        // update the version of that other client that we've now synced up to
+                        if (otherState.lastReceived && 
+                            (!localState.lastReceived || localState.lastReceived < otherState.lastReceived)
+                        ) {
+                            localState.lastReceived = otherState.lastReceived;
+                        }
+                        // if our state matches the state of the other client
+                        // and their state matches the state of the (indirect) third party
+                        // then we can safely assume the third party has received our version already
+                        if (allWasSent && (data.fromVersion === otherState.lastAcknowledged)) {
+                            localState.lastAcknowledged = this.getDocVersion();
+                        }
+                    }
+                }
+                log("debug", "document: merge", details);
+            } catch (e) {
+                // the document may be half merged
+                log("error", "document: merge", () => ({ ...details(), error: e }));
+                throw e;
+            } finally {
+                this.logConflict = null;
+                this.inBulkOperation = false;
             }
         } else {
             throw new Error("Invalid changes object");

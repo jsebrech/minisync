@@ -1,5 +1,4 @@
 import {Document} from "./document.ts";
-import { defaultLogger } from "./helpers/logging.ts";
 import * as storage from "./storage/index.ts";
 import type { ChangesObject } from "./types.ts";
 
@@ -24,8 +23,12 @@ export function restore(data: ChangesObject): Document {
     return new Document(data, true);
 }
 
-// the local and remote storage api's, and the builtin logger (for reconfiguring)
-export { storage, defaultLogger };
+// the local and remote storage api's
+export { storage };
+
+// what minisync logs, for debugging (this bundle's own logger: the Mirror's has another)
+export { getLogger, setLogger } from "./helpers/logging.ts";
+export type { ConsoleLogger, LogDetails, LogEntry, Logger, LogLevel } from "./helpers/logging.ts";
 
 // patches and streams: what an authority (a server, a service worker) and UI code need
 export { PatchError } from "./json/patch.ts";

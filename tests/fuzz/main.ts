@@ -127,7 +127,9 @@ const minisync = await import("../../src/minisync.ts");
 const { SyncableArray } = await import("../../src/syncable.ts");
 const { TabWorld, LayerError, tabActions, emptyStats } = await import("./tabs.ts");
 type TabWorld = InstanceType<typeof TabWorld>;
-minisync.defaultLogger().level = "none";
+// everything is logged, to a listener that keeps nothing: logging must not change anything, nor break a run
+minisync.getLogger().level = "debug";
+minisync.getLogger().addEventListener("log", (event) => event.preventDefault());
 if (!["0", "2"].includes(args.tabs)) throw new Error("--tabs is 0 or 2");
 const withTabs = args.tabs === "2";
 

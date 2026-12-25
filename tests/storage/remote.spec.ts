@@ -946,6 +946,27 @@ describe("storage - remote sync", () => {
         assert.deepEqual(reader.get("/rows").getData(), ["A", "B", "C"]);
     });
 
+    it("skips a client with an unreadable client index when merging, and merges the others", async () => {
+        store = new MemoryStore();
+        sync = new RemoteSync(store);
+        const reader = minisync.create({ a: 1 });
+        await sync.saveRemote(reader);
+        const [broken, other] = [await sync.createFromRemote(reader.getID()), await sync.createFromRemote(reader.getID())];
+        broken.set("/a", 2);
+        await sync.saveRemote(broken);
+        other.set("/b", 1);
+        await sync.saveRemote(other);
+        const handle = { path: ["documents", "document-" + broken.getID(), "client-" + broken.getClientID()], fileName: "client-index.json" };
+        const { contents } = (await store.getFile(handle))!;
+        await store.putFile({ ...handle, contents: "not json" });
+        await sync.mergeFromRemoteClients(reader);
+        assert.deepEqual(reader.getData(), { a: 1, b: 1 });
+        // it isn't marked as received: a later merge gets it
+        await store.putFile({ ...handle, contents });
+        await sync.mergeFromRemoteClients(reader);
+        assert.deepEqual(reader.getData(), { a: 2, b: 1 });
+    });
+
     describe("retiring clients", () => {
 
         let pausing: PausingStore;
@@ -1413,13 +1434,13 @@ describe("storage - remote sync", () => {
                 const clientIDs = Object.keys((await masterIndex(a)).clients);
                 assert.ok(clientIDs.indexOf(broken.document.getClientID()) < clientIDs.indexOf(stale.document.getClientID()));
                 const warn = mock.method(console, "warn", () => {});
-                const error = mock.method(console, "error", () => {});
                 try {
                     await readmeCode(syncA, {}).cleanUpClients(a);
-                    assert.equal(warn.mock.callCount(), 1);
+                    // minisync also warns about the client it can't read
+                    const refusals = warn.mock.calls.filter((call) => String(call.arguments[0]).startsWith("cleaning up client"));
+                    assert.equal(refusals.length, 1);
                 } finally {
                     warn.mock.restore();
-                    error.mock.restore();
                 }
                 const index = await masterIndex(a);
                 assert.deepEqual(retiredIn(index), [stale.document.getClientID()]);

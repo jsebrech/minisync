@@ -20,6 +20,7 @@
  * broke in a way that leaves their fate unknown) the document wins: it drops them, shows what the authority has,
  * and dispatches "refresh".
  */
+import { log, type LogDetails } from "./helpers/logging.ts";
 import { diff } from "./json/diff.ts";
 import { child, type Container, copyData, deepEqual, deepFreeze, isContainer, isObject, keyOf } from "./json/helpers.ts";
 import { applyOps, PatchError, type PatchOp } from "./json/patch.ts";
@@ -29,6 +30,9 @@ import { type ChangeMessage, Publisher, type SelectOptions, Selection, type Snap
 import type { AnyValue, DataOptions, ObjectID, PatchTarget, Transport, Version } from "./types.ts";
 
 export { PatchError };
+// what the mirror logs, for debugging (this bundle's own logger: the Document's has another)
+export { getLogger, setLogger } from "./helpers/logging.ts";
+export type { ConsoleLogger, LogDetails, LogEntry, Logger, LogLevel } from "./helpers/logging.ts";
 export { keyOf, shallowEqual } from "./json/helpers.ts";
 export type { PatchErrorReason, PatchOp } from "./json/patch.ts";
 export type { ChangeMessage, SelectOptions, Selection, SnapshotMessage, StreamMessage } from "./publisher.ts";
@@ -44,6 +48,9 @@ export type RefreshReason =
     | "conflict"
     /** the app called mirror.refresh() */
     | "manual";
+
+/** Why the mirror asked for a snapshot, in the log: more precise than the RefreshReason it leads to */
+type ConnectReason = "first" | "manual" | "broken chain" | "change failed" | "stream failed" | "send failed";
 
 /** The detail of the mirror's "refresh" event */
 export interface RefreshDetail {
@@ -102,6 +109,8 @@ export class Mirror extends EventTarget implements PatchTarget {
     private confirmed: unknown = undefined;
     private confirmedIndex: TreeIndex|null = null;
     private confirmedVersion: Version|null = null;
+    /** known from the first snapshot */
+    private documentID: ObjectID|undefined = undefined;
     // this tab's edits: unconfirmed, and the one sent last until it is done
     private pending: Batch[] = [];
     private inFlight: Batch|null = null;
@@ -125,6 +134,7 @@ export class Mirror extends EventTarget implements PatchTarget {
         this.lagLimit = opts.lagLimit ?? 1000;
         this.ready = new Promise((resolve) => { this.resolveReady = resolve; });
         this.transport.connect();
+        log("debug", "mirror: connect", () => this.logDetails({ reason: "first" satisfies ConnectReason }));
         void this.read();
     }
 
@@ -244,7 +254,7 @@ export class Mirror extends EventTarget implements PatchTarget {
 
     /** Take a new snapshot from the authority (for example on pageshow, after the page was frozen) */
     refresh(): void {
-        if (!this.closed) this.requestSnapshot("manual");
+        if (!this.closed) this.requestSnapshot("manual", "manual");
     }
 
     /** Stop: the mirror's streams end, unconfirmed edits are discarded, the transport is closed */
@@ -288,10 +298,10 @@ export class Mirror extends EventTarget implements PatchTarget {
                     if (value.type === "snapshot") this.onSnapshot(value);
                     else this.onChange(value);
                 }
-            } catch {
+            } catch (error) {
                 if (this.closed) return;
                 // like a broken chain: start again from a snapshot, and go on reading
-                this.requestSnapshot("transport", true);
+                this.requestSnapshot("transport", "stream failed", { ignoreChanges: true, details: { error } });
                 reader.releaseLock();
                 const next = this.transport.messages;
                 // the same errored stream can't be read again
@@ -303,21 +313,26 @@ export class Mirror extends EventTarget implements PatchTarget {
 
     private onChange(message: ChangeMessage): void {
         if (this.awaitingSnapshot || !this.confirmedIndex) return;
-        if (message.prevVersion !== this.confirmedVersion) {
-            this.requestSnapshot("transport", true);
+        const versionBefore = this.confirmedVersion;
+        if (message.prevVersion !== versionBefore) {
+            this.requestSnapshot("transport", "broken chain",
+                { ignoreChanges: true, details: { expected: versionBefore, received: message.prevVersion } });
             return;
         }
         let next: unknown;
         try {
             next = applyOps(this.confirmed, this.confirmedIndex, message.ops, { withMeta: true }).root;
-        } catch {
+        } catch (error) {
             // a change that doesn't apply to what came before it: the same as a broken chain
-            this.requestSnapshot("transport", true);
+            this.requestSnapshot("transport", "change failed", { ignoreChanges: true, details: { error } });
             return;
         }
         this.confirmedIndex.update(next, diff(this.confirmed, next).scan);
         this.confirmed = next;
         this.confirmedVersion = message.version;
+        log("debug", "mirror: change", () => this.logDetails({
+            versionBefore, version: message.version, changeSource: message.source, batchId: message.batchId,
+        }));
         // this tab's own batch leaves pending
         if (message.source === this.source) this.pending = this.pending.filter((b) => b.batchId !== message.batchId);
         const dropped = this.rebase({ source: message.source, batchId: message.batchId }, "all");
@@ -327,6 +342,8 @@ export class Mirror extends EventTarget implements PatchTarget {
 
     private onSnapshot(message: SnapshotMessage): void {
         const { version } = message;
+        this.documentID = message.docId;
+        log("debug", "mirror: snapshot", () => this.logDetails({ version }));
         this.awaitingSnapshot = false;
         const reason = this.snapshotReason ?? "transport";
         this.snapshotReason = null;
@@ -390,6 +407,9 @@ export class Mirror extends EventTarget implements PatchTarget {
         const request = { ops: batch.ops, batchId: batch.batchId, source: this.source };
         new Promise<void>((resolve) => resolve(this.transport.send(request)))
             .then(() => this.onSendAck(batch), (e: unknown) => this.onSendFailed(batch, e));
+        log("debug", "mirror: send", () => this.logDetails({
+            batchId: batch.batchId, ops: batch.ops.length, baseVersion: batch.baseVersion,
+        }));
     }
 
     private onSendAck(batch: Batch): void {
@@ -401,6 +421,9 @@ export class Mirror extends EventTarget implements PatchTarget {
     private onSendFailed(batch: Batch, error: unknown): void {
         if ((batch !== this.inFlight) || this.closed) return;
         batch.status = "failed";
+        log("debug", "mirror: send failed", () => this.logDetails({
+            batchId: batch.batchId, outcome: (error instanceof PatchError) ? "refused" : "unknown", error,
+        }));
         if (this.pending.includes(batch) && (error instanceof PatchError)) {
             // the document wins: the queued batch may depend on the rejected one
             const dropped = this.pending.length;
@@ -409,7 +432,7 @@ export class Mirror extends EventTarget implements PatchTarget {
             this.dispatchRefresh("rejected", dropped);
         } else if (this.pending.includes(batch)) {
             // the outcome is unknown: a snapshot will tell
-            this.requestSnapshot("transport");
+            this.requestSnapshot("transport", "send failed", { details: { error } });
         }
         // otherwise it applied (its change message came), or it was given up on already
         this.sendNext();
@@ -417,12 +440,26 @@ export class Mirror extends EventTarget implements PatchTarget {
 
     /**
      * Ask the authority for a new snapshot
-     * @param ignoreChanges the chain broke: change messages are ignored until the snapshot
+     * @param reason for the refresh it may cause
+     * @param cause for the log
+     * @param opts ignoreChanges: the chain broke, change messages are ignored until the snapshot.
+     * details: more for the log
      */
-    private requestSnapshot(reason: RefreshReason, ignoreChanges = false): void {
+    private requestSnapshot(
+        reason: RefreshReason, cause: ConnectReason,
+        { ignoreChanges = false, details = {} }: { ignoreChanges?: boolean; details?: LogDetails } = {}
+    ): void {
         if (ignoreChanges) this.awaitingSnapshot = true;
         this.snapshotReason ??= reason;
         this.transport.connect();
+        // a change that can't be applied points to a bug
+        log((cause === "change failed") ? "warn" : "debug", "mirror: connect",
+            () => this.logDetails({ reason: cause, ...details }));
+    }
+
+    /** the details of a log entry, with what every entry of this mirror has */
+    private logDetails(details: LogDetails): LogDetails {
+        return { source: this.source, documentID: this.documentID, ...details };
     }
 
     // =================================================================================================================
@@ -465,6 +502,7 @@ export class Mirror extends EventTarget implements PatchTarget {
     }
 
     private dispatchRefresh(reason: RefreshReason, dropped: number): void {
+        log("debug", "mirror: refresh", () => this.logDetails({ reason, dropped }));
         this.dispatchEvent(new CustomEvent<RefreshDetail>("refresh", { detail: { reason, dropped } }));
     }
 }

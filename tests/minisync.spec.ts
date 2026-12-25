@@ -7,7 +7,7 @@ import { type AnyValue } from "../src/types.ts";
 import { dateToString } from "../src/helpers/time-utils.ts";
 
 // don't log debug output
-minisync.defaultLogger().level = 'warn';
+minisync.getLogger().level = 'warn';
 
 describe("core", () => {
 

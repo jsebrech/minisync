@@ -5,6 +5,8 @@ This guide is for whoever builds the authority side of a minisync app: a server,
 
 Minisync ships no server or transport code. The recipes below are sketches to copy and adapt.
 
+To find out what happened between a page and its authority, turn on [debug logging](../readme.md#debug-logging) on both sides: a batch can be followed by its `source` and `batchId`.
+
 1. [Architecture](#1-architecture)
 2. [The authority API](#2-the-authority-api)
 3. [The Transport contract](#3-the-transport-contract)

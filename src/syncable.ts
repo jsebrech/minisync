@@ -355,6 +355,7 @@ export class Syncable {
         // whether a value was set or removed (not only the time of a key, or the placement of an object, changed)
         let written = false;
         for (const key of keys) {
+            this.document.logConflict?.(this.getID(), this.getState().k?.[key], changes._s.k?.[key]);
             const remoteValue: unknown = Object.hasOwn(changes, key) ? changes[key] : undefined;
             const remoteState = sentStateOf(remoteValue);
             const remoteTime = keyTime(changes, key)!;
@@ -663,6 +664,7 @@ export class SyncableArray extends Syncable {
             const before = this.data.slice();
             const localTime = this.getTimeStamp();
             const remoteTime = changes._s.t ?? "";
+            this.document.logConflict?.(this.getID(), [localTime, this.getVersion()!], [remoteTime, changes._s.u!]);
 
             // decide on conflicts before merging, because merging changes the local version and time
 

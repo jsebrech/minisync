@@ -3,6 +3,7 @@
  * publish (the diff from the tree before), and keeps the selections on them up to date.
  * The Document and the Mirror both offer their stream() and select() through one.
  */
+import { report } from "./helpers/report.ts";
 import { diff } from "./json/diff.ts";
 import type { PatchOp } from "./json/patch.ts";
 import { TreeIndex } from "./json/tree.ts";
@@ -319,10 +320,3 @@ export class Selection<T> {
 
 /** what a selector gave on a tree: its value, or the error it threw */
 type SelectionResult<T> = { tree: unknown; failed: false; value: T } | { tree: unknown; failed: true; error: unknown };
-
-/** report an error without throwing it at the caller */
-function report(error: unknown): void {
-    const reportError = (globalThis as { reportError?: (e: unknown) => void }).reportError;
-    if (reportError) reportError(error);
-    else queueMicrotask(() => { throw error; });
-}

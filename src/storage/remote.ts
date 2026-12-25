@@ -1,7 +1,7 @@
 import { Document } from "../document.ts";
-import { defaultLogger, type Logger } from "../helpers/logging.ts";
+import { log, type LogDetails, logIDs, since } from "../helpers/logging.ts";
 import {
-    type ChangesObject, type ClientID, type LatestUpdate, ObjectDataType, type ObjectID, type Peer
+    type ChangesObject, type ClientID, type LatestUpdate, ObjectDataType, type ObjectID, type Peer, type Version
 } from "../types.ts";
 import { ConflictError, RetiredError } from "./errors.ts";
 import type {
@@ -33,13 +33,10 @@ export class RemoteSync {
     public readonly store: RemoteStore;
     /** the stores through which documents from peers are downloaded */
     public readonly allStores: RemoteStore[];
-    /** the logger used for error and debug logging */
-    private logger: Logger;
 
-    constructor(store: RemoteStore, allStores: RemoteStore[] = [store], logger: Logger = defaultLogger()) {
+    constructor(store: RemoteStore, allStores: RemoteStore[] = [store]) {
         this.store = store;
         this.allStores = allStores;
-        this.logger = logger;
     }
 
     /**
@@ -61,78 +58,81 @@ export class RemoteSync {
     public async saveRemote(
         document: Document, options: SaveRemoteOptions = {}
     ): Promise<RemoteClientIndex|null> {
-        // what have we stored before?
-        this.logger.debug(`saveRemote - saving document ${document.getID()}...`);
-        const clientIndexHandle = {
-            path: pathFor(document.getID(), document.getClientID()),
-            fileName: "client-index.json"
-        };
-        const clientIndexFile = await this.store.getFile(clientIndexHandle);
-        let clientIndex = parseJsonAs<ClientIndex>(clientIndexFile, ObjectDataType.ClientIndex);
-        // a first save, or a client whose files were deleted after it was retired: that one writes nothing
-        if (!clientIndexFile) await this.throwIfRetired(document);
-        // the client index has only one writer: this document. When someone else wrote it since this document did,
-        // another document saves under the same client id, and saving would overwrite its parts.
-        // (a missing client index is no other writer: its files were deleted, and this save starts them again)
-        const revisions = clientIndexRevisions.get(document) ?? new WeakMap<RemoteStore, string>();
-        clientIndexRevisions.set(document, revisions);
-        const lastWritten = clientIndexFile ? revisions.get(this.store) : undefined;
-        if (lastWritten !== undefined && clientIndexFile?.revision !== undefined && clientIndexFile.revision !== lastWritten) {
-            throw twoWritersError(document);
-        }
-        // written only if still at the revision read (or missing, for a new client), when the store supports that
-        const ifRevision = lastWritten ?? (clientIndexFile ? clientIndexFile.revision : null);
-        const onProgress = (p: number) => {
-            this.logger.debug(`saveRemote - ${Math.round(p * 100)}% complete`);
-            (options.onProgress || defaultProgress)(p);
-        };
-        onProgress(0.2); // 1 of 5 steps done
-        // if we've never written to this store for this client, create a fresh client index
-        if (!clientIndex) {
-            clientIndex = newClientIndex(document.getClientID(), options.clientName);
-        }
-        if (clientIndex.latest && document.getDocVersion() <= clientIndex.latest) {
-            this.logger.debug(`saveRemote - no changes to write for document ${document.getID()}`);
-            // only what differs from the stored master index (usually nothing)
-            if (await this.refreshMasterIndex(document, clientIndex, options)) {
-                onProgress(1);
-                return null;
-            }
-            // an earlier save didn't get to the master index: write the indexes again, without a part
-        } else {
-            await this.writePart(document, clientIndex, options);
-        }
-        onProgress(0.4); // 2 of 5 steps done
-        // update the client index and master index
-        clientIndex.updated = new Date().toISOString();
-        if (options.clientName) clientIndex.clientName = options.clientName;
-        let savedClientIndex;
+        const logSave = (result: "written"|"unchanged"|"failed", version?: Version, error?: unknown) =>
+            log("debug", "remote: save", () => ({ ...logIDs(document), result, version, error }));
         try {
-            savedClientIndex = await this.store.putFile(
-                { ...clientIndexHandle, contents: JSON.stringify(clientIndex) }, { ifRevision });
-        } catch (e) {
-            // not retried: the other writer's history can't be merged with this one
-            // (or the client was retired, and its files deleted while it saved)
-            if (e instanceof ConflictError) {
-                await this.throwIfRetired(document);
+            // what have we stored before?
+            const clientIndexHandle = {
+                path: pathFor(document.getID(), document.getClientID()),
+                fileName: "client-index.json"
+            };
+            const clientIndexFile = await this.store.getFile(clientIndexHandle);
+            let clientIndex = parseJsonAs<ClientIndex>(clientIndexFile, ObjectDataType.ClientIndex);
+            // a first save, or a client whose files were deleted after it was retired: that one writes nothing
+            if (!clientIndexFile) await this.throwIfRetired(document);
+            // the client index has only one writer: this document. When someone else wrote it since this document did,
+            // another document saves under the same client id, and saving would overwrite its parts.
+            // (a missing client index is no other writer: its files were deleted, and this save starts them again)
+            const revisions = clientIndexRevisions.get(document) ?? new WeakMap<RemoteStore, string>();
+            clientIndexRevisions.set(document, revisions);
+            const lastWritten = clientIndexFile ? revisions.get(this.store) : undefined;
+            if (lastWritten !== undefined && clientIndexFile?.revision !== undefined && clientIndexFile.revision !== lastWritten) {
                 throw twoWritersError(document);
             }
-            // the write may have happened with its reply lost: the next save takes the revision it reads
-            revisions.delete(this.store);
+            // written only if still at the revision read (or missing, for a new client), when the store supports that
+            const ifRevision = lastWritten ?? (clientIndexFile ? clientIndexFile.revision : null);
+            const onProgress = options.onProgress || defaultProgress;
+            onProgress(0.2); // 1 of 5 steps done
+            // if we've never written to this store for this client, create a fresh client index
+            if (!clientIndex) {
+                clientIndex = newClientIndex(document.getClientID(), options.clientName);
+            }
+            if (clientIndex.latest && document.getDocVersion() <= clientIndex.latest) {
+                // only what differs from the stored master index (usually nothing)
+                if (await this.refreshMasterIndex(document, clientIndex, options)) {
+                    onProgress(1);
+                    logSave("unchanged", clientIndex.latest);
+                    return null;
+                }
+                // an earlier save didn't get to the master index: write the indexes again, without a part
+            } else {
+                await this.writePart(document, clientIndex, options);
+            }
+            onProgress(0.4); // 2 of 5 steps done
+            // update the client index and master index
+            clientIndex.updated = new Date().toISOString();
+            if (options.clientName) clientIndex.clientName = options.clientName;
+            let savedClientIndex;
+            try {
+                savedClientIndex = await this.store.putFile(
+                    { ...clientIndexHandle, contents: JSON.stringify(clientIndex) }, { ifRevision });
+            } catch (e) {
+                // not retried: the other writer's history can't be merged with this one
+                // (or the client was retired, and its files deleted while it saved)
+                if (e instanceof ConflictError) {
+                    await this.throwIfRetired(document);
+                    throw twoWritersError(document);
+                }
+                // the write may have happened with its reply lost: the next save takes the revision it reads
+                revisions.delete(this.store);
+                throw e;
+            }
+            if (savedClientIndex.revision !== undefined) {
+                revisions.set(this.store, savedClientIndex.revision);
+            } else {
+                revisions.delete(this.store);
+            }
+            onProgress(0.6); // 3 of 5 steps done
+            const masterIndexFile = await this.updateMasterIndex(
+                document, clientIndex, savedClientIndex.url, options,
+                () => onProgress(0.8)); // 4 of 5 steps done: the master index was read (retries don't count again)
+            onProgress(1);
+            logSave("written", clientIndex.latest);
+            return { ...clientIndex, url: savedClientIndex.url, masterIndexUrl: masterIndexFile.url };
+        } catch (e) {
+            logSave("failed", document.getState().v, e);
             throw e;
         }
-        if (savedClientIndex.revision !== undefined) {
-            revisions.set(this.store, savedClientIndex.revision);
-        } else {
-            revisions.delete(this.store);
-        }
-        onProgress(0.6); // 3 of 5 steps done
-        const masterIndexFile = await this.updateMasterIndex(
-            document, clientIndex, savedClientIndex.url, options,
-            () => onProgress(0.8)); // 4 of 5 steps done: the master index was read (retries don't count again)
-        onProgress(1);
-        this.logger.debug(`saveRemote - saved changes for document ${document.getID()}`);
-        return { ...clientIndex, url: savedClientIndex.url, masterIndexUrl: masterIndexFile.url };
     }
 
     /**
@@ -207,7 +207,8 @@ export class RemoteSync {
     }
 
     /**
-     * Merge changes from this user's other clients in a remote store
+     * Merge changes from this user's other clients in a remote store.
+     * A client whose files can't be read is skipped (and logged): a later merge tries it again.
      * @param document The documet to merge changes into (this is modified by this operation!)
      * @param ProgressFunction A function called to indicate progress of this operation (optional).
      * @return The document after the changes are applied to it
@@ -216,11 +217,7 @@ export class RemoteSync {
         document: Document,
         onProgress: ProgressFunction = defaultProgress
     ): Promise<Document> {
-        this.logger.debug(`mergeFromRemoteClients - merging into document ${document.getID()}...`);
-        const logProgress = (p: number) => {
-            this.logger.debug(`mergeFromRemoteClients - ${Math.round(p * 100)}%`);
-            onProgress(p);
-        };
+        const start = performance.now();
         // get master index to find a list of our clients
         const masterIndex = await this.getMasterIndex(document.getID());
         const clientStates = document.getClientStates();
@@ -236,20 +233,30 @@ export class RemoteSync {
         let completed = 1;
         // total operations, includes fetch of getMasterIndex
         const total = 1 + clients.length;
-        logProgress(0.5 * (completed / total));
+        onProgress(0.5 * (completed / total));
         // fetch client indexes for those clients in parallel
         // note: we download only a subset of client indexes here, even though the master index may be out of date
         // (mid-update) because it would slow us down a lot and it should fix itself on the next sync.
-        const clientIndexes = await Promise.all(clients.map(async (clientID) => {
-            const res = await this.getClientIndex(document.getID(), clientID);
-            logProgress(0.5 * (++completed / total));
-            return res;
-        }));
-        logProgress(0.5);
+        const clientIndexes = (await Promise.all(clients.map(async (clientID) => {
+            try {
+                const res = await this.getClientIndex(document.getID(), clientID);
+                if (!res) throw new Error("the client index is missing");
+                onProgress(0.5 * (++completed / total));
+                return res;
+            } catch (e) {
+                return logSkipped(document, { client: clientID }, e); // ignore any client index we couldn't fetch
+            }
+        }))).filter((s) => !!s); // remove nulls
+        onProgress(0.5);
 
-        return this.mergeClients(document, clientIndexes, undefined,
+        await this.mergeClients(document, clientIndexes, undefined,
             // second part = remaining 50% of work
-            (completion: number) => logProgress(0.5 + 0.5 * completion));
+            (completion: number) => onProgress(0.5 + 0.5 * completion));
+        log("debug", "remote: merge", () => ({
+            ...logIDs(document), from: "clients", listed: Object.keys(masterIndex.clients).length,
+            newer: clients.length, duration: since(start),
+        }));
+        return document;
     }
 
     /**
@@ -262,27 +269,24 @@ export class RemoteSync {
         document: Document,
         onProgress: ProgressFunction = defaultProgress
     ): Promise<Document> {
-        this.logger.debug(`mergeFromRemotePeers - merging into document ${document.getID()}...`);
-        const logProgress = (p: number) => {
-            this.logger.debug(`mergeFromRemotePeers - ${Math.round(p * 100)}%`);
-            onProgress(p);
-        };
+        const start = performance.now();
         const myMasterIndex = await this.getMasterIndex(document.getID());
         const myPeers = myMasterIndex.peers ?? [];
 
         let completed = 1; // 1 = fetch of master index
         let total = (1 + myPeers.length);
-        logProgress(0.25 * (completed / total)); // first part = 25% of work
+        onProgress(0.25 * (completed / total)); // first part = 25% of work
         // fetch the master index of every peer we can sync with (actually responds when we try to fetch it)
-        const theirMasterIndexes = (await Promise.all(myPeers.map(async (peer) => {
+        const theirMasterIndexes = (await Promise.all(myPeers.map(async (peer, position) => {
             if (!peer.url) return null;
             try {
                 const file = await this.getRemoteFile(peer.url, this.allStores);
                 const theirMasterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex)!;
-                logProgress(0.25 * (++completed / total));
+                onProgress(0.25 * (++completed / total));
                 return { peer, theirMasterIndex };
             } catch (e) {
-                return this.errorAsNull(e); // ignore any master index we couldn't fetch
+                // ignore any master index we couldn't fetch (its url isn't logged, as it gives access to its data)
+                return logSkipped(document, { peer: position }, e);
             }
         }))).filter((s) => !!s); // remove nulls
         // refresh the labels that the peers changed (usually none, and then nothing is written)
@@ -303,7 +307,7 @@ export class RemoteSync {
 
         completed = 0;
         total = peers.length + 1; // include merge operation
-        logProgress(0.25 + 0.25 * (completed / total)); // second part = 25% of work
+        onProgress(0.25 + 0.25 * (completed / total)); // second part = 25% of work
         // for every peer, obtain the client index for the latest updated client of that peer
         // (this should already contain the clientState of the clients we know)
         // as well as the parts files and merge them into the document
@@ -311,17 +315,24 @@ export class RemoteSync {
             const client = peer.clients[peer.latestUpdate!.clientID];
             try {
                 const file = await this.getRemoteFile(client.url, this.allStores);
-                logProgress(0.25 + 0.25 * (++completed / total));
-                return parseJsonAs<ClientIndex>(file, ObjectDataType.ClientIndex)!;
+                onProgress(0.25 + 0.25 * (++completed / total));
+                const clientIndex = parseJsonAs<ClientIndex>(file, ObjectDataType.ClientIndex);
+                if (!clientIndex) throw new Error("the client index is missing");
+                return clientIndex;
             } catch (e) {
-                return this.errorAsNull(e); // ignore any client index we couldn't fetch
+                // ignore any client index we couldn't fetch
+                return logSkipped(document, { client: peer.latestUpdate?.clientID }, e);
             }
         }))).filter((s) => !!s); // remove nulls
-        logProgress(0.5);
+        onProgress(0.5);
 
-        return this.mergeClients(document, clientIndexes, this.allStores,
+        await this.mergeClients(document, clientIndexes, this.allStores,
             // last part = remaining 50% of work
-            (completion: number) => { logProgress(0.5 + 0.5 * completion); });
+            (completion: number) => { onProgress(0.5 + 0.5 * completion); });
+        log("debug", "remote: merge", () => ({
+            ...logIDs(document), from: "peers", listed: myPeers.length, newer: peers.length, duration: since(start),
+        }));
+        return document;
     }
 
     /**
@@ -464,7 +475,6 @@ export class RemoteSync {
         stores: RemoteStore[] = [this.store],
         onProgress: ProgressFunction = defaultProgress
     ): Promise<Document> {
-        this.logger.debug(`mergeClients - merging into document ${document.getID()}...`);
         const clientStates = document.getClientStates();
 
         let completedClients = 0;
@@ -495,20 +505,17 @@ export class RemoteSync {
                     parts: files
                 };
             } catch (e) {
-                return this.errorAsNull(e); // for any error, skip this client
+                return logSkipped(document, { client: clientIndex.clientID }, e); // for any error, skip this client
             }
         }));
 
         // merge all the parts into the document, sequentially by client, and then by part
         for (const change of changes) {
             if (!change) continue;
-            this.logger.debug(
-                `mergeClients - merging from client ${change.clientIndex.clientID} into document ${document.getID()}`);
             for (const part of change.parts) {
                 document.applyChanges(part);
             }
         }
-        this.logger.debug(`mergeClients - done merging into document ${document.getID()}`);
 
         return document;
     }
@@ -665,7 +672,6 @@ export class RemoteSync {
                 return masterIndex;
             } catch (e) {
                 if (!(e instanceof ConflictError) || attempt >= MASTER_INDEX_ATTEMPTS) throw e;
-                this.logger.debug(`writeMasterIndex - master index changed by another write, attempt ${attempt + 1}`);
                 await new Promise((resolve) => setTimeout(resolve, Math.random() * RETRY_DELAY * 2 ** (attempt - 1)));
             }
         }
@@ -675,11 +681,6 @@ export class RemoteSync {
     private async throwIfRetired(document: Document): Promise<void> {
         const masterIndex = await this.getMasterIndex(document.getID());
         if (masterIndex?.clients[document.getClientID()]?.retired) throw new RetiredError(document.getClientID());
-    }
-
-    private errorAsNull(e: unknown): null {
-        this.logger.error(e);
-        return null;
     }
 
 }
@@ -699,6 +700,12 @@ interface SaveRemoteOptions {
      * It is called with a parameter from 0 to 1.
      */
     onProgress?: ProgressFunction;
+}
+
+/** Log that a client or peer is skipped, because it couldn't be read */
+function logSkipped(document: Document, who: LogDetails, error: unknown): null {
+    log("warn", "remote: skipped", () => ({ ...logIDs(document), ...who, error }));
+    return null;
 }
 
 function defaultProgress() { /* do nothing */ }
