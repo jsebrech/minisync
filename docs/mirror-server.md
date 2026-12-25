@@ -115,7 +115,8 @@ interface Transport {
    - rejects with a `PatchError` (via `fromJSON`) when the authority refused it;
    - rejects with any other error when the outcome is unknown (the connection dropped, a timeout). The mirror then calls `connect()` and decides from the snapshot whether to send it again;
    - doesn't retry on its own. If yours does, the server must dedupe by `source` + `batchId`.
-4. **`close()`** ends `messages` for good.
+4. **After `connect()`, don't deliver an older snapshot that was still on its way.** If the next snapshot doesn't have an edit that was already acknowledged, the mirror takes it as lost, and sends it again: with an old snapshot, it would be applied twice. On one WebSocket this can't go wrong, as the answers and snapshots arrive in order.
+5. **`close()`** ends `messages` for good.
 
 **Why no message may be lost silently.** After a restart that lost unsaved edits, the authority counts its versions up again through numbers that mirrors have already seen, now with other content. The first message after the restart doesn't match what a mirror has, so the mirror notices and takes a snapshot. A mirror that missed that message could later see a version it recognises and carry on from the wrong state.
 
@@ -162,7 +163,7 @@ interface Transport {
 | `change` | `prevVersion` ≠ its version | The chain broke: ignore changes, `connect()`, `refresh` (`"transport"`) |
 | `change` | Carries its own pending `batchId` | Apply it, the batch leaves pending, nothing visible changes |
 | `change` | Anything else (another page, `"local"`, `"remote"`) | Apply it, re-apply pending edits on top. A pending batch that no longer applies drops all pending (`"conflict"`) |
-| `snapshot` | Its version and data are what the mirror has | Nothing changed. A batch whose send failed is sent again |
+| `snapshot` | Its version and data are what the mirror has | Nothing changed. A batch whose send failed is sent again. If one was acknowledged but its change didn't come, the mirror calls `connect()` once more: if that snapshot doesn't have it either, a restart lost it, and it is sent again |
 | `snapshot` | Its version is the in-flight batch's `baseVersion` | Take it, keep the pending batches, send again |
 | `snapshot` | Anything else | Take it, drop the in-flight batch (it may or may not be in it), keep later edits that still apply |
 
@@ -587,6 +588,7 @@ In a service worker, `event.waitUntil` on the message that brought the edit cove
 
 **A restart, step by step.** The authority restores the last save. That gives the version of the save, and every mirror reconnects (a WebSocket drops and reopens; a service worker posts `reconnect`):
 - **Nothing was lost** (it had saved everything): a mirror gets a snapshot with the version and data it already has. Nothing happens, and a batch whose send failed is sent again and applied once.
+- **Only the in-flight batch was lost**, after it was acknowledged but before its change message came: the snapshot is again what the mirror has. The mirror asks for one more, to be sure, and sends the batch again.
 - **Edits were lost**: the snapshot is older than what mirrors saw. They take it (`refresh`), and drop the in-flight batch, since it was written on top of the lost state.
 
 The service worker case, saved at v48, stopped after applying b6 (v49):

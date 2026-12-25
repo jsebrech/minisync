@@ -217,7 +217,9 @@ export interface PatchBatch {
  * 2. A snapshot may come at any time, also without connect().
  * 3. send() resolves when the authority accepted the batch, rejects with a PatchError when it refused it,
  *    and with any other error when the outcome is unknown. It doesn't retry.
- * 4. close() ends `messages` for good.
+ * 4. After connect(), don't deliver an older snapshot that was still on its way: if the next snapshot doesn't have an
+ *    edit that was already acknowledged, the mirror takes it as lost, and sends it again.
+ * 5. close() ends `messages` for good.
  */
 export interface Transport {
     /** every message the authority sends (from doc.stream()), over all reconnects */

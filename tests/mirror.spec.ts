@@ -791,6 +791,49 @@ describe("Mirror", () => {
             assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
         });
 
+        it("that lost an acknowledged edit before its change message came: resent, and applied once", async () => {
+            const { network, authority, tabs: [tab] } = await setup();
+            network.delay = ({ kind }) => (kind === "message") ? 5 : undefined;
+            tab.mirror.applyPatch([add("C")]);
+            await network.settle({ steps: 3 });
+            assert.deepEqual(texts(authority.doc), ["A", "B", "C"]);
+            // acknowledged, and then the change message is lost, and the edit with it
+            tab.transport.drop();
+            authority.restart();
+            tab.mirror.applyPatch([add("D")]);
+            await network.settle();
+            assert.deepEqual(texts(authority.doc), ["A", "B", "C", "D"]);
+            assert.deepEqual(tab.mirror.getData(), ofDoc(authority));
+            assert.equal(tab.mirror.state.pending, 0);
+            assert.deepEqual(tab.refreshes, []);
+        });
+
+        for (const first of ["ack", "snapshot"]) {
+            it(`asks again before it resends an acknowledged edit (${first} first)`, async () => {
+                const fake = fakeTransport();
+                const mirror = createMirror({ transport: fake.transport, source: "me" });
+                fake.push(snapshotOf("v1"));
+                await mirror.ready;
+                mirror.applyPatch([add("C")]);
+                if (first === "ack") fake.ack();
+                await tick();
+                fake.push(snapshotOf("v1"));
+                await tick();
+                if (first === "snapshot") {
+                    assert.equal(fake.connects, 1);
+                    fake.ack();
+                    await tick();
+                }
+                // it can be from before the edit, so the edit may still come
+                assert.deepEqual([fake.connects, fake.sends.length], [2, 1]);
+                // this one was asked for after the edit was acknowledged: the edit is gone
+                fake.push(snapshotOf("v1"));
+                await tick();
+                assert.deepEqual([fake.connects, fake.sends.length], [2, 2]);
+                assert.equal(fake.sends[1].batchId, fake.sends[0].batchId);
+            });
+        }
+
         it("takes the snapshot after a lossy restart that reused its version for other data", async () => {
             const { network, authority, tabs: [tab] } = await setup();
             tab.mirror.applyPatch([add("C")]);

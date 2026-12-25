@@ -50,7 +50,8 @@ export type RefreshReason =
     | "manual";
 
 /** Why the mirror asked for a snapshot, in the log: more precise than the RefreshReason it leads to */
-type ConnectReason = "first" | "manual" | "broken chain" | "change failed" | "stream failed" | "send failed";
+type ConnectReason = "first" | "manual" | "broken chain" | "change failed" | "stream failed" | "send failed" |
+    "edit missing";
 
 /** The detail of the mirror's "refresh" event */
 export interface RefreshDetail {
@@ -83,6 +84,11 @@ interface Batch {
     status: "queued" | "sent" | "acked" | "failed";
     /** the confirmed version when it was last sent */
     baseVersion?: Version;
+    /**
+     * set by a snapshot without it, since it was last sent. missing: that can be from before the batch was applied.
+     * asked: it was acked, and a snapshot from after that is on its way, which decides
+     */
+    doubt?: "missing" | "asked";
 }
 
 /** Create a mirror of the document an authority holds, which connects through the transport at once */
@@ -351,8 +357,14 @@ export class Mirror extends EventTarget implements PatchTarget {
         // the same version with other data: the authority restarted, lost the changes up to this version, and counted
         // up through it again. Then it moved on, like any other snapshot of another version
         if (this.publisher && (version === this.confirmedVersion) && deepEqual(message.data, this.confirmed)) {
-            // nothing changed. A send that failed can't have applied: the authority didn't move
-            if (inFlight?.status === "failed") this.send(inFlight);
+            // nothing changed. A send that failed can't have applied: the authority didn't move. One that was acked is
+            // resent only if this snapshot is from after that: then the authority restarted, and lost it
+            if ((inFlight?.status === "failed") || (inFlight?.doubt === "asked")) {
+                this.send(inFlight);
+            } else if (inFlight) {
+                inFlight.doubt = "missing";
+                this.askIfLost(inFlight);
+            }
             return;
         }
         this.confirmed = deepFreeze(message.data);
@@ -402,6 +414,7 @@ export class Mirror extends EventTarget implements PatchTarget {
     private send(batch: Batch): void {
         batch.baseVersion = this.confirmedVersion!;
         batch.status = "sent";
+        batch.doubt = undefined;
         this.inFlight = batch;
         // a send that throws is a send that failed
         const request = { ops: batch.ops, batchId: batch.batchId, source: this.source };
@@ -415,7 +428,18 @@ export class Mirror extends EventTarget implements PatchTarget {
     private onSendAck(batch: Batch): void {
         if ((batch !== this.inFlight) || this.closed) return;
         batch.status = "acked";
+        this.askIfLost(batch);
         this.sendNext();
+    }
+
+    /**
+     * An acked batch that a snapshot didn't have: its change message is still to come, or the authority lost it in a
+     * restart, and then nothing comes. A new snapshot tells, as it is from after the ack (rule 4 of Transport)
+     */
+    private askIfLost(batch: Batch): void {
+        if ((batch.status !== "acked") || (batch.doubt !== "missing") || !this.pending.includes(batch)) return;
+        batch.doubt = "asked";
+        this.requestSnapshot("transport", "edit missing");
     }
 
     private onSendFailed(batch: Batch, error: unknown): void {
