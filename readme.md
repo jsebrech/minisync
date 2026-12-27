@@ -70,7 +70,7 @@ sync(alice, bob);         // forwards Charlie's changes to Bob
 
 - Any peer can sync with any other, in any order, as long as each started from a changes object of another (`create(otherDoc.getChanges())`).
 - A delta has only what the other side hasn't confirmed. Peers pass on what they know of each other, so once the confirmations have travelled, Charlie sends Alice only what is new to her, also when they never synced before.
-- Conflicts cannot occur by design. Concurrent changes of the same key resolve by "latest change wins" (see [Limitations](#limitations)).
+- Conflicts cannot occur by design. Concurrent changes of the same key resolve by "latest change wins".
 - Save a document with `getChanges()` and resume with `minisync.restore(changes)`. Client ids are generated: `getClientID()` gives this client's.
 
 The Document
