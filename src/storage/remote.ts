@@ -5,8 +5,8 @@ import {
 } from "../types.ts";
 import { ConflictError, RetiredError } from "./errors.ts";
 import type {
-    ClientIndex, ClientInfo, FileData, FileHandle, ListClientsOptions, MasterIndex, PeerInfo, ProgressFunction,
-    RemoteClientIndex, RemoteStore
+    ClientIndex, ClientIndexPart, ClientInfo, FileData, FileHandle, ListClientsOptions, MasterIndex, PeerInfo,
+    ProgressFunction, RemoteClientIndex, RemoteStore
 } from "./types.ts";
 
 // 1 MB
@@ -158,7 +158,7 @@ export class RemoteSync {
             const files = clientIndex && await Promise.all(clientIndex.parts.map(async (part) => {
                 const file = await this.store.getFile({
                     path: pathFor(documentID, clientIndex.clientID),
-                    fileName: "part-" + String(part.id).padStart(8, "0") + ".json"
+                    fileName: partFileName(part)
                 });
                 return file?.contents;
             }));
@@ -465,14 +465,15 @@ export class RemoteSync {
      * Merge a series of remote clients into a document
      * @param document The document to merge the client data into
      * @param clientIndexes The data for the clients to merge
-     * @param stores The stores to try to fetch client data through
+     * @param stores The stores to download the parts through, by their urls (for clients of peers).
+     * Without it, the parts are read by path from the user's own store.
      * @param onProgress A function called to indicate progress of this operation (optional).
      * @return The document with the merged changes
      */
     public async mergeClients(
         document: Document,
         clientIndexes: ClientIndex[],
-        stores: RemoteStore[] = [this.store],
+        stores?: RemoteStore[],
         onProgress: ProgressFunction = defaultProgress
     ): Promise<Document> {
         const clientStates = document.getClientStates();
@@ -487,14 +488,12 @@ export class RemoteSync {
                     clientIndex.parts.filter(
                         (part) => (!previous || !previous.lastReceived || previous.lastReceived < part.toVersion!)
                     );
-                // applying the parts after a gap would set lastReceived past changes that were never merged
-                if (parts.some((part) => !part.url)) {
-                    throw new Error(`client ${clientIndex.clientID} has a part without a url, skipped`);
-                }
                 let completedParts = 0;
-                // fetch in parallel
+                // fetch in parallel (one that can't be read fails them all: applying the parts after a gap would set
+                // lastReceived past changes that were never merged)
                 const files = await Promise.all(parts.map(async (part) => {
-                    const res = JSON.parse(await this.getRemoteFile(part.url!, stores));
+                    const res = JSON.parse(await (stores
+                        ? this.downloadPart(part, stores) : this.readPart(document.getID(), clientIndex.clientID, part)));
                     onProgress((completedClients + (++completedParts / parts.length)) / total);
                     return res;
                 }));
@@ -526,6 +525,19 @@ export class RemoteSync {
             fileName: "client-index.json"
         });
         return parseJsonAs<ClientIndex>(file, ObjectDataType.ClientIndex)!;
+    }
+
+    /** Read a part file of one of the user's own clients */
+    private async readPart(documentID: ObjectID, clientID: ClientID, part: ClientIndexPart): Promise<string> {
+        const file = await this.store.getFile({ path: pathFor(documentID, clientID), fileName: partFileName(part) });
+        if (!file) throw new Error(`part ${part.id} is missing`);
+        return file.contents;
+    }
+
+    /** Download a part file of a peer's client */
+    private async downloadPart(part: ClientIndexPart, stores: RemoteStore[]): Promise<string> {
+        if (!part.url) throw new Error(`part ${part.id} has no url`);
+        return this.getRemoteFile(part.url, stores);
     }
 
     public async getRemoteFile(url: string, stores: RemoteStore[]): Promise<string> {
@@ -573,7 +585,7 @@ export class RemoteSync {
         writeToPart.size = dataStr.length;
         const remotePartFile = await this.store.putFile({
             path: pathFor(document.getID(), document.getClientID()),
-            fileName: "part-" + String(writeToPart.id).padStart(8, "0") + ".json",
+            fileName: partFileName(writeToPart),
             contents: dataStr
         });
         writeToPart.url = remotePartFile.url;
@@ -728,6 +740,11 @@ function parseJsonAs<T>(file: FileData|string|null, dataType: ObjectDataType): T
         }
     }
     return result as T;
+}
+
+/** The name of a part's file, in its client's folder */
+function partFileName(part: ClientIndexPart): string {
+    return "part-" + String(part.id).padStart(8, "0") + ".json";
 }
 
 function pathFor(documentID: ObjectID, clientID?: ClientID): string[] {

@@ -114,7 +114,7 @@ Types of files:
 - `parts`: array of the part files, in order
   - `id`: number = sequence number of the part
   - `fromVersion`, `toVersion`: string = the range of versions in the part
-  - `url`: string = url of the part file
+  - `url`: string = url of the part file, for peers (the user's own clients read it by path)
   - `size`: number = size of the part file
 
 `part-ZZZ.json` file:
@@ -147,7 +147,7 @@ Types of files:
 
 To download remote changes (from our clients)
 1. Download our master index file to get updated list of our clients
-2. For every client from master index file, download changes
+2. For every client from master index file, download changes: its client index and its part files, read by path from our own store. A client with a missing file is skipped until the next sync, as applying the parts after a gap would lose changes.
     - Check client index file and compare with local ClientState.lastReceived
     - If newer, download all parts with versions we need
     - Merge the parts in order

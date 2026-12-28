@@ -922,28 +922,88 @@ describe("storage - remote sync", () => {
 
     });
 
-    it("skips a client with a part without a url when merging, instead of applying the parts after the gap", async () => {
+    it("syncs a user's devices through a store whose urls can't be downloaded", async () => {
         store = new MemoryStore();
+        mock.method(store, "canDownloadUrl", async () => false);
+        mock.method(store, "downloadUrl", async () => { throw new Error("no access"); });
         sync = new RemoteSync(store);
-        const writer = minisync.create({ rows: ["A"] });
-        await sync.saveRemote(writer);
-        const reader = await sync.createFromRemote(writer.getID());
-        for (const row of ["B", "C"]) {
-            writer.get("/rows").push(row);
-            await sync.saveRemote(writer, { partSizeLimit: 1 });
-        }
-        const handle = { path: ["documents", "document-" + writer.getID(), "client-" + writer.getClientID()], fileName: "client-index.json" };
-        const clientIndex = JSON.parse((await store.getFile(handle))!.contents);
-        const url = clientIndex.parts[1].url;
-        clientIndex.parts[1].url = null;
-        await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
-        await sync.mergeFromRemoteClients(reader);
-        assert.deepEqual(reader.get("/rows").getData(), ["A"]);
-        // once the part is there again, nothing is missing
-        clientIndex.parts[1].url = url;
-        await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
-        await sync.mergeFromRemoteClients(reader);
-        assert.deepEqual(reader.get("/rows").getData(), ["A", "B", "C"]);
+        const { deviceA, deviceB } = await twoDevices();
+        await sync.saveRemote(deviceA);
+        deviceA.get("/foo").push("B");
+        await sync.saveRemote(deviceA, { partSizeLimit: 1 });
+        await sync.mergeFromRemoteClients(deviceB);
+        assert.deepEqual(deviceB.get("/foo").getData(), ["A", "B"]);
+        deviceB.get("/foo").push("C");
+        await sync.saveRemote(deviceB);
+        await sync.mergeFromRemoteClients(deviceA);
+        assert.deepEqual(deviceA.get("/foo").getData(), ["A", "B", "C"]);
+    });
+
+    describe("merging a client with several parts", () => {
+
+        let writer: Document;
+        let reader: Document;
+
+        const folder = () => ["documents", "document-" + writer.getID(), "client-" + writer.getClientID()];
+        const rows = () => reader.get("/rows").getData();
+        /** removes the url of the writer's second part from its client index */
+        const removePartUrl = async () => {
+            const handle = { path: folder(), fileName: "client-index.json" };
+            const clientIndex = JSON.parse((await store.getFile(handle))!.contents);
+            const url = clientIndex.parts[1].url;
+            clientIndex.parts[1].url = null;
+            await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
+            return async () => {
+                clientIndex.parts[1].url = url;
+                await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
+            };
+        };
+
+        /** the reader has the writer's first part ("A"), and not the second ("B") and third ("C") */
+        beforeEach(async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+            writer = minisync.create({ rows: ["A"] });
+            await sync.saveRemote(writer);
+            reader = await sync.createFromRemote(writer.getID());
+            for (const row of ["B", "C"]) {
+                writer.get("/rows").push(row);
+                await sync.saveRemote(writer, { partSizeLimit: 1 });
+            }
+        });
+
+        it("skips a client with a missing part file, instead of applying the parts after the gap", async () => {
+            const part = (await store.getFile({ path: folder(), fileName: "part-00000001.json" }))!;
+            await store.deleteFile(part);
+            await sync.mergeFromRemoteClients(reader);
+            assert.deepEqual(rows(), ["A"]);
+            // once the part is there again, nothing is missing
+            await store.putFile(part);
+            await sync.mergeFromRemoteClients(reader);
+            assert.deepEqual(rows(), ["A", "B", "C"]);
+        });
+
+        it("doesn't need the url of a part of the user's own client", async () => {
+            await removePartUrl();
+            await sync.mergeFromRemoteClients(reader);
+            assert.deepEqual(rows(), ["A", "B", "C"]);
+        });
+
+        it("skips a peer's client with a part without a url, instead of applying the parts after the gap", async () => {
+            const { url } = await store.putFile((await store.getFile({
+                path: ["documents", "document-" + writer.getID()], fileName: "master-index.json"
+            }))!);
+            const readerSync = new RemoteSync(new MemoryStore(), [store]);
+            reader.addPeer({ url, label: "Writer", latestUpdate: null });
+            await readerSync.saveRemote(reader);
+            const restorePartUrl = await removePartUrl();
+            await readerSync.mergeFromRemotePeers(reader);
+            assert.deepEqual(rows(), ["A"]);
+            await restorePartUrl();
+            await readerSync.mergeFromRemotePeers(reader);
+            assert.deepEqual(rows(), ["A", "B", "C"]);
+        });
+
     });
 
     it("skips a client with an unreadable client index when merging, and merges the others", async () => {
