@@ -34,4 +34,4 @@ Code and docs
 
 - `tsconfig` has `erasableSyntaxOnly`: no enums, namespaces or parameter properties. Imports use `.ts` extensions. Indentation is 4 spaces (2 for JSON and YAML).
 - `tests/` mirrors `src/`, with helpers in `tests/support/`, the fuzzer in `tests/fuzz/` and the bench in `tests/bench/`.
-- The readme documents the public API. `docs/design.md` has the storage design and how merging, streams and the mirror work inside, `docs/mirror-server.md` the guide for authorities and transports, and `docs/ui-recipes.md` the framework recipes. Update them when behaviour changes.
+- The readme documents the public API. `docs/design.md` has the storage design and how merging, streams and the mirror work inside, `docs/mirror-server.md` the guide for authorities and transports, `docs/cloud-stores.md` the guide for syncing through cloud drives, and `docs/ui-recipes.md` the framework recipes. Update them when behaviour changes.

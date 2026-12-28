@@ -71,6 +71,7 @@ sync(alice, bob);         // forwards Charlie's changes to Bob
 - Any peer can sync with any other, in any order, as long as each started from a changes object of another (`create(otherDoc.getChanges())`).
 - A delta has only what the other side hasn't confirmed. Peers pass on what they know of each other, so once the confirmations have travelled, Charlie sends Alice only what is new to her, also when they never synced before.
 - Conflicts cannot occur by design. Concurrent changes of the same key resolve by "latest change wins".
+- **Use objects in lists that several people edit.** When two clients change the same array at the same time, the objects that each added are all kept, but of plain values (strings, numbers) only those of the latest change are. So write `[{ text: "milk" }]` rather than `["milk"]`.
 - Save a document with `getChanges()` and resume with `minisync.restore(changes)`. Client ids are generated: `getClientID()` gives this client's.
 
 The Document
@@ -218,7 +219,14 @@ const restored = await local.restoreLocal(id);
 
 ### In a cloud drive
 
-`RemoteSync` keeps a document in a folder of a `RemoteStore`, a store that can share a folder by link: `DropboxStore`, given an instance of the [Dropbox SDK](https://github.com/dropbox/dropbox-sdk-js)'s `Dropbox` class. Every client saves its own changes there, and reads what the others saved, so a user's devices and other users sync without a server of their own (the folder layout is in [docs/design.md](docs/design.md)).
+`RemoteSync` keeps a document in a folder of a `RemoteStore`, a store that can share a folder by link. Every client saves its own changes there, and reads what the others saved, so a user's devices and other users sync without a server of their own (the folder layout is in [docs/design.md](docs/design.md)).
+
+[docs/cloud-stores.md](docs/cloud-stores.md) is the guide for apps: logging in to Dropbox, inviting people and accepting their replies, what to show for each error, using several accounts, and writing a store of your own.
+
+| Store | Needs | Conditional writes | Sharing | To read a link |
+|---|---|---|---|---|
+| `DropboxStore` | an instance of the [Dropbox SDK](https://github.com/dropbox/dropbox-sdk-js)'s `Dropbox` class | yes | by link, with a verified email address | a Dropbox account, connected to the app |
+| `MemoryStore` (for tests) | nothing | yes | by link | any `MemoryStore` in the same program |
 
 ```js
 const { RemoteSync, DropboxStore } = minisync.storage;
@@ -244,17 +252,17 @@ await remote.addPeer(doc, await bobsRemote.share(theirs));
 await remote.mergeFromRemotePeers(doc);
 ```
 
-- **Sharing.** A document is private until `share`, which also saves it (with the options of `saveRemote`) and returns the link. Whoever has the link, and an account at the provider, can read the document, everything that is saved later, the names of your devices, and the links of the peers you follow. `getSharedLink(doc.getID())` gives the link of a shared document, and `null` for a private one.
-- **Peers.** Links are read-only, so two users who edit together follow each other's links. `addPeer(doc, link)` follows someone who shared their link with you, on all your devices. It reads the link, so it needs to be online, and throws without changing anything if the link can't be read or isn't of a peer (see the errors below). When someone shares again with a new link, add that one: it replaces their old link. Peers are only for `RemoteSync`: an app that sends changes objects over a channel of its own doesn't add any.
+- **Sharing.** A document is private until `share`, which also saves it (with the options of `saveRemote`) and returns the link. Whoever has the link, and an account at the provider, can read the document, everything that is saved later, the names of your devices, and the links of the peers you follow, and so those peers' copies too. `getSharedLink(doc.getID())` gives the link of a shared document, and `null` for a private one.
+- **Peers.** Links are read-only, so two users who edit together follow each other's links. Edits are passed on: if you follow Bob and he follows Carol, you get her edits too. `addPeer(doc, link)` follows someone who shared their link with you, on all your devices. It reads the link, so it needs to be online, and throws without changing anything if the link can't be read or isn't of a peer (see the errors below). When someone shares again with a new link, add that one: it replaces their old link. Peers are only for `RemoteSync`: an app that sends changes objects over a channel of its own doesn't add any.
 - **Unsharing.** `unshare(doc)` turns off the link and stops following everyone. The others keep what they have, and keep syncing with each other. One person can't be removed, as the edits still reach them through the others: continue in a new document without them. Sharing again shows the edits made in between, and may give a new link. To edit together again after that, follow the others again with `addPeer`. On a store without conditional writes, only unshare, and only retire clients, when no other device is saving.
 - **Peers that can't be read.** A merge skips them. `mergeFromRemotePeers(doc, { onPeerError: (link, error) => ... })` tells you which and why.
 - **Names.** Name the device with `clientName` and the user with `label`: `saveRemote(doc, { clientName, label })`. A save without them keeps the saved ones. Show them with `await remote.listClients(doc)` (this user's devices: `{ clientID, label, ours, updated }`) and `await remote.listPeers(doc)` (the other users: `{ url, label }`, up to date after `mergeFromRemotePeers`, rather than `doc.getPeers()`, whose labels can lag). Peers can read these names.
 - **Saving after merging.** Call `saveRemote` after a merge too, so the others see what was merged.
 - **Saving without changes.** `saveRemote` then uploads no data and gives `null`.
 - **One writer per client id.** A document restored as an existing client (`createFromRemote(id, clientID)`) must not save on two devices at once: they overwrite each other's files. When `saveRemote` notices, it rejects with a `minisync.storage.ConflictError`; restart one of them with `createFromRemote(id)`, as a new client.
-- **Several accounts.** `new RemoteSync(store, readers)` saves to `store`, and reads other users' links through the first of the `readers` that can (by default only `store`): `[store, ...otherStores]` also reads the links of the user's other connections.
-- **Other stores.** A store of your own implements `Store` (`putFile`, `getFile`, `deleteFile`, `listFiles`), or for `RemoteSync` the `RemoteStore` interface, which adds sharing a folder by link and reading such links (`src/storage/types.ts`). Deleting a missing file succeeds, and listing a missing folder gives `[]`; `listFiles` lists only the files directly in the folder. `MemoryStore` is one in memory, for tests: every `MemoryStore` in the same program can read its links.
-- **Conditional writes in other stores.** A remote store should support `revision` and `ifRevision` (`PutFileOptions`), so that devices saving at the same time don't overwrite each other's entries in the store. It may miss a conflict in rare cases, but never report one that didn't happen. A store whose backend can't do this ignores them, and works without that protection.
+- **Several accounts.** `new RemoteSync(store, readers)` saves to `store`, and reads other users' links through the first of the `readers` that can (by default only `store`): `[store, ...otherStores]` also reads the links of the user's other connections ([recipe](docs/cloud-stores.md#several-accounts)).
+- **Conditional writes.** With these, devices that save at the same time don't overwrite each other's entries in the store. A store without them works, but without that protection.
+- **Other stores.** A store of your own implements `Store` (for `LocalSync`), or `RemoteStore`, which adds sharing by link (for `RemoteSync`): see [the guide](docs/cloud-stores.md#writing-a-store-of-your-own).
 
 ### Errors in a cloud drive
 
