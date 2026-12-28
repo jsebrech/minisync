@@ -1,4 +1,5 @@
 import * as base64 from "./helpers/base64.ts";
+import { checkFormatVersion } from "./helpers/format-version.ts";
 import { log, type LogDetails, logIDs, logs, since } from "./helpers/logging.ts";
 import { type Container, copyData, isContainer, keyOf } from "./json/helpers.ts";
 import { applyOps, PatchError, type PatchOp } from "./json/patch.ts";
@@ -6,7 +7,7 @@ import { formatPointer, parsePointer } from "./json/pointer.ts";
 import { nodeID, TreeIndex } from "./json/tree.ts";
 import { Publisher, type SelectOptions, Selection, type SelectionSource, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
-import {type AnyValue, type AnyWithState, CHANGES_FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
+import {type AnyValue, type AnyWithState, FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
         type DocumentState, type KeyState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
         type Version} from "./types.ts";
 import { dateToString } from "./helpers/time-utils.ts";
@@ -573,7 +574,7 @@ export class Document extends Syncable implements PatchTarget {
         return {
             _minisync: {
                 dataType: ObjectDataType.Changes,
-                version: CHANGES_FORMAT_VERSION
+                version: FORMAT_VERSION
             },
             documentID: this.getID(),
             sentBy: this.getClientID(),
@@ -751,14 +752,6 @@ function publishedNode(data: AnyWithState, child: (data: AnyWithState) => Contai
     const node: Record<string, unknown> = { _s: Object.freeze({ id: data._s.id }) };
     for (const key of Object.keys(data)) if (key !== "_s") node[key] = value(data[key]);
     return Object.freeze(node);
-}
-
-/** Throws if a changes object is in a different format version than this version of minisync supports */
-function checkFormatVersion(changes: ChangesObject): void {
-    const version = changes._minisync.version;
-    if (version !== CHANGES_FORMAT_VERSION) {
-        throw new Error(`unsupported minisync format version ${version} (supported: ${CHANGES_FORMAT_VERSION})`);
-    }
 }
 
 function isChangesObject(obj: unknown): obj is ChangesObject {

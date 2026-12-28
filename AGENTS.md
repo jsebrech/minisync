@@ -32,7 +32,7 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
   - `remote: ClientState[]`, with per remote client `lastReceived` (their version I have) and `lastAcknowledged` (my version they confirmed).
   - Peers.
 - `getChanges(fromVersion?)` and `applyChanges(changes)` are the whole sync protocol. The changes object format is
-  versioned (`CHANGES_FORMAT_VERSION`), and other versions are rejected.
+  versioned (`FORMAT_VERSION`, shared with the index files of a store), and other versions are rejected.
 - `Syncable` and `SyncableArray` (`src/syncable.ts`) wrap the plain data. Every object and array carries its state inline as `_s` (`State` in `src/types.ts`).
 
 **Logging.** Everything is logged through `log()` (`src/helpers/logging.ts`), which makes the details only when they

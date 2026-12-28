@@ -16,7 +16,7 @@ Version
 -------
 
 - 0.5.0 - ESM-only single-file build, async/await storage API
-- 0.6.0 (in progress) - changes format v2 (not compatible with earlier versions, migration is not supported), complete API and functionality redesign
+- 0.6.0 (in progress) - storage and changes format v2 (not compatible with earlier versions, migration is not supported), complete API and functionality redesign
 
 Usage
 -----
@@ -245,6 +245,22 @@ await bobsRemote.mergeFromRemotePeers(theirs);
 - **One writer per client id.** A document restored as an existing client (`createFromRemote(id, clientID)`) must not save on two devices at once: they overwrite each other's files. When `saveRemote` notices, it rejects with a `minisync.storage.ConflictError`; restart one of them with `createFromRemote(id)`, as a new client.
 - **Other stores.** `new RemoteSync(store, allStores)` downloads other users' links through `allStores` (by default only `store`). A store of your own implements `Store` (`putFile`, `getFile`, `deleteFile`, `listFiles`), or for `RemoteSync` the `RemoteStore` interface, which adds published links (`src/storage/types.ts`). Deleting a missing file succeeds, and listing a missing folder gives `[]`; `listFiles` lists only the files directly in the folder. `MemoryStore` is one in memory, for tests: its links refer to the file in the store.
 - **Conditional writes in other stores.** A remote store should support `revision` and `ifRevision` (`PutFileOptions`), so that devices saving at the same time don't overwrite each other's entries in the store. A store whose backend can't do this ignores them, and works without that protection.
+
+### Incompatible versions
+
+What minisync saves has a format version. Reading a document or file in another version, older or newer, throws a `minisync.IncompatibleVersionError`, with the version it `found` and the one that is `supported`. When a device still has an older version of your app than the others, tell the user to update it:
+
+```js
+try {
+    await remote.mergeFromRemoteClients(doc);
+    await remote.saveRemote(doc);
+} catch (e) {
+    if (!(e instanceof minisync.IncompatibleVersionError)) throw e;
+    showMessage(e.found > e.supported ? "Update this app to sync." : "This was saved by an older version that is no longer supported.");
+}
+```
+
+The edits stay in the document: keep saving it on the device, and it syncs again after the update. When `restoreLocal` throws this error, don't save something else under that document's id, as that would overwrite it. A merge only skips another device or user whose own files can't be read, and logs a warning.
 
 ### Storage compaction
 

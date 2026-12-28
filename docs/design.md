@@ -78,7 +78,7 @@ Nothing is pruned, so a full snapshot is safe to merge into any copy, tombstones
 
 Minisync encodes the changes to send between parties as a JSON structure.
 
-See `ChangesObject` in `types.ts` to see the format of this structure. Changes objects carry a format version (`_minisync.version`, currently 2), changes objects in another format version are rejected.
+See `ChangesObject` in `types.ts` to see the format of this structure. It has a format version (see "Format version" below).
 
 For objects, the state records per key the time and version it was last set or removed (`k`, with `true` as third value for a removal), so a changes object only contains the keys that changed since the version it reports changes from, and conflicting changes of a key are resolved by the time of the change.
 
@@ -96,6 +96,13 @@ Persistence strategy
 All clients sync to their own folder and subscribe to each other's folders. A client is linked to one or more storage accounts, and uploads to its own folder in that account. Syncing is segmented to minimize upload size. Index files allow detecting changes with minimal bandwidth use.
 
 The master index of a document points to the client index of each client, which points to the other files.
+
+### Format version
+
+Changes objects and index files say what they are in `_minisync`: a `dataType` and a `version`. There is one format version for all of them (`FORMAT_VERSION`, currently 2). It is checked whenever one is read, and any other version, older or newer, throws an `IncompatibleVersionError`:
+
+- Nothing is written over an index file in another version, as every index is read before it is written. A save reads the master index last, so when only that one can't be read, the client's own part and index are already written. That does no harm, and the first save that can read the master index completes it.
+- A merge skips (and logs) a client or peer with a file in another version, without applying any of its parts, and merges the others. Only the user's own master index stops it, as nothing can be found without that.
 
 ### Files
 

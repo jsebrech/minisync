@@ -20,13 +20,15 @@ describe("storage - remote sync", () => {
                 "document-ABC": {
                     "master-index.json": JSON.stringify({
                         _minisync: {
-                            dataType: "MASTER-INDEX"
+                            dataType: "MASTER-INDEX",
+                            version: 2
                         }
                     }),
                     "client-FOO": {
                         "client-index.json": JSON.stringify({
                             _minisync: {
-                                dataType: "CLIENT-INDEX"
+                                dataType: "CLIENT-INDEX",
+                                version: 2
                             }
                         })
                     }
@@ -1025,6 +1027,149 @@ describe("storage - remote sync", () => {
         await store.putFile({ ...handle, contents });
         await sync.mergeFromRemoteClients(reader);
         assert.deepEqual(reader.getData(), { a: 2, b: 1 });
+    });
+
+    describe("files in another format version", () => {
+
+        const folder = (document: Document, client?: Document) =>
+            ["documents", "document-" + document.getID(), ...(client ? ["client-" + client.getClientID()] : [])];
+        const read = async (path: string[], fileName: string) =>
+            (await store.getFile({ path, fileName }))!.contents;
+        /** give a stored file another format version (undefined for none) */
+        const setVersion = async (path: string[], fileName: string, version: number|undefined) => {
+            const json = JSON.parse(await read(path, fileName));
+            json._minisync.version = version;
+            await store.putFile({ path, fileName, contents: JSON.stringify(json) });
+        };
+        const incompatible = (found: number|undefined) => (error: unknown) => {
+            assert.ok(error instanceof minisync.IncompatibleVersionError, String(error));
+            assert.equal(error.name, "IncompatibleVersionError");
+            assert.equal(error.found, found);
+            assert.equal(error.supported, 2);
+            return true;
+        };
+
+        let document: Document;
+
+        beforeEach(async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+            document = minisync.create({ base: true });
+            await sync.saveRemote(document);
+        });
+
+        it("writes the same version in every file", async () => {
+            for (const [path, fileName] of [
+                [folder(document), "master-index.json"],
+                [folder(document, document), "client-index.json"],
+                [folder(document, document), "part-00000000.json"],
+            ] as const) {
+                assert.equal(JSON.parse(await read(path, fileName))._minisync.version, 2, fileName);
+            }
+        });
+
+        for (const version of [1, 3, undefined]) {
+            it(`refuses to restore from a file in version ${version}`, async () => {
+                for (const [path, fileName] of [
+                    [folder(document), "master-index.json"],
+                    [folder(document, document), "client-index.json"],
+                    [folder(document, document), "part-00000000.json"],
+                ] as const) {
+                    const url = (await sync.getMasterIndex(document.getID())).url!;
+                    await setVersion(path, fileName, version);
+                    await assert.rejects(sync.createFromRemote(document.getID()), incompatible(version), fileName);
+                    await assert.rejects(sync.createFromUrl(url), incompatible(version), fileName);
+                    await setVersion(path, fileName, 2);
+                }
+                await sync.createFromRemote(document.getID());
+            });
+        }
+
+        it("still says so when a file is of another type", async () => {
+            const path = folder(document);
+            await store.putFile({
+                path, fileName: "master-index.json", contents: await read(folder(document, document), "client-index.json")
+            });
+            await assert.rejects(sync.getMasterIndex(document.getID()), /not a master index file/);
+        });
+
+        it("a save writes nothing over a newer client index", async () => {
+            await setVersion(folder(document, document), "client-index.json", 3);
+            const before = structuredClone(store.files);
+            document.set("/edit", 1);
+            // a new document object, as after a restart (this one would see another writer)
+            const restarted = minisync.restore(document.getChanges());
+            await assert.rejects(sync.saveRemote(restarted), incompatible(3));
+            assert.deepEqual(store.files, before);
+        });
+
+        it("a save leaves a newer master index as it is, and is completed once that can be read", async () => {
+            await setVersion(folder(document), "master-index.json", 3);
+            const before = await read(folder(document), "master-index.json");
+            document.set("/edit", 1);
+            await assert.rejects(sync.saveRemote(document), incompatible(3));
+            await assert.rejects(sync.saveRemote(document), incompatible(3));
+            assert.equal(await read(folder(document), "master-index.json"), before);
+            assert.equal(document.get("/edit"), 1);
+
+            await setVersion(folder(document), "master-index.json", 2);
+            await sync.saveRemote(document);
+            const masterIndex = await sync.getMasterIndex(document.getID());
+            assert.equal(masterIndex.latestUpdate!.version, document.getDocVersion());
+            assert.deepEqual((await sync.createFromRemote(document.getID())).getData(), { base: true, edit: 1 });
+        });
+
+        for (const position of [0, 1, 2]) {
+            it(`a merge skips only the client with an unreadable part (client ${position + 1} of 3)`, async () => {
+                const others: Document[] = [];
+                for (let i = 0; i < 3; i++) others.push(await sync.createFromRemote(document.getID()));
+                for (const [i, other] of others.entries()) {
+                    // two parts, of which only the second one will be in another version
+                    other.set("/first" + i, true);
+                    await sync.saveRemote(other);
+                    other.set("/second" + i, true);
+                    await sync.saveRemote(other, { partSizeLimit: 1 });
+                }
+                await setVersion(folder(document, others[position]), "part-00000001.json", 3);
+                await sync.mergeFromRemoteClients(document);
+                const expected: Record<string, boolean> = { base: true };
+                for (const i of [0, 1, 2]) if (i !== position) expected["first" + i] = expected["second" + i] = true;
+                assert.deepEqual(document.getData(), expected);
+
+                // nothing was marked as received, so it is merged once it can be read
+                await setVersion(folder(document, others[position]), "part-00000001.json", 2);
+                await sync.mergeFromRemoteClients(document);
+                assert.deepEqual(document.getData(),
+                    { ...expected, ["first" + position]: true, ["second" + position]: true });
+            });
+        }
+
+        it("a merge skips only the peer with unreadable files", async () => {
+            const url = (await sync.getMasterIndex(document.getID())).url!;
+            for (const fileName of ["master-index.json", "client-index.json", "part-00000000.json"]) {
+                const mine = await sync.createFromUrl(url);
+                const peers: { store: MemoryStore, document: Document }[] = [];
+                for (const name of ["bob", "carol"]) {
+                    const theirStore = new MemoryStore();
+                    const theirs = await new RemoteSync(theirStore, [theirStore, store]).createFromUrl(url);
+                    theirs.set("/" + name, true);
+                    const saved = await new RemoteSync(theirStore).saveRemote(theirs);
+                    mine.addPeer({ url: saved!.masterIndexUrl, label: name, latestUpdate: null });
+                    peers.push({ store: theirStore, document: theirs });
+                }
+                const myStore = new MemoryStore();
+                const mySync = new RemoteSync(myStore, [myStore, store]);
+                await mySync.saveRemote(mine);
+                const [bob] = peers;
+                const path = folder(bob.document, fileName === "master-index.json" ? undefined : bob.document);
+                const json = JSON.parse((await bob.store.getFile({ path, fileName }))!.contents);
+                json._minisync.version = 3;
+                await bob.store.putFile({ path, fileName, contents: JSON.stringify(json) });
+
+                await mySync.mergeFromRemotePeers(mine);
+                assert.deepEqual(mine.getData(), { base: true, carol: true }, fileName);
+            }
+        });
     });
 
     describe("retiring clients", () => {

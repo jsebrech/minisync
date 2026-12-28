@@ -180,8 +180,8 @@ export interface ChangesObject {
     peers?: Peer[];
 }
 
-/** version of the format of changes objects (other versions are rejected) */
-export const CHANGES_FORMAT_VERSION = 2;
+/** version of the format of everything minisync writes: changes objects and index files (other versions are rejected) */
+export const FORMAT_VERSION = 2;
 
 export const ObjectDataType = {
     // a changes object

@@ -1,7 +1,9 @@
 import { Document } from "../document.ts";
+import { checkFormatVersion } from "../helpers/format-version.ts";
 import { log, type LogDetails, logIDs, since } from "../helpers/logging.ts";
 import {
-    type ChangesObject, type ClientID, type LatestUpdate, ObjectDataType, type ObjectID, type Peer, type Version
+    type ChangesObject, type ClientID, FORMAT_VERSION, type LatestUpdate, ObjectDataType, type ObjectID, type Peer,
+    type Version
 } from "../types.ts";
 import { ConflictError, RetiredError } from "./errors.ts";
 import type {
@@ -494,6 +496,8 @@ export class RemoteSync {
                 const files = await Promise.all(parts.map(async (part) => {
                     const res = JSON.parse(await (stores
                         ? this.downloadPart(part, stores) : this.readPart(document.getID(), clientIndex.clientID, part)));
+                    // here, so that a part in another version skips this client, instead of stopping the merge
+                    checkFormatVersion(res);
                     onProgress((completedClients + (++completedParts / parts.length)) / total);
                     return res;
                 }));
@@ -739,6 +743,7 @@ function parseJsonAs<T>(file: FileData|string|null, dataType: ObjectDataType): T
                 throw errorFor(file, "unrecognized type: " + dataType);
         }
     }
+    checkFormatVersion(result);
     return result as T;
 }
 
@@ -808,7 +813,7 @@ function newClientIndex(clientID: ClientID, clientName?: string): ClientIndex {
     return {
         _minisync: {
             dataType: ObjectDataType.ClientIndex,
-            version: 1
+            version: FORMAT_VERSION
         },
         latest: '',
         updated: '',
@@ -822,7 +827,7 @@ function newMasterIndex(): MasterIndex {
     return {
         _minisync: {
             dataType: ObjectDataType.MasterIndex,
-            version: 1
+            version: FORMAT_VERSION
         },
         label: '',
         clients: {},

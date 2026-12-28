@@ -30,6 +30,9 @@ export { storage };
 export { getLogger, setLogger } from "./helpers/logging.ts";
 export type { ConsoleLogger, LogDetails, LogEntry, Logger, LogLevel } from "./helpers/logging.ts";
 
+// thrown when reading what an incompatible version of minisync wrote
+export { IncompatibleVersionError } from "./helpers/format-version.ts";
+
 // patches and streams: what an authority (a server, a service worker) and UI code need
 export { PatchError } from "./json/patch.ts";
 export type { PatchErrorReason, PatchOp } from "./json/patch.ts";
