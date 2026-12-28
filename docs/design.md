@@ -95,7 +95,32 @@ Persistence strategy
 
 All clients sync to their own folder and subscribe to each other's folders. A client is linked to one or more storage accounts, and uploads to its own folder in that account. Syncing is segmented to minimize upload size. Index files allow detecting changes with minimal bandwidth use.
 
-The master index of a document points to the client index of each client, which points to the other files.
+The master index of a document lists the user's clients, and the client index of each lists its part files. Each part has the changes since the end of the previous one, so together, in order, they give everything that client saved: its **chain**. No file has the url of another one: they are found by their path in the document's folder.
+
+### Links and paths
+
+Everything is read by a **path relative to the document's folder**. What differs is where that folder is:
+
+- **The user's own store**, for the user's own devices. They never need a link, so a private document syncs too.
+- **A link** to the folder, for peers. Only the store of its provider understands the link: "link + path" is one request there (`LinkReader.getLinkedFile`), and `RemoteSync` never builds a url from it.
+
+The files are the same in both places, so the same code reads the chain of an own client and of a peer's client (`readChain` in `remote.ts`). If one of its files is missing or can't be read, none of the chain is used, as applying the parts after a gap would lose changes: in a merge that client or peer is skipped until the next sync, and creating a document from it throws.
+
+A link can only be read through a store that is connected to the provider it came from. A user who saves to Dropbox and follows someone on another provider needs a store for that provider too. So `RemoteSync` takes a list of stores to read links with, the **readers** (by default only the user's own store).
+
+To read a link, it asks the readers in order, skipping those that don't recognise it as their provider's link, until one succeeds. If none does, it throws one error, the first of these that applies:
+
+1. **`AuthorizationRequiredError`**: a reader's login ended. Logging in again may be enough.
+2. **Any other error that isn't about the link**, such as a network error, as it is. Someone who is offline shouldn't be told that they have no access.
+3. **`AccessRequiredError`**: every reader that recognised the link was refused, or none recognised it. Its `attempts` lists the readers that tried, with their errors.
+
+### Sharing
+
+A document starts **private**. `share` saves it, has the store make a read-only link to the document's folder (which covers the files written later too), and keeps the link in the master index. A save knows nothing about sharing, and leaves the link as it is.
+
+`unshare` turns off the link first, and then clears the link and the peers in the master index, in one conditional write. So a failure halfway leaves a document that looks shared but is private, and not the other way around; calling it again finishes it. If another device shared the document again in between, its link and peers are left alone. The other devices stop following at their next sync, as the master index decides who is followed (see "Peers" below). That new link may then be turned off as well, and sharing again repairs it.
+
+On a store without conditional writes, or one that can miss a conflict, a save of another device at the same moment can bring back the old link in the master index and the cleared peers. The link itself stays off.
 
 ### Format version
 
@@ -121,7 +146,6 @@ Types of files:
 - `parts`: array of the part files, in order
   - `id`: number = sequence number of the part
   - `fromVersion`, `toVersion`: string = the range of versions in the part
-  - `url`: string = url of the part file, for peers (the user's own clients read it by path)
   - `size`: number = size of the part file
 
 `part-ZZZ.json` file:
@@ -132,19 +156,19 @@ Types of files:
 
 `master-index.json` file:
 - `label`: the user-visible string to label this peer to other peers (set by `saveRemote`'s `label`, kept by saves without it)
-- `url`: the url this file is published at
+- `documentID`: the id of the document
+- `url`: the link to the document's folder while it is shared, otherwise null
 - `clients[client id]`: information about this user's clients
-  - `url`: points to client index file
   - `lastReceived`: string = latest version
   - `label`: the client's label (its `clientName`; a rename in a save without changes is only written here)
   - `updated`: string = ISO time of its last save with changes
   - `retired`: only for a retired client (see "Retiring clients" below), never cleared
     - `at`: string = ISO time of the retirement
     - `by`: string = id of the client that retired it
-- `peers`: array of information about other peers
-  - `url`: points to master-index file
-  - `latestUpdate`: their latest update when last synced
-  - `label`: last label downloaded from their master-index.json (see "Names of peers" below)
+- `peers`: array of the peers that this user follows (see "Peers" below)
+  - `url`: the link to their document
+  - `latestUpdate`: their latest update when they were added (its client tells who a new link is from)
+  - `label`: last label downloaded from their master-index.json (see "Peers" below)
 - `latestUpdate`: the client of this user that was updated last
   - `clientID`: string = client id
   - `updated`: string = ISO time of the update
@@ -164,7 +188,7 @@ To upload changes, for every linked cloud storage account:
   1. Write the necessary parts files
   2. Write an updated client index file
   3. Fetch the master index file
-  4. Update master index with all necessary info (merging the peers), write it
+  4. Update master index with all necessary info (adding the document's new peers), write it
 
 > A save without changes (the document is at the version in its client index) skips steps 1 and 2, and only writes the
 > master index if the names it is given differ from the stored ones, or if the document has new peers. If the master index
@@ -208,29 +232,43 @@ For multiple storage accounts, see gotcha's below.
 ### Multiple users
 
 First download (from remote user):
-1. Alice shares url of master index to bob
+1. Alice shares the document, and gives the link to Bob
 2. Bob syncs changes for that source
-    - Download master index file
+    - Read the master index file behind the link
     - Bob checks latestUpdate, downloads that client's changes and merges them
 3. Bob performs sync with other remote users
 
 Publish to remote users:
-1. Extract the list of master index url's from the known peers
-2. For every unique master index url, download changes
+1. Take the links of the known peers from his own master index
+2. For every link, download changes
 3. Bob uploads the synchronized document to his linked storage account
-4. Bob shares his master index file url back to Alice (and other remote users)
+4. Bob shares his document too, and gives the link to Alice, who follows it with `addPeer`. Only then does she get his edits
 
 Next syncs:
 1. Bob redownloads the master index file of every peer
 2. Bob syncs changes from the latestUpdate client from each master index file (if it is newer than what he has)
 3. Bob publishes his changes to his linked storage account
 
-> Note: a peer only keeps track of master index url's for other peers, not of url's for specific client indexes
+> Note: a link is for a whole document, so it keeps working when another of the peer's clients saves last
 
-**Names of peers.** A peer's label is the `label` of their master index. `mergeFromRemotePeers` reads every peer's
-master index and writes changed labels into ours. Our master index has the latest peers and labels: saves and
-restores bring the document's peers up to date with it, and saves never write a document's older label back.
-In between, the labels in the document's peers can lag behind; `listPeers` reads the master index.
+**Peers.** Which peers a user follows is decided by the user's own master index, for all their devices. The document
+has a copy of that list, for the time that there is no master index yet, and for the peers that aren't in it yet:
+
+- `addPeer` writes a peer to the master index right away. If there is none yet, the peer is only in the document, marked
+  `unsaved`. `createFromUrl` marks the peer it adds in the same way, as it writes nothing.
+- A save adds the marked peers to the master index, and then replaces the document's list with the one in there, without
+  marks. So a peer that another device stopped following disappears from the document, and doesn't come back.
+- `mergeFromRemotePeers` reads the peers in the master index and the marked ones.
+- If the master index is gone (its folder was deleted), a save writes all of the document's peers to the new one.
+
+`addPeer` reads the master index behind the link first. Its `documentID` has to be this document's, and its `clients`
+can't be the user's own. A known peer is the same person if the client in their `latestUpdate` is one of the `clients`
+there, where retired clients stay listed. The new link then replaces the old one. Someone who moved to another store has
+only new clients there, so they aren't recognised, and are added next to their old link.
+
+A peer's label is the `label` of their master index. `mergeFromRemotePeers` reads every peer's master index and writes
+changed labels into ours. In the documents of the user's other devices the label lags until they save; `listPeers` reads
+the master index.
 
 ### Gotcha's
 

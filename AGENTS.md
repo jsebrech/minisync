@@ -30,7 +30,7 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
   - The document version, which counts up per client and is only meaningful to that client.
   - The client id.
   - `remote: ClientState[]`, with per remote client `lastReceived` (their version I have) and `lastAcknowledged` (my version they confirmed).
-  - Peers.
+  - Peers: a copy of the list in the master index, and those not written there yet (`unsaved`).
 - `getChanges(fromVersion?)` and `applyChanges(changes)` are the whole sync protocol. The changes object format is
   versioned (`FORMAT_VERSION`, shared with the index files of a store), and other versions are rejected.
 - `Syncable` and `SyncableArray` (`src/syncable.ts`) wrap the plain data. Every object and array carries its state inline as `_s` (`State` in `src/types.ts`).
@@ -42,11 +42,11 @@ must not change anything: read the state directly, as `getClientID()` and the li
 
 **Storage** (`src/storage/`):
 - `LocalSync` saves to and restores from a device-local `Store` (localStorage, IndexedDB, memory).
-- `RemoteSync` saves to `RemoteStore`s (Dropbox, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files.
+- `RemoteSync` saves to `RemoteStore`s (Dropbox, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files. Files are read by their path in the document's folder, in the user's own store or behind the link of a shared document. A store has to pass the contract suite (`tests/support/store-contract.ts`), on a fake of its provider (`tests/support/fake-dropbox.ts`) and on the real one.
 
 **Tests.** The top level of `tests/` holds only specs, laid out like `src/`; code that isn't a spec goes in a
 folder named for what it does: `support/` (`test-utils.ts` has helpers such as `setClientID`, and
-`log-keeper.ts` keeps what is logged, and `memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
+`log-keeper.ts` keeps what is logged, `store-contract.ts` is the suite that every `RemoteStore` runs, `fake-dropbox.ts` is Dropbox in memory, and `memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
 against, its header explaining how they fit together), `fuzz/` (`main.ts` is the fuzzer, `peers.ts` its peer actions, `tabs.ts` the tabs, observers and their invariants)
 and `bench/` (`main.ts`). The fuzzer is the main protection against divergence: run it after any change to merging.
 

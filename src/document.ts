@@ -8,7 +8,7 @@ import { nodeID, TreeIndex } from "./json/tree.ts";
 import { Publisher, type SelectOptions, Selection, type SelectionSource, type SnapshotMessage, type StreamMessage } from "./publisher.ts";
 import {initState, Syncable, SyncableArray, syncableOf} from "./syncable.ts";
 import {type AnyValue, type AnyWithState, FORMAT_VERSION, type PatchOptions, type PatchTarget, type ChangesObject, type ClientID, type ClientState,
-        type DocumentState, type KeyState, type LatestUpdate, type Located, ObjectDataType, type ObjectID, type Peer,
+        type DocumentPeer, type DocumentState, type KeyState, type LatestUpdate, type Located, ObjectDataType, type ObjectID,
         type Version} from "./types.ts";
 import { dateToString } from "./helpers/time-utils.ts";
 import * as uid from "./helpers/uid.ts";
@@ -87,7 +87,7 @@ export class Document extends Syncable implements PatchTarget {
             this.setClientID(data.sentBy);
             this.setDocVersion(data.fromVersion);
             this.setClientStates(data.clientStates);
-            for (const peer of data.peers ?? []) this.addPeer(peer);
+            if (data.peers) this.setPeers(data.peers);
         } else { // first init from raw data
             // a copy, so the document doesn't share data with the caller
             const root = copyData(data) as AnyWithState;
@@ -515,29 +515,21 @@ export class Document extends Syncable implements PatchTarget {
     }
 
     /**
-     * Return an array of known peers that we sync with
+     * The peers whose links RemoteSync reads, as of the document's last save or restore
+     * (`RemoteSync.listPeers` gives the current ones)
      */
-    public getPeers(): Peer[] {
-        const state: DocumentState = this.getState();
-        if (!state.peers) state.peers = [];
-        return state.peers;
+    public getPeers(): DocumentPeer[] {
+        return this.getState().peers ?? [];
     }
 
     /**
-     * Add or update a peer in the list of peers
-     * @param peer The new peer info
+     * Replace the list of peers. Only for RemoteSync, and it checks nothing: use `RemoteSync.addPeer` to follow someone.
+     * (Clients that you send changes objects to yourself aren't peers: the document keeps track of those by itself.)
      */
-    public addPeer(peer: Peer) {
-        // a copy of only the peer's info (the object might be a master index)
-        const {url, latestUpdate, label} = peer;
-        peer = structuredClone({url, latestUpdate, label});
-        const peers = this.getPeers();
-        const index = peers.findIndex((item) => item.url === peer.url);
-        if (index >= 0) {
-            peers[index] = peer;
-        } else {
-            peers.push(peer);
-        }
+    public setPeers(peers: DocumentPeer[]): void {
+        // copies of only the peer's info
+        this.getState().peers = peers.map(({ url, latestUpdate, label, unsaved }) =>
+            structuredClone({ url, latestUpdate, label, ...(unsaved ? { unsaved } : {}) }));
     }
 
     /**
@@ -569,8 +561,7 @@ export class Document extends Syncable implements PatchTarget {
     public getChanges(fromVersion?: Version): ChangesObject {
         // the version of a saved document is that of the last message on the streams
         this.flush();
-        // read without getPeers(), which would add an empty list to the document's state
-        const peers = this.getState().peers;
+        const peers = this.getPeers();
         return {
             _minisync: {
                 dataType: ObjectDataType.Changes,
@@ -583,7 +574,7 @@ export class Document extends Syncable implements PatchTarget {
             changesSince: fromVersion || null,
             changes: this.getChangesSince(fromVersion),
             // only a full changes object can restore a document, so only it has the peers
-            ...(!fromVersion && peers?.length ? { peers: structuredClone(peers) } : {})
+            ...(!fromVersion && peers.length ? { peers: structuredClone(peers) } : {})
         };
     }
 

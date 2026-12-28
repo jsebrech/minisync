@@ -2,7 +2,36 @@ import assert from "node:assert/strict";
 import { describe, it, beforeEach } from "node:test";
 import { typeOf } from "../../support/test-utils.ts";
 import * as storage from "../../../src/storage/index.ts";
-import { ConflictError, MemoryStore } from "../../../src/storage/index.ts";
+import {
+    ConflictError, type FileData, LinkAccessError, MemoryStore, UnsupportedAccessError
+} from "../../../src/storage/index.ts";
+import { describeStoreContract } from "../../support/store-contract.ts";
+
+const otherLinks = ["memory://1/folder", "memory:"];
+
+describeStoreContract("MemoryStore", {
+    createStore: () => new MemoryStore(), createReader: () => new MemoryStore(), otherLinks
+});
+
+/** A store of a provider that has neither conditional writes nor sharing */
+class LimitedStore extends MemoryStore {
+    public async getFile(file: FileData) {
+        const found = await super.getFile(file);
+        delete found?.revision;
+        return found;
+    }
+    public async putFile(file: FileData) {
+        const { path, fileName } = await super.putFile(file);
+        return { path, fileName };
+    }
+    public async shareFolder(): Promise<string> {
+        throw new UnsupportedAccessError("this store can't share");
+    }
+}
+
+describeStoreContract("a store without revisions and sharing", {
+    createStore: () => new LimitedStore(), otherLinks: [], revisions: false, sharing: false
+});
 
 describe("storage - MemoryStore", () => {
 
@@ -58,36 +87,29 @@ describe("storage - MemoryStore", () => {
         await store.deleteFile({ path: ["no-such-path"], fileName: "file1" });
     });
 
-    describe("urls", () => {
+    describe("links", () => {
 
-        it("downloads the file's current contents through its url", async () => {
-            const { url } = await store.putFile({ path: ["path2"], fileName: "file", contents: "foo" });
-            assert.equal(await store.canDownloadUrl(url), true);
-            assert.equal(await store.downloadUrl(url), "foo");
-            await store.putFile({ path: ["path2"], fileName: "file", contents: "bar" });
-            assert.equal(await store.downloadUrl(url), "bar");
+        const access = { mode: "link" } as const;
+
+        it("are read through every MemoryStore", async () => {
+            const link = await store.shareFolder(["path1"], access);
+            const file = await new MemoryStore().getLinkedFile(link, { path: [], fileName: "file1" });
+            assert.deepEqual(file, { path: [], fileName: "file1", contents: "foo" });
         });
 
-        it("doesn't download a deleted file", async () => {
-            const { url } = await store.putFile({ path: ["path2"], fileName: "file", contents: "foo" });
-            await store.deleteFile({ path: ["path2"], fileName: "file" });
-            await assert.rejects(store.downloadUrl(url));
+        it("are others after sharing again, and the old one stays off", async () => {
+            const link = await store.shareFolder(["path1"], access);
+            await store.unshareFolder(["path1"]);
+            const again = await store.shareFolder(["path1"], access);
+            assert.notEqual(again, link);
+            await assert.rejects(store.getLinkedFile(link, { path: [], fileName: "file1" }), LinkAccessError);
         });
 
-        it("downloads another store's url", async () => {
-            const other = new MemoryStore();
-            const { url } = await other.putFile({ path: ["path2"], fileName: "file", contents: "foo" });
-            assert.equal(await store.canDownloadUrl(url), true);
-            assert.equal(await store.downloadUrl(url), "foo");
-            assert.equal(await store.canDownloadUrl("https://example.com/file"), false);
-        });
-
-        it("keeps a url short when the file holds its own url", async () => {
-            let url = "";
-            for (let i = 0; i < 50; i++) {
-                ({ url } = await store.putFile({ path: ["path2"], fileName: "index", contents: JSON.stringify({ url }) }));
-            }
-            assert.ok(url.length < 100);
+        it("work for names with special characters", async () => {
+            const path = ["a b?share=1", "c/d#%"];
+            await store.putFile({ path, fileName: "file", contents: "foo" });
+            const link = await store.shareFolder(path, access);
+            assert.equal((await store.getLinkedFile(link, { path: [], fileName: "file" }))?.contents, "foo");
         });
 
     });

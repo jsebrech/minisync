@@ -2,13 +2,16 @@ import { Document } from "../document.ts";
 import { checkFormatVersion } from "../helpers/format-version.ts";
 import { log, type LogDetails, logIDs, since } from "../helpers/logging.ts";
 import {
-    type ChangesObject, type ClientID, FORMAT_VERSION, type LatestUpdate, ObjectDataType, type ObjectID, type Peer,
+    type ChangesObject, type ClientID, type DocumentPeer, FORMAT_VERSION, type LatestUpdate, ObjectDataType, type ObjectID, type Peer,
     type Version
 } from "../types.ts";
-import { ConflictError, RetiredError } from "./errors.ts";
+import {
+    AccessRequiredError, AuthorizationRequiredError, ConflictError, InvalidPeerError, LinkAccessError, type ReadAttempt,
+    RetiredError
+} from "./errors.ts";
 import type {
-    ClientIndex, ClientIndexPart, ClientInfo, FileData, FileHandle, ListClientsOptions, MasterIndex, PeerInfo,
-    ProgressFunction, RemoteClientIndex, RemoteStore
+    Access, ClientIndex, ClientIndexPart, ClientInfo, FileData, FileHandle, LinkReader, ListClientsOptions, MasterIndex,
+    PeerInfo, ProgressFunction, RemoteStore
 } from "./types.ts";
 
 // 1 MB
@@ -33,12 +36,12 @@ export class RemoteSync {
 
     /** the default store where we store documents */
     public readonly store: RemoteStore;
-    /** the stores through which documents from peers are downloaded */
-    public readonly allStores: RemoteStore[];
+    /** what reads the links of peers: the first one that recognises a link and can read it is used */
+    public readonly readers: LinkReader[];
 
-    constructor(store: RemoteStore, allStores: RemoteStore[] = [store]) {
+    constructor(store: RemoteStore, readers: LinkReader[] = [store]) {
         this.store = store;
-        this.allStores = allStores;
+        this.readers = readers;
     }
 
     /**
@@ -56,10 +59,12 @@ export class RemoteSync {
      *       - `part-00000XYZ.json`: a changes file for a particular range of versions uploaded by this client
      *       - `part-...`
      *    - `master-index.json`: the index for all the user's clients that have synced to this folder
+     *
+     * The files are private, unless the document is shared (see `share`).
      */
     public async saveRemote(
         document: Document, options: SaveRemoteOptions = {}
-    ): Promise<RemoteClientIndex|null> {
+    ): Promise<ClientIndex|null> {
         const logSave = (result: "written"|"unchanged"|"failed", version?: Version, error?: unknown) =>
             log("debug", "remote: save", () => ({ ...logIDs(document), result, version, error }));
         try {
@@ -91,7 +96,7 @@ export class RemoteSync {
             }
             if (clientIndex.latest && document.getDocVersion() <= clientIndex.latest) {
                 // only what differs from the stored master index (usually nothing)
-                if (await this.refreshMasterIndex(document, clientIndex, options)) {
+                if (await this.updateMasterIndex(document, clientIndex, options, false)) {
                     onProgress(1);
                     logSave("unchanged", clientIndex.latest);
                     return null;
@@ -125,12 +130,12 @@ export class RemoteSync {
                 revisions.delete(this.store);
             }
             onProgress(0.6); // 3 of 5 steps done
-            const masterIndexFile = await this.updateMasterIndex(
-                document, clientIndex, savedClientIndex.url, options,
+            await this.updateMasterIndex(
+                document, clientIndex, options, true,
                 () => onProgress(0.8)); // 4 of 5 steps done: the master index was read (retries don't count again)
             onProgress(1);
             logSave("written", clientIndex.latest);
-            return { ...clientIndex, url: savedClientIndex.url, masterIndexUrl: masterIndexFile.url };
+            return clientIndex;
         } catch (e) {
             logSave("failed", document.getState().v, e);
             throw e;
@@ -138,81 +143,122 @@ export class RemoteSync {
     }
 
     /**
+     * Share a document: save it (also the unsaved edits), and make it readable for others, with everything that any of
+     * this user's clients save from then on. Calling it again gives the same link, and a new one if the old one was
+     * turned off at the provider.
+     *
+     * Who can read the document also sees the links of the peers that this user follows, and the names of the devices.
+     * @param options Who can read it (by default anyone with the link), and the options of `saveRemote`
+     * @return The link, for `createFromUrl` or `addPeer` of the others
+     * @throws UnsupportedAccessError if the store or the account can't share this way
+     */
+    public async share(
+        document: Document, { access = { mode: "link" }, ...options }: ShareOptions = {}
+    ): Promise<string> {
+        await this.saveRemote(document, options);
+        const link = await this.store.shareFolder(pathFor(document.getID()), access);
+        await this.writeMasterIndex(document, (masterIndex) => {
+            masterIndex.url = link;
+        });
+        return link;
+    }
+
+    /**
+     * Stop sharing a document: turn off its link, and stop following all peers. Others keep the copy they have.
+     * When it fails halfway, the link is already off, and calling it again finishes it.
+     */
+    public async unshare(document: Document): Promise<void> {
+        const documentID = document.getID();
+        const link = await this.getSharedLink(documentID);
+        // first, so that a failure after it leaves a document that looks shared but is private, not the other way around
+        await this.store.unshareFolder(pathFor(documentID));
+        let peers: Peer[] = [];
+        await this.writeMasterIndex(document, (masterIndex, file) => {
+            peers = [];
+            if (!file) return false;
+            // another device shared the document again in the meantime: the link and the peers are its own
+            if (masterIndex.url !== null && masterIndex.url !== link) {
+                peers = masterIndex.peers ?? [];
+                return false;
+            }
+            masterIndex.url = null;
+            masterIndex.peers = [];
+        });
+        document.setPeers(peers);
+    }
+
+    /**
+     * Follow someone who shared this document: `mergeFromRemotePeers` merges what they save from then on. It is written
+     * to the store right away, for all of the user's devices, or at the first save of a document that was never saved.
+     * If the same person was followed through another link, the new link takes its place.
+     * @param link Their link, which `share` gave them
+     * @throws (changing nothing) AccessRequiredError if the link can't be read (or another error: see `readLinked`),
+     * InvalidPeerError if it is to another document, or the user's own, and RetiredError for a retired client
+     */
+    public async addPeer(document: Document, link: string): Promise<void> {
+        const theirs = await readMasterIndex(this.linkedFiles(link));
+        if (theirs.documentID !== document.getID()) throw new InvalidPeerError(link, "other-document");
+        // the same person: their client that we know of is a client there (retired ones stay listed)
+        const isSame = ({ url, latestUpdate }: Peer) =>
+            url === link || (!!latestUpdate && Object.hasOwn(theirs.clients, latestUpdate.clientID));
+        const added = { url: link, latestUpdate: theirs.latestUpdate, label: theirs.label };
+        let saved: Peer[]|null = null;
+        await this.writeMasterIndex(document, (masterIndex, file) => {
+            if (masterIndex.clients[document.getClientID()]?.retired) throw new RetiredError(document.getClientID());
+            if ([document.getClientID(), ...Object.keys(masterIndex.clients)].some((id) => Object.hasOwn(theirs.clients, id))) {
+                throw new InvalidPeerError(link, "own-link");
+            }
+            saved = null;
+            if (!file) return false;
+            saved = masterIndex.peers = replacePeer(peersToSave(document, masterIndex), isSame, added);
+        });
+        // the document has it too, to be written by the first save if there is no master index yet
+        document.setPeers(replacePeer(document.getPeers(), isSame, { ...added, unsaved: true }));
+        if (saved) adoptPeers(document, saved);
+    }
+
+    /** The link of a shared document, null if it is private (or was never saved to this store) */
+    public async getSharedLink(documentID: ObjectID): Promise<string|null> {
+        const masterIndex = await this.getMasterIndex(documentID);
+        return masterIndex?.url ?? null;
+    }
+
+    /**
      * Create a document by restoring it from the latest version in a store
      * @param documentID The document's ID
      * @param forClientID Instead of restoring the latest version as a new client,
      * restore as this client ID from that client's remote version
-     * @throws if a part file of that client is missing (a chain with a gap would silently lose its changes)
+     * @throws if a file of that client is missing (a chain with a gap would silently lose its changes)
      * @throws RetiredError if `forClientID` was retired
      */
     public async createFromRemote(
         documentID: ObjectID, forClientID ?: ObjectID
     ): Promise<Document> {
-        // a part can go missing while it is read, when its client is deleted in the meantime:
-        // then the master index is read again, once, as it then points to another client
-        for (let attempt = 1; ; attempt++) {
-            // get our master index and find the right client's index
-            const masterIndex = await this.getMasterIndex(documentID);
-            if (forClientID && masterIndex?.clients[forClientID]?.retired) throw new RetiredError(forClientID);
-            const clientID = forClientID || masterIndex.latestUpdate!.clientID;
-            const clientIndex = await this.getClientIndex(documentID, clientID);
-            // get that client's data parts (changes object files), in parallel
-            const files = clientIndex && await Promise.all(clientIndex.parts.map(async (part) => {
-                const file = await this.store.getFile({
-                    path: pathFor(documentID, clientIndex.clientID),
-                    fileName: partFileName(part)
-                });
-                return file?.contents;
-            }));
-            if (!files || files.some((file) => !file)) {
-                if (attempt < 2) continue;
-                throw new Error(`unable to restore document ${documentID}: files of client ${clientID} are missing`);
-            }
-            // and reconstruct a document from those parts
-            // (restored as that client if asked for, otherwise merged into a new client)
-            const document = documentFromParts(files as string[], !!forClientID);
-            // the master index has this user's latest peers (later parts are deltas, which have none)
-            adoptPeers(document, masterIndex.peers ?? []);
-            return document;
-        }
+        const { document, masterIndex } = await restoreFrom(this.ownFiles(documentID), forClientID);
+        // the master index has this user's peers: those in the parts are older
+        document.setPeers(masterIndex.peers ?? []);
+        return document;
     }
 
     /**
-     * Create a document by restoring it from a remote url (of a master index file)
-     * @param url The URL of the master index to restore from
-     * @return A promise for a new Document instance, which is rejected if it is unable to restore from that url
+     * Create a document from the link of a document that someone shared, as a new client that follows them
+     * @param url The link
+     * @throws AccessRequiredError if the link can't be read (or another error: see `readLinked`)
      */
     public async createFromUrl(url: string): Promise<Document> {
-        const store = await this.findStoreFor(url, this.allStores);
-        if (!store) throw new Error(`unable to download ${url} as a document`);
-        // get their master index
-        const masterIndex = parseJsonAs<MasterIndex>(
-            { path: [], fileName: url, contents: await store.downloadUrl(url) },
-            ObjectDataType.MasterIndex
-        );
-        if (!masterIndex) throw new Error(`unable to parse master index at ${url}`);
-        masterIndex.url = url;
-        const client = masterIndex.clients[masterIndex.latestUpdate!.clientID];
-        if (!client) throw new Error(`unable to parse master index at ${url}, latest updated client not found`);
-        const clientIndex = parseJsonAs<ClientIndex>(
-            { path: [], fileName: client.url, contents: await store.downloadUrl(client.url) },
-            ObjectDataType.ClientIndex
-        );
-        if (!clientIndex) throw new Error(`unable to parse client index at ${client.url}`);
-        // fetch in parallel
-        const files = await Promise.all(clientIndex.parts.map(async (part) => part.url ? store.downloadUrl(part.url) : null));
-        // merge those parts into a new client of our own
-        const document = documentFromParts(files.filter((file) => file) as string[], false);
-        // sync with them from now on
-        document.addPeer(masterIndex);
+        const { document, masterIndex } = await restoreFrom(this.linkedFiles(url));
+        // sync with them from now on (the first save adds them to the peers that this user already has)
+        document.setPeers([
+            { url, latestUpdate: masterIndex.latestUpdate, label: masterIndex.label, unsaved: true }
+        ]);
         return document;
     }
 
     /**
      * Merge changes from this user's other clients in a remote store.
      * A client whose files can't be read is skipped (and logged): a later merge tries it again.
-     * @param document The documet to merge changes into (this is modified by this operation!)
-     * @param ProgressFunction A function called to indicate progress of this operation (optional).
+     * @param document The document to merge changes into (this is modified by this operation!)
+     * @param onProgress A function called to indicate progress of this operation (optional).
      * @return The document after the changes are applied to it
      */
     public async mergeFromRemoteClients(
@@ -221,74 +267,64 @@ export class RemoteSync {
     ): Promise<Document> {
         const start = performance.now();
         // get master index to find a list of our clients
-        const masterIndex = await this.getMasterIndex(document.getID());
+        // (none if the document was never saved to this store)
+        const listed = Object.entries((await this.getMasterIndex(document.getID()))?.clients ?? {});
         const clientStates = document.getClientStates();
 
         // filter to those clients we need to sync with (are newer than we've synced with), never a retired one
-        const clients = Object.entries(masterIndex.clients).filter(([clientID, client]) => {
+        const clients = listed.filter(([clientID, client]) => {
             if (client.retired) return false;
             const previous = clientStates.find((s) => s.clientID === clientID);
             return !previous || !previous.lastReceived || previous.lastReceived < client.lastReceived;
         }).map((v) => v[0]);
 
-        // completed network operations
-        let completed = 1;
-        // total operations, includes fetch of getMasterIndex
-        const total = 1 + clients.length;
-        onProgress(0.5 * (completed / total));
-        // fetch client indexes for those clients in parallel
-        // note: we download only a subset of client indexes here, even though the master index may be out of date
+        onProgress(0.1);
+        const read = this.ownFiles(document.getID());
+        // note: we read only a subset of the clients here, even though the master index may be out of date
         // (mid-update) because it would slow us down a lot and it should fix itself on the next sync.
-        const clientIndexes = (await Promise.all(clients.map(async (clientID) => {
-            try {
-                const res = await this.getClientIndex(document.getID(), clientID);
-                if (!res) throw new Error("the client index is missing");
-                onProgress(0.5 * (++completed / total));
-                return res;
-            } catch (e) {
-                return logSkipped(document, { client: clientID }, e); // ignore any client index we couldn't fetch
-            }
-        }))).filter((s) => !!s); // remove nulls
-        onProgress(0.5);
-
-        await this.mergeClients(document, clientIndexes, undefined,
-            // second part = remaining 50% of work
-            (completion: number) => onProgress(0.5 + 0.5 * completion));
+        await mergeChains(document, clients.map((clientID) => ({
+            read, clientID, skip: (e) => logSkipped(document, { client: clientID }, e)
+        })), (completion) => onProgress(0.1 + 0.8 * completion));
+        onProgress(1);
         log("debug", "remote: merge", () => ({
-            ...logIDs(document), from: "clients", listed: Object.keys(masterIndex.clients).length,
+            ...logIDs(document), from: "clients", listed: listed.length,
             newer: clients.length, duration: since(start),
         }));
         return document;
     }
 
     /**
-     * Merge changes from other users
+     * Merge changes from other users.
+     * A peer that can't be read is skipped (and logged): a later merge tries it again.
      * @param document The document to merge changes into (this is modified by this operation!)
-     * @param onProgress A function called to indicate progress of this operation (optional).
+     * @param options.onProgress A function called to indicate progress of this operation
+     * @param options.onPeerError A function called with the link of each peer that was skipped, and why:
+     * an `AccessRequiredError` when the link can't be read, or the error of what is behind it
      * @return The document after the changes are applied to it
      */
     public async mergeFromRemotePeers(
         document: Document,
-        onProgress: ProgressFunction = defaultProgress
+        { onProgress = defaultProgress, onPeerError }: MergePeersOptions = {}
     ): Promise<Document> {
         const start = performance.now();
-        const myMasterIndex = await this.getMasterIndex(document.getID());
-        const myPeers = myMasterIndex.peers ?? [];
+        // also those that aren't saved yet
+        const myPeers = peersToSave(document, await this.getMasterIndex(document.getID()));
+        // (the link isn't logged, as it gives access to the data)
+        const skip = (link: string, who: LogDetails, error: unknown) => {
+            onPeerError?.(link, error);
+            return logSkipped(document, who, error);
+        };
 
-        let completed = 1; // 1 = fetch of master index
-        let total = (1 + myPeers.length);
-        onProgress(0.25 * (completed / total)); // first part = 25% of work
-        // fetch the master index of every peer we can sync with (actually responds when we try to fetch it)
+        onProgress(0.1);
+        const indexProgress = progressOfAll(myPeers.length, (completion) => onProgress(0.1 + 0.3 * completion));
+        // fetch the master index of every peer
         const theirMasterIndexes = (await Promise.all(myPeers.map(async (peer, position) => {
-            if (!peer.url) return null;
             try {
-                const file = await this.getRemoteFile(peer.url, this.allStores);
-                const theirMasterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex)!;
-                onProgress(0.25 * (++completed / total));
-                return { peer, theirMasterIndex };
+                const theirMasterIndex = await readMasterIndex(this.linkedFiles(peer.url));
+                indexProgress(position)(1);
+                return { peer, position, theirMasterIndex };
             } catch (e) {
-                // ignore any master index we couldn't fetch (its url isn't logged, as it gives access to its data)
-                return logSkipped(document, { peer: position }, e);
+                return skip(peer.url, { peer: position }, e);
             }
         }))).filter((s) => !!s); // remove nulls
         // refresh the labels that the peers changed (usually none, and then nothing is written)
@@ -297,40 +333,31 @@ export class RemoteSync {
                 typeof theirMasterIndex.label === "string" && theirMasterIndex.label !== peer.label)
             .map(({ peer, theirMasterIndex }) => [peer.url, theirMasterIndex.label]));
         if (labels.size > 0) {
-            await this.writeMasterIndex(document, (masterIndex) => {
-                for (const peer of masterIndex.peers ?? []) peer.label = labels.get(peer.url) ?? peer.label;
+            const relabel = (peers: Peer[]) => {
+                for (const peer of peers) peer.label = labels.get(peer.url) ?? peer.label;
+            };
+            relabel(document.getPeers());
+            // (peers that aren't saved yet are not in there)
+            await this.writeMasterIndex(document, (masterIndex, file) => {
+                if (!file) return false;
+                relabel(masterIndex.peers ?? []);
             });
         }
         // filter to those peers we need to sync with (are newer than we've synced with)
         const peers = theirMasterIndexes
-            .map(({ theirMasterIndex }) => theirMasterIndex)
-            // have we already seen this version, then ignore it, otherwise sync with it
-            .filter((theirMasterIndex) => !document.isNewerThan(theirMasterIndex.latestUpdate!));
+            .filter(({ theirMasterIndex }) => !document.isNewerThan(theirMasterIndex.latestUpdate));
 
-        completed = 0;
-        total = peers.length + 1; // include merge operation
-        onProgress(0.25 + 0.25 * (completed / total)); // second part = 25% of work
-        // for every peer, obtain the client index for the latest updated client of that peer
+        onProgress(0.4);
+        // for every peer, read the chain of the latest updated client of that peer
         // (this should already contain the clientState of the clients we know)
-        // as well as the parts files and merge them into the document
-        const clientIndexes = (await Promise.all(peers.map(async (peer) => {
-            const client = peer.clients[peer.latestUpdate!.clientID];
-            try {
-                const file = await this.getRemoteFile(client.url, this.allStores);
-                onProgress(0.25 + 0.25 * (++completed / total));
-                const clientIndex = parseJsonAs<ClientIndex>(file, ObjectDataType.ClientIndex);
-                if (!clientIndex) throw new Error("the client index is missing");
-                return clientIndex;
-            } catch (e) {
-                // ignore any client index we couldn't fetch
-                return logSkipped(document, { client: peer.latestUpdate?.clientID }, e);
-            }
-        }))).filter((s) => !!s); // remove nulls
-        onProgress(0.5);
-
-        await this.mergeClients(document, clientIndexes, this.allStores,
-            // last part = remaining 50% of work
-            (completion: number) => { onProgress(0.5 + 0.5 * completion); });
+        await mergeChains(document, peers.map(({ peer, position, theirMasterIndex }) => {
+            const { clientID } = theirMasterIndex.latestUpdate;
+            return {
+                read: this.linkedFiles(peer.url), clientID,
+                skip: (e) => skip(peer.url, { peer: position, client: clientID }, e)
+            };
+        }), (completion) => onProgress(0.4 + 0.5 * completion));
+        onProgress(1);
         log("debug", "remote: merge", () => ({
             ...logIDs(document), from: "peers", listed: myPeers.length, newer: peers.length, duration: since(start),
         }));
@@ -409,7 +436,6 @@ export class RemoteSync {
                 masterIndex.clients[ownID] = { ...own, lastReceived: saved.latest, updated: saved.updated };
             }
             masterIndex.clients[clientID] = {
-                url: entry?.url ?? "",
                 lastReceived: latest,
                 label: entry?.label ?? clientIndex?.clientName ?? "",
                 updated: entry?.updated ?? clientIndex?.updated ?? "",
@@ -445,115 +471,54 @@ export class RemoteSync {
     }
 
     /**
-     * List the saved peers of a document (those with a url), with their latest labels, from the master index
+     * List the saved peers of a document, with their latest labels, from the master index
      * (empty if the document was never saved to this store)
      */
     public async listPeers(document: Document): Promise<PeerInfo[]> {
         const masterIndex = await this.getMasterIndex(document.getID());
-        return (masterIndex?.peers ?? [])
-            .filter((peer) => peer.url !== null)
-            .map((peer) => ({ url: peer.url!, label: peer.label }));
+        return (masterIndex?.peers ?? []).map(({ url, label }) => ({ url, label }));
     }
 
     public async getMasterIndex(documentID: ObjectID): Promise<MasterIndex> {
-        const file = await this.store.getFile({
-            path: pathFor(documentID),
-            fileName: "master-index.json"
-        });
-        return parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex)!;
-    }
-
-    /**
-     * Merge a series of remote clients into a document
-     * @param document The document to merge the client data into
-     * @param clientIndexes The data for the clients to merge
-     * @param stores The stores to download the parts through, by their urls (for clients of peers).
-     * Without it, the parts are read by path from the user's own store.
-     * @param onProgress A function called to indicate progress of this operation (optional).
-     * @return The document with the merged changes
-     */
-    public async mergeClients(
-        document: Document,
-        clientIndexes: ClientIndex[],
-        stores?: RemoteStore[],
-        onProgress: ProgressFunction = defaultProgress
-    ): Promise<Document> {
-        const clientStates = document.getClientStates();
-
-        let completedClients = 0;
-        const total = clientIndexes.length + 1; // include merge changes operation
-
-        const changes = await Promise.all(clientIndexes.map(async (clientIndex) => {
-            try {
-                const previous = clientStates.find((s) => s.clientID === clientIndex.clientID);
-                const parts =
-                    clientIndex.parts.filter(
-                        (part) => (!previous || !previous.lastReceived || previous.lastReceived < part.toVersion!)
-                    );
-                let completedParts = 0;
-                // fetch in parallel (one that can't be read fails them all: applying the parts after a gap would set
-                // lastReceived past changes that were never merged)
-                const files = await Promise.all(parts.map(async (part) => {
-                    const res = JSON.parse(await (stores
-                        ? this.downloadPart(part, stores) : this.readPart(document.getID(), clientIndex.clientID, part)));
-                    // here, so that a part in another version skips this client, instead of stopping the merge
-                    checkFormatVersion(res);
-                    onProgress((completedClients + (++completedParts / parts.length)) / total);
-                    return res;
-                }));
-                onProgress(++completedClients / total);
-                // for this client, we must merge these change parts
-                return {
-                    clientIndex,
-                    parts: files
-                };
-            } catch (e) {
-                return logSkipped(document, { client: clientIndex.clientID }, e); // for any error, skip this client
-            }
-        }));
-
-        // merge all the parts into the document, sequentially by client, and then by part
-        for (const change of changes) {
-            if (!change) continue;
-            for (const part of change.parts) {
-                document.applyChanges(part);
-            }
-        }
-
-        return document;
+        return parseJsonAs<MasterIndex>(
+            await this.ownFiles(documentID)(MASTER_INDEX), ObjectDataType.MasterIndex)!;
     }
 
     public async getClientIndex(documentID: ObjectID, clientID: ClientID): Promise<ClientIndex> {
-        const file = await this.store.getFile({
-            path: pathFor(documentID, clientID),
-            fileName: "client-index.json"
-        });
-        return parseJsonAs<ClientIndex>(file, ObjectDataType.ClientIndex)!;
+        return parseJsonAs<ClientIndex>(
+            await this.ownFiles(documentID)(clientIndexOf(clientID)), ObjectDataType.ClientIndex)!;
     }
 
-    /** Read a part file of one of the user's own clients */
-    private async readPart(documentID: ObjectID, clientID: ClientID, part: ClientIndexPart): Promise<string> {
-        const file = await this.store.getFile({ path: pathFor(documentID, clientID), fileName: partFileName(part) });
-        if (!file) throw new Error(`part ${part.id} is missing`);
-        return file.contents;
+    /** Reads the files of a document in the user's own store */
+    private ownFiles(documentID: ObjectID): ReadFile {
+        return ({ path, fileName }) => this.store.getFile({ path: [...pathFor(documentID), ...path], fileName });
     }
 
-    /** Download a part file of a peer's client */
-    private async downloadPart(part: ClientIndexPart, stores: RemoteStore[]): Promise<string> {
-        if (!part.url) throw new Error(`part ${part.id} has no url`);
-        return this.getRemoteFile(part.url, stores);
+    /** Reads the files of a document that someone shared */
+    private linkedFiles(link: string): ReadFile {
+        return (file) => this.readLinked(link, file);
     }
 
-    public async getRemoteFile(url: string, stores: RemoteStore[]): Promise<string> {
-        const store = await this.findStoreFor(url, stores);
-        if (!store) throw new Error("no compatible store");
-        return store.downloadUrl(url);
-    }
-
-    /** Find the first of the given stores that can download a url (stores are asked in parallel) */
-    private async findStoreFor(url: string, stores: RemoteStore[]): Promise<RemoteStore|undefined> {
-        const canDownload = await Promise.all(stores.map((store) => store.canDownloadUrl(url)));
-        return stores.find((_, i) => canDownload[i]);
+    /**
+     * Read a file behind a link, with the first reader that recognises the link and can read it
+     * @throws the error that says what the user can do about it: an `AuthorizationRequiredError` if a reader needs a
+     * new login, else a network or server error (or an `UnsupportedAccessError`) of a reader as it is, else an
+     * `AccessRequiredError`
+     */
+    private async readLinked(link: string, file: FileHandle): Promise<FileData|null> {
+        const attempts: ReadAttempt[] = [];
+        for (const reader of this.readers) {
+            if (!reader.isValidLink(link)) continue;
+            try {
+                return await reader.getLinkedFile(link, file);
+            } catch (error) {
+                attempts.push({ reader, error });
+            }
+        }
+        const { error } = attempts.find((attempt) => attempt.error instanceof AuthorizationRequiredError)
+            ?? attempts.find((attempt) => !(attempt.error instanceof LinkAccessError))
+            ?? { error: new AccessRequiredError(link, attempts) };
+        throw error;
     }
 
     /** Write the document's changes to its latest part file, or to a new one, and update the client index for it */
@@ -569,7 +534,6 @@ export class RemoteSync {
                 id: 0,
                 fromVersion: null,
                 toVersion: null,
-                url: null,
                 size: 0
             };
             clientIndex.parts.push(writeToPart);
@@ -579,7 +543,6 @@ export class RemoteSync {
                 id: writeToPart.id + 1,
                 fromVersion: writeToPart.toVersion,
                 toVersion: writeToPart.toVersion,
-                url: null,
                 size: 0
             };
             clientIndex.parts.push(writeToPart);
@@ -587,71 +550,49 @@ export class RemoteSync {
         writeToPart.toVersion = document.getDocVersion();
         const dataStr = JSON.stringify(document.getChanges(writeToPart.fromVersion || undefined));
         writeToPart.size = dataStr.length;
-        const remotePartFile = await this.store.putFile({
+        await this.store.putFile({
             path: pathFor(document.getID(), document.getClientID()),
             fileName: partFileName(writeToPart),
             contents: dataStr
         });
-        writeToPart.url = remotePartFile.url;
         clientIndex.latest = writeToPart.toVersion;
     }
 
     /**
-     * For a save without changes: write the client's name, the user's label and the peers that were added into the
-     * master index, where they differ from the stored ones. The client's entry and the latest update stay as they are.
-     * @return false (writing nothing) if the master index misses the client's last save, because writing it failed
+     * Write a save into the master index: the names it was given, and the peers that were added to the document.
+     * @param written Whether the client's files were written: then it also gets a new entry, and is the latest update
+     * @return false (writing nothing) if they weren't, and the master index misses an earlier save of the client,
+     * because writing it failed then
      */
-    private async refreshMasterIndex(
-        document: Document, clientIndex: ClientIndex, { clientName, label }: SaveRemoteOptions
+    private async updateMasterIndex(
+        document: Document, clientIndex: ClientIndex, { clientName, label }: SaveRemoteOptions,
+        written: boolean, onFirstRead?: () => void
     ): Promise<boolean> {
+        const { clientID, latest, updated } = clientIndex;
         let upToDate = true;
-        await this.writeMasterIndex(document, (masterIndex) => {
-            const client = masterIndex.clients[clientIndex.clientID];
-            // a retired client never changes the user's label or peers
-            if (client?.retired) throw new RetiredError(clientIndex.clientID);
-            upToDate = !!client && client.lastReceived >= clientIndex.latest;
+        let peers: Peer[] = [];
+        await this.writeMasterIndex(document, (masterIndex, file) => {
+            const client = masterIndex.clients[clientID];
+            // a retired client never becomes a live client again, nor changes the user's label or peers
+            if (client?.retired) throw new RetiredError(clientID);
+            upToDate = written || client?.lastReceived >= latest;
             if (!upToDate) return false;
-            const stored = masterIndex.peers ?? [];
-            const renamed = !!clientName && client.label !== clientName;
-            const relabeled = label !== undefined && masterIndex.label !== label;
-            const peersAdded = document.getPeers().some((peer) => !stored.some((p) => p.url === peer.url));
-            if (renamed) client.label = clientName;
-            if (relabeled) masterIndex.label = label;
-            if (peersAdded) {
-                adoptPeers(document, stored);
-                masterIndex.peers = peersToWrite(document, stored);
+            if (written) {
+                // only this client writes its entry, keeping its name unless given
+                // (a rename in a save without changes is only written there)
+                masterIndex.clients[clientID] = {
+                    lastReceived: latest, label: clientName || client?.label || clientIndex.clientName, updated
+                };
+                // the save that commits last is the latest
+                masterIndex.latestUpdate = { clientID, updated, version: latest };
+            } else if (clientName) {
+                client.label = clientName;
             }
-            return renamed || relabeled || peersAdded;
-        });
-        return upToDate;
-    }
-
-    /** Merge a save into the master index (see `writeMasterIndex`) */
-    private updateMasterIndex(
-        document: Document, clientIndex: ClientIndex, clientIndexUrl: string, { clientName, label }: SaveRemoteOptions,
-        onFirstRead: () => void
-    ): Promise<MasterIndex> {
-        return this.writeMasterIndex(document, (masterIndex) => {
-            // a retired client never becomes a live client again
-            if (masterIndex.clients[clientIndex.clientID]?.retired) throw new RetiredError(clientIndex.clientID);
-            // update this client's info in the master index (only this client writes its entry),
-            // keeping its name unless given (a rename in a save without changes is only written there)
-            masterIndex.clients[clientIndex.clientID] = {
-                url: clientIndexUrl,
-                lastReceived: clientIndex.latest,
-                label: clientName || masterIndex.clients[clientIndex.clientID]?.label || clientIndex.clientName,
-                updated: clientIndex.updated
-            };
-            // the save that commits last is the latest
-            masterIndex.latestUpdate = {
-                clientID: clientIndex.clientID,
-                updated: clientIndex.updated,
-                version: clientIndex.latest
-            };
             if (label !== undefined) masterIndex.label = label;
-            adoptPeers(document, masterIndex.peers ?? []);
-            masterIndex.peers = peersToWrite(document, masterIndex.peers ?? []);
+            masterIndex.peers = peers = peersToSave(document, file && masterIndex);
         }, onFirstRead);
+        if (upToDate) adoptPeers(document, peers);
+        return upToDate;
     }
 
     /**
@@ -665,27 +606,22 @@ export class RemoteSync {
         document: Document,
         change: (masterIndex: MasterIndex, file: FileData|null) => boolean|void|Promise<boolean|void>,
         onFirstRead?: () => void
-    ): Promise<MasterIndex> {
-        const handle = { path: pathFor(document.getID()), fileName: "master-index.json" };
+    ): Promise<void> {
+        const handle = { ...MASTER_INDEX, path: pathFor(document.getID()) };
         for (let attempt = 1; ; attempt++) {
             const file = await this.store.getFile(handle);
             if (attempt === 1) onFirstRead?.();
             // if we've never written to this store for this client, create a fresh master index
-            const masterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex) || newMasterIndex();
-            if (await change(masterIndex, file) === false) return masterIndex;
+            const masterIndex = parseJsonAs<MasterIndex>(file, ObjectDataType.MasterIndex) || newMasterIndex(document.getID());
+            if (await change(masterIndex, file) === false) return;
+            const contents = JSON.stringify(masterIndex);
+            if (contents === file?.contents) return;
             try {
                 // null only for a missing file: one that exists without a revision is written unconditionally
-                const saved = await this.store.putFile(
-                    { ...handle, contents: JSON.stringify(masterIndex) },
+                await this.store.putFile(
+                    { ...handle, contents },
                     { ifRevision: file ? file.revision : null });
-                // if the file was published at a new url, save it again with that url embedded
-                if (masterIndex.url !== saved.url) {
-                    masterIndex.url = saved.url;
-                    await this.store.putFile(
-                        { ...handle, contents: JSON.stringify(masterIndex) },
-                        { ifRevision: saved.revision });
-                }
-                return masterIndex;
+                return;
             } catch (e) {
                 if (!(e instanceof ConflictError) || attempt >= MASTER_INDEX_ATTEMPTS) throw e;
                 await new Promise((resolve) => setTimeout(resolve, Math.random() * RETRY_DELAY * 2 ** (attempt - 1)));
@@ -718,6 +654,110 @@ interface SaveRemoteOptions {
     onProgress?: ProgressFunction;
 }
 
+interface ShareOptions extends SaveRemoteOptions {
+    /** who can read the document (default: anyone with the link) */
+    access?: Access;
+}
+
+interface MergePeersOptions {
+    /** A progress function called to indicate completion while executing, with a parameter from 0 to 1 */
+    onProgress?: ProgressFunction;
+    /** Called for each peer that was skipped, because its link or a file behind it can't be read */
+    onPeerError?: (link: string, error: unknown) => void;
+}
+
+/**
+ * Reads a file of a document, by its path relative to the document's folder, null if it doesn't exist.
+ * The files are the same for the user's own store and behind a link, so everything below reads either.
+ */
+type ReadFile = (file: FileHandle) => Promise<FileData|null>;
+
+/** Thrown when a file that an index refers to doesn't exist */
+class MissingFileError extends Error {}
+
+const MASTER_INDEX: FileHandle = { path: [], fileName: "master-index.json" };
+
+function clientIndexOf(clientID: ClientID): FileHandle {
+    return { path: ["client-" + clientID], fileName: "client-index.json" };
+}
+
+/** Read the master index of a saved document */
+async function readMasterIndex(read: ReadFile): Promise<MasterIndex & { latestUpdate: LatestUpdate }> {
+    const masterIndex = parseJsonAs<MasterIndex>(await read(MASTER_INDEX), ObjectDataType.MasterIndex);
+    if (!masterIndex?.latestUpdate) throw new MissingFileError("the document is missing");
+    return { ...masterIndex, latestUpdate: masterIndex.latestUpdate };
+}
+
+/**
+ * Read what a client saved: its index, and its parts after a version (all of them without one), in order.
+ * @throws if one can't be read: applying the parts after a gap would lose changes for good
+ */
+async function readChain(
+    read: ReadFile, clientID: ClientID, after?: Version|null, onProgress: ProgressFunction = defaultProgress
+): Promise<ChangesObject[]> {
+    const clientIndex = parseJsonAs<ClientIndex>(await read(clientIndexOf(clientID)), ObjectDataType.ClientIndex);
+    if (!clientIndex) throw new MissingFileError(`the index of client ${clientID} is missing`);
+    const parts = clientIndex.parts.filter((part) => !after || after < part.toVersion!);
+    const progress = progressOfAll(parts.length + 1, onProgress);
+    progress(0)(1);
+    return Promise.all(parts.map(async (part, i) => {
+        const file = await read({ path: ["client-" + clientID], fileName: partFileName(part) });
+        const changes = parseJsonAs<ChangesObject>(file, ObjectDataType.Changes);
+        if (!changes) throw new MissingFileError(`part ${part.id} of client ${clientID} is missing`);
+        progress(i + 1)(1);
+        return changes;
+    }));
+}
+
+/** Create a document from what the latest client saved, as a new client, or as the client that is asked for */
+async function restoreFrom(
+    read: ReadFile, forClientID?: ClientID
+): Promise<{ document: Document, masterIndex: MasterIndex & { latestUpdate: LatestUpdate } }> {
+    // a file can go missing while it is read, when its client is deleted in the meantime:
+    // then the master index is read again, once, as it then points to another client
+    for (let attempt = 1; ; attempt++) {
+        try {
+            const masterIndex = await readMasterIndex(read);
+            if (forClientID && masterIndex.clients[forClientID]?.retired) throw new RetiredError(forClientID);
+            const chain = await readChain(read, forClientID ?? masterIndex.latestUpdate.clientID);
+            return { document: documentFromParts(chain, !!forClientID), masterIndex };
+        } catch (e) {
+            if (!(e instanceof MissingFileError) || attempt >= 2) throw e;
+        }
+    }
+}
+
+/** What a client saved, and what to do when it can't be read */
+interface ChainSource {
+    read: ReadFile;
+    clientID: ClientID;
+    skip: (error: unknown) => void;
+}
+
+/** Read what the document doesn't have yet of each client, all at the same time, and then merge it one by one */
+async function mergeChains(document: Document, sources: ChainSource[], onProgress: ProgressFunction): Promise<void> {
+    const progress = progressOfAll(sources.length, onProgress);
+    const chains = await Promise.all(sources.map(async ({ read, clientID, skip }, i) => {
+        const received = document.getClientStates().find((state) => state.clientID === clientID)?.lastReceived;
+        try {
+            return await readChain(read, clientID, received, progress(i));
+        } catch (e) {
+            skip(e);
+            return [];
+        }
+    }));
+    for (const changes of chains.flat()) document.applyChanges(changes);
+}
+
+/** Splits the progress of an operation over a number of equal parts, which can run at the same time */
+function progressOfAll(count: number, onProgress: ProgressFunction): (part: number) => ProgressFunction {
+    const completed = new Array<number>(count).fill(0);
+    return (part) => (completion) => {
+        completed[part] = completion;
+        onProgress(completed.reduce((a, b) => a + b, 0) / count);
+    };
+}
+
 /** Log that a client or peer is skipped, because it couldn't be read */
 function logSkipped(document: Document, who: LogDetails, error: unknown): null {
     log("warn", "remote: skipped", () => ({ ...logIDs(document), ...who, error }));
@@ -726,22 +766,18 @@ function logSkipped(document: Document, who: LogDetails, error: unknown): null {
 
 function defaultProgress() { /* do nothing */ }
 
-function fileKnownAs(json: unknown, dataType: ObjectDataType): boolean {
-    return (json as Partial<ChangesObject>|null)?._minisync?.dataType === dataType;
-}
+/** What the files of each type are called in errors */
+const FILE_TYPES: Record<ObjectDataType, string> = {
+    [ObjectDataType.ClientIndex]: "client index",
+    [ObjectDataType.MasterIndex]: "master index",
+    [ObjectDataType.Changes]: "part",
+};
 
-function parseJsonAs<T>(file: FileData|string|null, dataType: ObjectDataType): T|null {
+function parseJsonAs<T>(file: FileData|null, dataType: ObjectDataType): T|null {
     if (file === null) return null;
-    const result = JSON.parse(typeof file === "string" ? file : file.contents);
-    if (!fileKnownAs(result, dataType)) {
-        switch (dataType) {
-            case ObjectDataType.ClientIndex:
-                throw errorFor(file, "not a client index file");
-            case ObjectDataType.MasterIndex:
-                throw errorFor(file, "not a master index file");
-            default:
-                throw errorFor(file, "unrecognized type: " + dataType);
-        }
+    const result = JSON.parse(file.contents);
+    if ((result as Partial<ChangesObject>|null)?._minisync?.dataType !== dataType) {
+        throw errorFor(file, `not a ${FILE_TYPES[dataType]} file`);
     }
     checkFormatVersion(result);
     return result as T;
@@ -760,45 +796,36 @@ function pathFor(documentID: ObjectID, clientID?: ClientID): string[] {
     return path;
 }
 
-/** An error about a file, named by its path. One downloaded from a link is only its contents, which don't go in an error. */
-function errorFor(file: FileHandle|string, message: string): Error {
-    if (typeof file === "string") return new Error(message);
+/** An error about a file, named by its path (behind a link, its path in the shared folder) */
+function errorFor(file: FileHandle, message: string): Error {
     return new Error(`Error at ${[...file.path, file.fileName].filter((s) => s).join("/")}: ${message}`);
 }
 
 /**
- * The document takes the peers of the master index, which has this user's latest peers and their latest labels:
- * the label of every stored peer, and the stored peers it didn't know (so that its next full changes carry them).
- * Done in saves and restores; elsewhere the labels of the document's peers can lag.
+ * The peers for the master index: those it already has, and those that were added to the document since its last save.
+ * The document's other peers don't count, as another device may have stopped following them.
+ * @param masterIndex null if there is none: then the document's peers are all that is known
  */
-function adoptPeers(document: Document, stored: Peer[]): void {
-    const peers = document.getPeers();
-    for (const peer of stored) {
-        const known = peers.find((p) => p.url === peer.url);
-        if (known) {
-            known.label = peer.label;
-        } else {
-            document.addPeer(peer);
-        }
-    }
+function peersToSave(document: Document, masterIndex: MasterIndex|null): Peer[] {
+    const stored = masterIndex?.peers ?? [];
+    const added = document.getPeers()
+        .filter((peer) => (peer.unsaved || !masterIndex) && !stored.some((p) => p.url === peer.url))
+        .map(({ url, latestUpdate, label }) => ({ url, latestUpdate, label }));
+    return [...stored, ...added];
 }
 
-/**
- * The peers that a save writes to the master index: the document's peers, where for a peer in the stored index
- * its label comes from there and its latestUpdate is the newer of both (so that a document with an older label
- * can't write it back). Peers only in the document (added with addPeer, not saved yet) are written as they are.
- */
-function peersToWrite(document: Document, stored: Peer[]): Peer[] {
-    return document.getPeers().map((peer) => {
-        const other = stored.find((p) => p.url === peer.url);
-        if (!other) return peer;
-        const latestUpdate = isNewer(other.latestUpdate, peer.latestUpdate) ? other.latestUpdate : peer.latestUpdate;
-        return { url: peer.url, latestUpdate, label: other.label };
-    });
+/** Give the document the peers of the master index, and keep those that were added while it was written */
+function adoptPeers(document: Document, saved: Peer[]): void {
+    const added = document.getPeers().filter((peer) => peer.unsaved && !saved.some((p) => p.url === peer.url));
+    document.setPeers([...saved, ...added]);
 }
 
-function isNewer(a: LatestUpdate|null, b: LatestUpdate|null): boolean {
-    return !!a && (!b || a.updated > b.updated);
+/** Put a peer in the place of those that are the same person, or at the end if there are none */
+function replacePeer<P extends DocumentPeer>(peers: P[], isSame: (peer: Peer) => boolean, added: P): P[] {
+    const place = peers.findIndex(isSame);
+    const others = peers.filter((peer) => !isSame(peer));
+    others.splice(place < 0 ? others.length : place, 0, added);
+    return others;
 }
 
 function twoWritersError(document: Document): ConflictError {
@@ -822,12 +849,13 @@ function newClientIndex(clientID: ClientID, clientName?: string): ClientIndex {
     };
 }
 
-function newMasterIndex(): MasterIndex {
+function newMasterIndex(documentID: ObjectID): MasterIndex {
     return {
         _minisync: {
             dataType: ObjectDataType.MasterIndex,
             version: FORMAT_VERSION
         },
+        documentID,
         label: '',
         clients: {},
         peers: [],
@@ -838,13 +866,13 @@ function newMasterIndex(): MasterIndex {
 
 /**
  * Create a document from a client's part files (changes objects, the first one full, the others deltas)
- * @param parts The contents of the part files, in order
+ * @param parts The changes objects, in order
  * @param restore If true, restore as the client that saved the parts, otherwise merge into a new client
  */
-function documentFromParts(parts: string[], restore: boolean): Document {
+function documentFromParts(parts: ChangesObject[], restore: boolean): Document {
     const [first, ...rest] = parts;
     if (first === undefined) throw new Error("unable to restore documents, no changes data to restore from");
-    const document = new Document(JSON.parse(first), restore);
-    for (const part of rest) document.applyChanges(JSON.parse(part));
+    const document = new Document(first, restore);
+    for (const part of rest) document.applyChanges(part);
     return document;
 }

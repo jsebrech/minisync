@@ -1,4 +1,4 @@
-import type { ChangesObjectVersion, ClientID, ISOTimestamp, Peer, Version } from "../types.ts";
+import type { ChangesObjectVersion, ClientID, ISOTimestamp, LatestUpdate, ObjectID, Peer, Version } from "../types.ts";
 
 /**
  * A descriptor for a file in a store
@@ -10,16 +10,9 @@ export interface FileHandle {
     fileName: string;
     /**
      * The store's revision of the file, set by `getFile` and `putFile` when the store can make a write conditional on
-     * it (see `PutFileOptions`). A store that can't compare revisions reliably leaves it out.
+     * it (see `PutFileOptions`). A store that can't detect an outdated revision leaves it out.
      */
     revision?: string;
-}
-/**
- * A descriptor for a published file in a remote store
- */
-export interface RemoteFileHandle extends FileHandle {
-    /** the published url of a file */
-    url: string;
 }
 /**
  * The data and metadata for a file in a store
@@ -32,7 +25,8 @@ export interface FileData extends FileHandle {
  * Options for writing a file.
  *
  * Conditions are best effort: a store enforces `ifRevision` when its backend can, and ignores it otherwise
- * (and then also returns no revisions). A store must never report a conflict that didn't happen.
+ * (and then also returns no revisions). It may miss a conflict in rare cases, such as two writes that arrive at the
+ * same moment, but it must never report a conflict that didn't happen.
  */
 export interface PutFileOptions {
     /**
@@ -63,25 +57,39 @@ export interface Store {
     listFiles(path: string[]): Promise<FileHandle[]>;
 }
 
+/** Reads files in folders that others shared */
+export interface LinkReader {
+    /** Whether this is one of the provider's links: decided by its shape, without a request */
+    isValidLink(link: string): boolean;
+    /**
+     * Read a file in the linked folder (`path` is relative to that folder), returns null if no such file exists
+     * @throws LinkAccessError if the provider refuses the link
+     */
+    getLinkedFile(link: string, file: FileHandle): Promise<FileData|null>;
+}
+
+/** Who can read a shared folder: anyone with the link */
+export type Access = { mode: "link" };
+
 /**
- * Storage plugins that are able to publish files on the internet
- * should implement this API. Only RemoteStore instances
- * can be used to share minisync documents between clients of the same user,
- * and with clients of other users.
+ * Storage plugins that can share a folder should implement this API. Only RemoteStore instances can be used to share
+ * minisync documents between clients of the same user, and with clients of other users.
+ *
+ * Files are private, until their folder (or one it is in) is shared.
  */
-export interface RemoteStore extends Store {
-    /** Upload a file to a store and publish it */
-    putFile(file: FileData, options?: PutFileOptions): Promise<RemoteFileHandle>;
-    /** Detects whether the given URL can be downloaded by this store */
-    canDownloadUrl(url: string): Promise<boolean>;
-    /** Downloads the given URL and returns the enclosed data */
-    downloadUrl(url: string): Promise<string>;
+export interface RemoteStore extends Store, LinkReader {
+    /**
+     * Make a folder readable, with everything in it now and later, and return its link
+     * (the existing one, if it has one)
+     * @throws UnsupportedAccessError if the store or the account can't share this way
+     */
+    shareFolder(path: string[], access: Access): Promise<string>;
+    /** Make a folder private again: its link stops working (does nothing if it already is private) */
+    unshareFolder(path: string[]): Promise<void>;
 }
 
 /** Description of a remote client */
 export interface RemoteClient {
-    /** URL to the client index of that client */
-    url: string;
     /** The version we've last seen of this client */
     lastReceived: Version;
     /** Human-visible description of this client */
@@ -100,12 +108,18 @@ export interface RemoteClients {
     [key: string]: RemoteClient;
 }
 
-/**
- * Master index of all client representations of a document, as kept in a remote store
- */
-export interface MasterIndex extends Peer {
+/** Master index of all client representations of a document, as kept in a remote store */
+export interface MasterIndex {
     /** file format identifier */
     _minisync: ChangesObjectVersion;
+    /** the link to the document's folder while the document is shared, and otherwise null */
+    url: string|null;
+    /** Human-visible description of this user, as peers see it */
+    label: string;
+    /** the client that saved last (null only before the first save) */
+    latestUpdate: LatestUpdate|null;
+    /** the document this is the index of */
+    documentID: ObjectID;
     /** List of all the clients of this peer, the retired ones included */
     clients: RemoteClients;
     /** List of all the other peers' clients this peer knows */
@@ -129,16 +143,6 @@ export interface ClientIndex {
     /** the data parts that are saved for this client */
     parts: ClientIndexPart[];
 }
-/**
- * The client index appended with its published url and that of its master index
- */
-export interface RemoteClientIndex extends ClientIndex {
-    /** the url where the client index is published */
-    url: string|null;
-    /** url of the master index */
-    masterIndexUrl: string|null;
-}
-
 export interface ClientIndexPart {
     /** unique identifier of the part, in ascending order */
     id: number;
@@ -146,8 +150,6 @@ export interface ClientIndexPart {
     fromVersion: Version|null;
     /* ends at this version */
     toVersion: Version|null;
-    /** url for remote download of the part */
-    url: string|null;
     /** size in bytes (indicative) */
     size: number;
 }
@@ -173,7 +175,7 @@ export interface ListClientsOptions {
 
 /** A peer (another user sharing the document), as `RemoteSync.listPeers` lists it */
 export interface PeerInfo {
-    /** url of the peer's master index */
+    /** the link to the peer's document */
     url: string;
     /** the peer's own name for themselves (their `saveRemote`'s `label`) */
     label: string;

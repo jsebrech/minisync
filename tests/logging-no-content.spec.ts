@@ -6,6 +6,7 @@ import { createMirror } from "../src/mirror.ts";
 import { RemoteSync } from "../src/storage/remote.ts";
 import { type MemoryFolder, MemoryStore } from "../src/storage/stores/memorystore.ts";
 import { LogKeeper } from "./support/log-keeper.ts";
+import { follow } from "./support/test-utils.ts";
 import { memoryAuthority, MemoryNetwork, memoryTransport } from "./support/memory-transport.ts";
 
 // in every value, key, name and link below
@@ -46,7 +47,7 @@ describe("logging - no content", () => {
         const sync = new RemoteSync(store);
         const names = { clientName: `${SECRET} laptop`, label: `${SECRET} name` };
         const a = minisync.create({ [SECRET]: SECRET, o: { [`${SECRET}2`]: 1 }, l: [SECRET] });
-        const { masterIndexUrl } = (await sync.saveRemote(a, names))!;
+        const link = await sync.share(a, names);
         const b = await sync.createFromRemote(a.getID());
         await sync.saveRemote(b, names);
         await sync.mergeFromRemoteClients(a);
@@ -66,10 +67,10 @@ describe("logging - no content", () => {
         assert.throws(() => a.applyPatch([{ op: "remove", path: `/${SECRET}/nope` }]));
         // peers: one that works, and one that is gone
         const bob = new RemoteSync(new MemoryStore());
-        const c = await bob.createFromUrl(masterIndexUrl!);
+        const c = await bob.createFromUrl(link);
         await bob.saveRemote(c, names);
-        a.addPeer({ url: `memory://${SECRET}/x`, latestUpdate: null, label: SECRET });
-        a.addPeer({ url: (await bob.getMasterIndex(c.getID())).url, latestUpdate: null, label: SECRET });
+        follow(a, { url: `memory://${SECRET}/x`, latestUpdate: null, label: SECRET });
+        follow(a, { url: await bob.share(c), latestUpdate: null, label: SECRET });
         await sync.saveRemote(a, names);
         await sync.mergeFromRemotePeers(a);
         // a client with a file that isn't JSON (its error quotes it), and a store that fails

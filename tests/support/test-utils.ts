@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { Document } from "../../src/document.ts";
 import type { Syncable } from "../../src/syncable.ts";
-import type { AnyWithState } from "../../src/types.ts";
+import type { AnyWithState, Peer } from "../../src/types.ts";
 import { applyOps, type PatchOp } from "../../src/json/patch.ts";
 import { TreeIndex } from "../../src/json/tree.ts";
 
@@ -43,6 +43,11 @@ export function getData(s: Syncable): AnyWithState {
  */
 export function setClientID(document: Document, id: string): void {
     (document as unknown as { setClientID(id: string): void }).setClientID(id);
+}
+
+/** Add a peer that isn't saved yet to a document, without reading its link as `RemoteSync.addPeer` does */
+export function follow(document: Document, peer: Peer): void {
+    document.setPeers([...document.getPeers(), { ...peer, unsaved: true }]);
 }
 
 /**

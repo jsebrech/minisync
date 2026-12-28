@@ -5,7 +5,10 @@ import { Dropbox, type DropboxResponse, type files } from "dropbox";
 import * as minisync from "../../../src/minisync.ts";
 import { compareObjects, getData, typeOf } from "../../support/test-utils.ts";
 import * as storage from "../../../src/storage/index.ts";
-import { ConflictError, DropboxStore } from "../../../src/storage/index.ts";
+import {
+    AccessRequiredError, ConflictError, DropboxStore, isDropboxLink, MemoryStore, RemoteSync
+} from "../../../src/storage/index.ts";
+import { describeStoreContract } from "../../support/store-contract.ts";
 
 // to test, obtain an access token from dropbox
 // see https://www.dropbox.com/developers/reference/oauth-guide
@@ -13,7 +16,23 @@ import { ConflictError, DropboxStore } from "../../../src/storage/index.ts";
 // and run `npm run test:dropbox`
 const accessToken = process.env.DROPBOX_ACCESS_TOKEN;
 
-describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not set" }, () => {
+const skip = !accessToken && "DROPBOX_ACCESS_TOKEN not set";
+
+// one account reads its own links here: reading them with another one is for the browser check
+describeStoreContract("DropboxStore on Dropbox", {
+    createStore: async () => {
+        const dropbox = new Dropbox({ accessToken });
+        // what an earlier run left
+        await dropbox.filesDeleteV2({ path: "/minisync_test_contract" }).catch(() => {});
+        return new DropboxStore(dropbox, "minisync_test_contract");
+    },
+    createUnauthorized: () => new DropboxStore(new Dropbox({ accessToken: "sl.invalid" }), "minisync_test_contract"),
+    otherLinks: ["https://www.dropbox.com/", "https://www.dropbox.com/scl/fi/abc/file.json?rlkey=x"],
+    timeout: 60000,
+    skip
+});
+
+describe("storage - Dropbox", { skip }, () => {
 
     let store: DropboxStore;
     let dbx: Dropbox;
@@ -89,83 +108,30 @@ describe("storage - Dropbox", { skip: !accessToken && "DROPBOX_ACCESS_TOKEN not 
         assert.equal(original.getClientID(), restored.getClientID());
     });
 
-    it("should publish and download public files", { timeout: 7000 }, async () => {
-        const file = await store.putFile({ path: ["path"], fileName: "file", contents: "foo"});
-        const url = file.url;
-        assert.equal(typeof url, "string");
-        assert.equal(await store.canDownloadUrl(url), true);
-        const data = await store.downloadUrl(url);
-        assert.equal(data, "foo");
+    it("should share a document, until it is unshared", { timeout: 60000 }, async () => {
+        const alice = new RemoteSync(store);
+        const bob = new RemoteSync(new MemoryStore(), [store]);
+        const original = minisync.create({ foo: ["A"] });
+        const link = await alice.share(original);
+        assert.equal(isDropboxLink(link), true);
+        const joined = await bob.createFromUrl(link);
+        await bob.saveRemote(joined);
+        original.get("/foo").push("B");
+        await alice.saveRemote(original, { partSizeLimit: 1 });
+        await bob.mergeFromRemotePeers(joined, { onPeerError: (_, error) => { throw error; } });
+        assert.deepEqual(joined.getData(), { foo: ["A", "B"] });
+        assert.equal(await alice.share(original), link);
+        await alice.unshare(original);
+        await assert.rejects(bob.createFromUrl(link), AccessRequiredError);
+        assert.deepEqual((await alice.createFromRemote(original.getID())).getData(), { foo: ["A", "B"] });
     });
 
-    it("should list only the files directly in a folder, and nothing for a missing folder", { timeout: 10000 }, async () => {
-        await putFile("list", "file1", "foo");
-        await putFile("list/sub", "file2", "bar");
-        assert.deepEqual((await store.listFiles(["list"])).map((f) => f.fileName), ["file1"]);
-        assert.deepEqual(await store.listFiles(["no-such-path"]), []);
-    });
-
-    it("should delete a file, and succeed for a missing one", { timeout: 10000 }, async () => {
-        await putFile("delete", "file1", "foo");
-        await store.deleteFile({ path: ["delete"], fileName: "file1" });
-        assert.equal(await store.getFile({ path: ["delete"], fileName: "file1" }), null);
-        await store.deleteFile({ path: ["delete"], fileName: "file1" });
-        await store.deleteFile({ path: ["no-such-path"], fileName: "file1" });
-    });
-
-    describe("conditional writes", () => {
-
-        it("returns a revision when reading and writing, and a write changes it", { timeout: 10000 }, async () => {
-            const file = { path: ["cond"], fileName: "revision" };
-            const written = await store.putFile({ ...file, contents: "foo" });
-            assert.equal(typeof written.revision, "string");
-            const read = await store.getFile(file);
-            assert.equal(read?.revision, written.revision);
-            const rewritten = await store.putFile({ ...file, contents: "bar" });
-            assert.notEqual(rewritten.revision, written.revision);
-        });
-
-        it("writes when the file is still at the revision", { timeout: 10000 }, async () => {
-            const file = { path: ["cond"], fileName: "unchanged" };
-            const written = await store.putFile({ ...file, contents: "foo" });
-            await store.putFile({ ...file, contents: "bar" }, { ifRevision: written.revision });
-            assert.equal((await store.getFile(file))?.contents, "bar");
-        });
-
-        it("refuses a stale revision, and writes nothing", { timeout: 10000 }, async () => {
-            const file = { path: ["cond"], fileName: "stale" };
-            const written = await store.putFile({ ...file, contents: "foo" });
-            await store.putFile({ ...file, contents: "bar" });
-            await assert.rejects(
-                store.putFile({ ...file, contents: "baz" }, { ifRevision: written.revision }), ConflictError);
-            assert.equal((await store.getFile(file))?.contents, "bar");
-        });
-
-        it("refuses a revision when the file was deleted", { timeout: 10000 }, async () => {
-            const file = { path: ["cond"], fileName: "deleted" };
-            const written = await store.putFile({ ...file, contents: "foo" });
-            await dbx.filesDeleteV2({ path: "/" + testRoot + "/cond/deleted" });
-            await assert.rejects(
-                store.putFile({ ...file, contents: "baz" }, { ifRevision: written.revision }), ConflictError);
-            assert.equal(await store.getFile(file), null);
-        });
-
-        it("writes with null only if the file doesn't exist", { timeout: 10000 }, async () => {
-            const file = { path: ["cond"], fileName: "new" };
-            await store.putFile({ ...file, contents: "foo" }, { ifRevision: null });
-            assert.equal((await store.getFile(file))?.contents, "foo");
-            await assert.rejects(store.putFile({ ...file, contents: "bar" }, { ifRevision: null }), ConflictError);
-            assert.equal((await store.getFile(file))?.contents, "foo");
-        });
-
-        it("doesn't report a folder in the way as a conflict", { timeout: 10000 }, async () => {
-            await store.putFile({ path: ["cond", "folder"], fileName: "file", contents: "foo" });
-            const error = await store.putFile({ path: ["cond"], fileName: "folder", contents: "bar" }, { ifRevision: null })
-                .then(() => null, (e: unknown) => e);
-            assert.ok(error, "the write should fail");
-            assert.ok(!(error instanceof ConflictError), "a folder in the way is not a conflict");
-        });
-
+    it("doesn't report a folder in the way as a conflict", { timeout: 10000 }, async () => {
+        await store.putFile({ path: ["cond", "folder"], fileName: "file", contents: "foo" });
+        const error = await store.putFile({ path: ["cond"], fileName: "folder", contents: "bar" }, { ifRevision: null })
+            .then(() => null, (e: unknown) => e);
+        assert.ok(error, "the write should fail");
+        assert.ok(!(error instanceof ConflictError), "a folder in the way is not a conflict");
     });
 
 });

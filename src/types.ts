@@ -41,12 +41,18 @@ export interface LatestUpdate {
 
 /** Description of a peer (user that shares a document) */
 export interface Peer {
-    /** URL to the master index of that peer */
-    url: string|null;
+    /** The link to that peer's document */
+    url: string;
     /** The metadata for the last sync with this peer */
     latestUpdate: LatestUpdate|null;
     /** Human-visible description of this peer (copied from their master index) */
     label: string;
+}
+
+/** A peer in the document's own list */
+export interface DocumentPeer extends Peer {
+    /** true until a save has written this peer to the master index, which has the list that counts */
+    unsaved?: true;
 }
 
 /** State of an object or array in a document (its `_s`) */
@@ -95,7 +101,7 @@ export interface DocumentState extends State {
     /** version-tracking for the versions known by remote clients */
     remote?: ClientState[];
     /** list of known peers we sync with */
-    peers?: Peer[];
+    peers?: DocumentPeer[];
 }
 
 /** the objects removed from an array, by id: the time they were put in the array (a later placement puts them back) */
@@ -177,7 +183,7 @@ export interface ChangesObject {
     /** The changes themselves */
     changes: SentObject|null;
     /** The peers the sending client syncs with, only in a full changes object */
-    peers?: Peer[];
+    peers?: DocumentPeer[];
 }
 
 /** version of the format of everything minisync writes: changes objects and index files (other versions are rejected) */

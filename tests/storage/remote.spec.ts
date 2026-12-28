@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach, mock } from "node:test";
 import { LogKeeper } from "../support/log-keeper.ts";
-import { typeOf } from "../support/test-utils.ts";
+import { follow, typeOf } from "../support/test-utils.ts";
 import * as minisync from "../../src/minisync.ts";
 import type { Document } from "../../src/document.ts";
 import { RemoteSync } from "../../src/storage/remote.ts";
 import { type MemoryFolder, MemoryStore } from "../../src/storage/stores/memorystore.ts";
 import { readFileSync } from "node:fs";
-import { ConflictError, RetiredError } from "../../src/storage/errors.ts";
-import type { FileData, FileHandle, MasterIndex, PutFileOptions, RemoteFileHandle } from "../../src/storage/types.ts";
+import {
+    AccessRequiredError, AuthorizationRequiredError, ConflictError, InvalidPeerError, LinkAccessError, RetiredError,
+    UnsupportedAccessError
+} from "../../src/storage/errors.ts";
+import type { Access, FileData, FileHandle, LinkReader, MasterIndex, PutFileOptions } from "../../src/storage/types.ts";
+
+const byLink: Access = { mode: "link" };
 
 describe("storage - remote sync", () => {
 
@@ -64,7 +69,8 @@ describe("storage - remote sync", () => {
         assert.equal(typeOf(clientEntry), "object");
         assert.equal(clientEntry.label, "Bob");
         assert.equal(typeOf(clientEntry.lastReceived), "string");
-        assert.match(clientEntry.url, /^memory:/);
+        assert.equal(masterIndex.documentID, document.getID());
+        assert.equal(masterIndex.url, null, "a document starts private");
 
         const clientIndex = await sync.getClientIndex(document.getID(), document.getClientID());
         assert.equal(typeOf(clientIndex), "object");
@@ -106,7 +112,6 @@ describe("storage - remote sync", () => {
         assert.equal(clientIndex.parts.length, 1);
         assert.equal(clientIndex.parts[0].id, 0);
         assert.equal(clientIndex.parts[0].toVersion, document.getDocVersion());
-        assert.match(clientIndex.parts[0].url ?? "", /^memory:/);
 
         const partFile = await store.getFile({
             path: ["documents", "document-" + document.getID(), "client-" + document.getClientID()],
@@ -196,8 +201,7 @@ describe("storage - remote sync", () => {
                 pausing.conflictsFor("master-index.json", 3);
                 await assert.rejects(sync.saveRemote(document, { partSizeLimit }), ConflictError);
                 assert.deepEqual(await written(async () => {
-                    const index = await sync.saveRemote(document, { partSizeLimit });
-                    assert.ok(index?.masterIndexUrl);
+                    assert.ok(await sync.saveRemote(document, { partSizeLimit }));
                 }), ["client-index.json", "master-index.json"]);
                 const { clients, latestUpdate } = await sync.getMasterIndex(document.getID());
                 assert.equal(clients[document.getClientID()].lastReceived, document.getDocVersion());
@@ -211,7 +215,7 @@ describe("storage - remote sync", () => {
             const { deviceA, deviceB } = await twoDevices();
             await sync.saveRemote(deviceA);
             await sync.saveRemote(deviceB);
-            deviceA.addPeer(peer);
+            follow(deviceA, peer);
             assert.deepEqual(await written(() => sync.saveRemote(deviceA)), ["master-index.json"]);
             assert.deepEqual((await sync.listPeers(deviceA)).map((p) => p.url), [peer.url]);
             assert.equal((await sync.getMasterIndex(deviceA.getID())).latestUpdate!.clientID, deviceB.getClientID());
@@ -249,6 +253,18 @@ describe("storage - remote sync", () => {
         await sync.saveRemote(client2);
         await sync.mergeFromRemoteClients(client1);
         assert.deepEqual(client1.get("/foo").getData(), ["A", "B", "C"]);
+    });
+
+    it("merges nothing from remote clients for a document that was never saved", async () => {
+        store = new MemoryStore();
+        sync = new RemoteSync(store);
+        const link = await new RemoteSync(new MemoryStore()).share(minisync.create({ foo: ["A"] }));
+        const joined = await sync.createFromUrl(link);
+        const progress: number[] = [];
+        assert.equal(await sync.mergeFromRemoteClients(joined, (p) => progress.push(p)), joined);
+        assert.deepEqual(joined.getData(), { foo: ["A"] });
+        assert.equal(progress.at(-1), 1);
+        assert.deepEqual(store.files, {});
     });
 
     it("minimizes remote calls when merging from remote clients", async () => {
@@ -355,10 +371,10 @@ describe("storage - remote sync", () => {
         const peer2 = { url: "test://peer2/master-index.json", latestUpdate: null, label: "Carol" };
 
         const client1 = minisync.create({foo: ["A"]});
-        client1.addPeer(peer1);
+        follow(client1, peer1);
         await sync.saveRemote(client1);
         // a peer added after the first part, saved in another parts file
-        client1.addPeer(peer2);
+        follow(client1, peer2);
         client1.set("/foo/1", "B");
         await sync.saveRemote(client1, { partSizeLimit: 1 });
 
@@ -374,11 +390,11 @@ describe("storage - remote sync", () => {
 
     it("does not take over the peers of another user when restoring from a url", async () => {
         const client1 = minisync.create({foo: ["A"]});
-        client1.addPeer({ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
-        const clientIndex = await sync.saveRemote(client1);
-        const client2 = await sync.createFromUrl(clientIndex!.masterIndexUrl!);
+        follow(client1, { url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
+        const link = await sync.share(client1);
+        const client2 = await sync.createFromUrl(link);
         // only the peer it was created from
-        assert.deepEqual(client2.getPeers().map((p) => p.url), [clientIndex!.masterIndexUrl]);
+        assert.deepEqual(client2.getPeers().map((p) => p.url), [link]);
     });
 
     it("restores from a url", async () => {
@@ -386,33 +402,30 @@ describe("storage - remote sync", () => {
         await sync.saveRemote(client1);
         client1.set("/foo/1", "B");
         // vreates another parts file, containing only B
-        const clientIndex = await sync.saveRemote(client1, { partSizeLimit: 1 });
-        assert.notEqual(clientIndex, null);
-        // construct a new client from the published url
-        const client2 = await sync.createFromUrl(clientIndex!.masterIndexUrl!);
+        const link = await sync.share(client1, { partSizeLimit: 1 });
+        // construct a new client from the link
+        const client2 = await sync.createFromUrl(link);
         assert.deepEqual(client2.getData(), client1.getData());
     });
 
     it("merges from remote peers", async () => {
-        const peer1 = new TestStore();
-        const peer2 = new TestStore();
+        const peer1 = new MemoryStore();
+        const peer2 = new MemoryStore();
         const sync1 = new RemoteSync(peer1);
         const sync2 = new RemoteSync(peer2);
 
         const client1 = minisync.create({foo: ["A"]});
-        const published = await sync1.saveRemote(client1);
-        assert.notEqual(published, null);
+        const link1 = await sync1.share(client1);
 
         // should be identical
-        const client2 = await sync2.createFromUrl(published!.masterIndexUrl!);
+        const client2 = await sync2.createFromUrl(link1);
         assert.deepEqual(client2.get("/foo").getData(), ["A"]);
-        const client2Index = await sync2.saveRemote(client2);
+        const link2 = await sync2.share(client2);
         const peer2Index = await sync2.getMasterIndex(client2.getID());
-        assert.notEqual(client2Index, null);
 
         // make client1 aware of the other peer
-        client1.addPeer({
-            url: client2Index!.masterIndexUrl,
+        follow(client1, {
+            url: link2,
             latestUpdate: peer2Index.latestUpdate,
             label: peer2Index.label
         });
@@ -436,9 +449,9 @@ describe("storage - remote sync", () => {
         let peerSync: RemoteSync;
 
         beforeEach(() => {
-            store = new TestStore();
+            store = new MemoryStore();
             sync = new RemoteSync(store);
-            peerSync = new RemoteSync(new TestStore());
+            peerSync = new RemoteSync(new MemoryStore());
         });
 
         /** the recipe of the readme: a new client from a full snapshot, saved locally (not here), then remotely */
@@ -452,15 +465,15 @@ describe("storage - remote sync", () => {
 
         it("lets readers that are up to date or behind, and a peer, converge, and readers skip the old id", async () => {
             const old = minisync.create({ rows: ["A"] });
-            const published = await sync.saveRemote(old);
+            const link = await sync.share(old);
             const upToDate = await sync.createFromRemote(old.getID());
             await sync.saveRemote(upToDate);
             const behind = await sync.createFromRemote(old.getID());
             await sync.saveRemote(behind);
-            const peer = await peerSync.createFromUrl(published!.masterIndexUrl!);
-            const peerIndex = await peerSync.saveRemote(peer);
+            const peer = await peerSync.createFromUrl(link);
+            const peerLink = await peerSync.share(peer);
             // the old id knows the peer: the full snapshot of the rejoin carries it over
-            old.addPeer({ url: peerIndex!.masterIndexUrl!, latestUpdate: null, label: "Peer" });
+            follow(old, { url: peerLink, latestUpdate: null, label: "Peer" });
             // the old id saves more parts, which the up-to-date reader and the peer read, and the one behind doesn't
             for (const row of ["B", "C"]) {
                 old.get("/rows").push(row);
@@ -584,7 +597,7 @@ describe("storage - remote sync", () => {
 
         it("keeps a peer that a later save doesn't know, and that save's document gets it (case 5)", async () => {
             const { deviceA, deviceB } = await twoDevices();
-            deviceA.addPeer(peerP);
+            follow(deviceA, peerP);
             await sync.saveRemote(deviceA);
             await sync.saveRemote(deviceB);
             assert.deepEqual((await masterIndex(deviceA)).peers.map((p) => p.url), [peerP.url]);
@@ -593,8 +606,8 @@ describe("storage - remote sync", () => {
 
         it("keeps both peers when two devices add different ones at the same time (case 6)", async () => {
             const { deviceA, deviceB } = await twoDevices();
-            deviceA.addPeer(peerP);
-            deviceB.addPeer(peerQ);
+            follow(deviceA, peerP);
+            follow(deviceB, peerQ);
             const paused = pausing.pauseAfterReading("master-index.json");
             const saveA = sync.saveRemote(deviceA);
             await paused.reached;
@@ -602,17 +615,6 @@ describe("storage - remote sync", () => {
             paused.resume();
             await saveA;
             assert.deepEqual((await masterIndex(deviceA)).peers.map((p) => p.url).sort(), [peerP.url, peerQ.url].sort());
-        });
-
-        it("keeps the newer latestUpdate of a peer", async () => {
-            const { deviceA, deviceB } = await twoDevices();
-            const older = { clientID: "X", updated: "2026-01-01T00:00:00.000Z", version: "1" };
-            const newer = { clientID: "X", updated: "2026-02-01T00:00:00.000Z", version: "2" };
-            deviceA.addPeer({ ...peerP, latestUpdate: newer });
-            deviceB.addPeer({ ...peerP, latestUpdate: older });
-            await sync.saveRemote(deviceA);
-            await sync.saveRemote(deviceB);
-            assert.deepEqual((await masterIndex(deviceA)).peers.map((p) => p.latestUpdate), [newer]);
         });
 
         describe("two writers under the same client id (case 8)", () => {
@@ -734,7 +736,7 @@ describe("storage - remote sync", () => {
             const plain = new PausingStore({}, { revisions: false, enforce: false });
             sync = new RemoteSync(plain);
             const { deviceA, deviceB } = await twoDevices();
-            deviceA.addPeer(peerP);
+            follow(deviceA, peerP);
             await sync.saveRemote(deviceA);
             await sync.saveRemote(deviceB);
             deviceB.get("/foo").push("B");
@@ -765,11 +767,11 @@ describe("storage - remote sync", () => {
 
         let alice: RemoteSync;
         let bob: RemoteSync;
-        let bobStore: TestStore;
+        let bobStore: MemoryStore;
 
         beforeEach(() => {
-            alice = new RemoteSync(new TestStore());
-            bobStore = new TestStore();
+            alice = new RemoteSync(new MemoryStore());
+            bobStore = new MemoryStore();
             bob = new RemoteSync(bobStore);
         });
 
@@ -778,10 +780,10 @@ describe("storage - remote sync", () => {
         /** Alice shares a document with Bob, who saved it */
         async function shared(label = "Alice") {
             const { deviceA: aliceDoc } = await twoDevices();
-            const published = await alice.saveRemote(aliceDoc, { label });
-            const bobDoc = await bob.createFromUrl(published!.masterIndexUrl!);
+            const aliceUrl = await alice.share(aliceDoc, { label });
+            const bobDoc = await bob.createFromUrl(aliceUrl);
             await bob.saveRemote(bobDoc);
-            return { aliceDoc, bobDoc, aliceUrl: published!.masterIndexUrl! };
+            return { aliceDoc, bobDoc, aliceUrl };
         }
 
         it("keeps the user's label, '' at first, until a save with another one", async () => {
@@ -899,12 +901,11 @@ describe("storage - remote sync", () => {
 
         it("lists the saved peers with their labels", async () => {
             const { deviceA } = await twoDevices();
-            deviceA.addPeer({ url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
-            deviceA.addPeer({ url: null, latestUpdate: null, label: "nowhere" });
+            follow(deviceA, { url: "test://peer1/master-index.json", latestUpdate: null, label: "Bob" });
             // not saved yet
             assert.deepEqual(await alice.listPeers(deviceA), []);
             await alice.saveRemote(deviceA);
-            deviceA.addPeer({ url: "test://peer2/master-index.json", latestUpdate: null, label: "Carol" });
+            follow(deviceA, { url: "test://peer2/master-index.json", latestUpdate: null, label: "Carol" });
             assert.deepEqual(await alice.listPeers(deviceA), [{ url: "test://peer1/master-index.json", label: "Bob" }]);
         });
     });
@@ -925,10 +926,10 @@ describe("storage - remote sync", () => {
 
     });
 
-    it("syncs a user's devices through a store whose urls can't be downloaded", async () => {
+    it("syncs a user's devices without sharing the document", async () => {
         store = new MemoryStore();
-        mock.method(store, "canDownloadUrl", async () => false);
-        mock.method(store, "downloadUrl", async () => { throw new Error("no access"); });
+        const calls = ["shareFolder", "isValidLink", "getLinkedFile"] as const;
+        const mocks = calls.map((name) => mock.method(store, name));
         sync = new RemoteSync(store);
         const { deviceA, deviceB } = await twoDevices();
         await sync.saveRemote(deviceA);
@@ -940,6 +941,8 @@ describe("storage - remote sync", () => {
         await sync.saveRemote(deviceB);
         await sync.mergeFromRemoteClients(deviceA);
         assert.deepEqual(deviceA.get("/foo").getData(), ["A", "B", "C"]);
+        assert.equal(await sync.getSharedLink(deviceA.getID()), null);
+        for (const { mock } of mocks) assert.equal(mock.callCount(), 0);
     });
 
     describe("merging a client with several parts", () => {
@@ -949,19 +952,6 @@ describe("storage - remote sync", () => {
 
         const folder = () => ["documents", "document-" + writer.getID(), "client-" + writer.getClientID()];
         const rows = () => reader.get("/rows").getData();
-        /** removes the url of the writer's second part from its client index */
-        const removePartUrl = async () => {
-            const handle = { path: folder(), fileName: "client-index.json" };
-            const clientIndex = JSON.parse((await store.getFile(handle))!.contents);
-            const url = clientIndex.parts[1].url;
-            clientIndex.parts[1].url = null;
-            await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
-            return async () => {
-                clientIndex.parts[1].url = url;
-                await store.putFile({ ...handle, contents: JSON.stringify(clientIndex) });
-            };
-        };
-
         /** the reader has the writer's first part ("A"), and not the second ("B") and third ("C") */
         beforeEach(async () => {
             store = new MemoryStore();
@@ -986,25 +976,20 @@ describe("storage - remote sync", () => {
             assert.deepEqual(rows(), ["A", "B", "C"]);
         });
 
-        it("doesn't need the url of a part of the user's own client", async () => {
-            await removePartUrl();
-            await sync.mergeFromRemoteClients(reader);
-            assert.deepEqual(rows(), ["A", "B", "C"]);
-        });
-
-        it("skips a peer's client with a part without a url, instead of applying the parts after the gap", async () => {
-            const { url } = await store.putFile((await store.getFile({
-                path: ["documents", "document-" + writer.getID()], fileName: "master-index.json"
-            }))!);
-            const readerSync = new RemoteSync(new MemoryStore(), [store]);
-            reader.addPeer({ url, label: "Writer", latestUpdate: null });
+        it("skips a peer with a missing part file too, and doesn't join them", async () => {
+            const link = await sync.share(writer);
+            const readerSync = new RemoteSync(new MemoryStore());
+            follow(reader, { url: link, label: "Writer", latestUpdate: null });
             await readerSync.saveRemote(reader);
-            const restorePartUrl = await removePartUrl();
+            const part = (await store.getFile({ path: folder(), fileName: "part-00000001.json" }))!;
+            await store.deleteFile(part);
             await readerSync.mergeFromRemotePeers(reader);
             assert.deepEqual(rows(), ["A"]);
-            await restorePartUrl();
+            await assert.rejects(readerSync.createFromUrl(link), /missing/);
+            await store.putFile(part);
             await readerSync.mergeFromRemotePeers(reader);
             assert.deepEqual(rows(), ["A", "B", "C"]);
+            assert.deepEqual((await readerSync.createFromUrl(link)).getData(), { rows: ["A", "B", "C"] });
         });
 
     });
@@ -1071,12 +1056,12 @@ describe("storage - remote sync", () => {
 
         for (const version of [1, 3, undefined]) {
             it(`refuses to restore from a file in version ${version}`, async () => {
+                const url = await sync.share(document);
                 for (const [path, fileName] of [
                     [folder(document), "master-index.json"],
                     [folder(document, document), "client-index.json"],
                     [folder(document, document), "part-00000000.json"],
                 ] as const) {
-                    const url = (await sync.getMasterIndex(document.getID())).url!;
                     await setVersion(path, fileName, version);
                     await assert.rejects(sync.createFromRemote(document.getID()), incompatible(version), fileName);
                     await assert.rejects(sync.createFromUrl(url), incompatible(version), fileName);
@@ -1146,20 +1131,20 @@ describe("storage - remote sync", () => {
         }
 
         it("a merge skips only the peer with unreadable files", async () => {
-            const url = (await sync.getMasterIndex(document.getID())).url!;
+            const url = await sync.share(document);
             for (const fileName of ["master-index.json", "client-index.json", "part-00000000.json"]) {
                 const mine = await sync.createFromUrl(url);
                 const peers: { store: MemoryStore, document: Document }[] = [];
                 for (const name of ["bob", "carol"]) {
                     const theirStore = new MemoryStore();
-                    const theirs = await new RemoteSync(theirStore, [theirStore, store]).createFromUrl(url);
+                    const theirs = await new RemoteSync(theirStore).createFromUrl(url);
                     theirs.set("/" + name, true);
-                    const saved = await new RemoteSync(theirStore).saveRemote(theirs);
-                    mine.addPeer({ url: saved!.masterIndexUrl, label: name, latestUpdate: null });
+                    const link = await new RemoteSync(theirStore).share(theirs);
+                    follow(mine, { url: link, label: name, latestUpdate: null });
                     peers.push({ store: theirStore, document: theirs });
                 }
                 const myStore = new MemoryStore();
-                const mySync = new RemoteSync(myStore, [myStore, store]);
+                const mySync = new RemoteSync(myStore);
                 await mySync.saveRemote(mine);
                 const [bob] = peers;
                 const path = folder(bob.document, fileName === "master-index.json" ? undefined : bob.document);
@@ -1176,9 +1161,9 @@ describe("storage - remote sync", () => {
     it("skips a peer whose index is another type of file, without its contents in the error", async () => {
         const theirStore = new MemoryStore();
         const theirs = minisync.create({ foo: "s3cret" });
-        const url = (await new RemoteSync(theirStore).saveRemote(theirs))!.masterIndexUrl!;
+        const url = await new RemoteSync(theirStore).share(theirs);
         store = new MemoryStore();
-        sync = new RemoteSync(store, [store, theirStore]);
+        sync = new RemoteSync(store);
         const mine = await sync.createFromUrl(url);
         await sync.saveRemote(mine);
         theirs.set("/bar", 1);
@@ -1190,17 +1175,634 @@ describe("storage - remote sync", () => {
         const log = new LogKeeper();
         try {
             for (const [handle, message] of [
-                [{ path: clientPath, fileName: "client-index.json" }, "Error: not a client index file"],
-                [{ path, fileName: "master-index.json" }, "Error: not a master index file"],
+                [{ path: clientPath, fileName: "client-index.json" }, /not a client index file$/],
+                [{ path, fileName: "master-index.json" }, /not a master index file$/],
             ] as const) {
                 await theirStore.putFile({ ...handle, contents: part });
                 await sync.mergeFromRemotePeers(mine);
-                assert.equal(String(log.last("remote: skipped").error), message);
+                const error = String(log.last("remote: skipped").error);
+                assert.match(error, message);
+                assert.ok(!error.includes("s3cret"));
             }
         } finally {
             log.stop();
         }
         assert.deepEqual(mine.getData(), { foo: "s3cret" });
+    });
+
+    describe("sharing", () => {
+
+        let pausing: PausingStore;
+        let alice: RemoteSync;
+        let bob: RemoteSync;
+        /** Alice's two devices */
+        let a: Document;
+        let a2: Document;
+
+        const pathOf = (document: Document, client?: Document) =>
+            ["documents", "document-" + document.getID(), ...(client ? ["client-" + client.getClientID()] : [])];
+        const refused = (link: string, attempts = 1) => (error: unknown) => {
+            assert.ok(error instanceof AccessRequiredError, String(error));
+            assert.equal(error.link, link);
+            assert.equal(error.attempts.length, attempts);
+            assert.ok(!String(error).includes(link), "the link gives access, and isn't in the message");
+            return true;
+        };
+        const peerErrors = async (document: Document) => {
+            const errors: [string, unknown][] = [];
+            await bob.mergeFromRemotePeers(document, { onPeerError: (link, error) => errors.push([link, error]) });
+            return errors;
+        };
+
+        beforeEach(async () => {
+            pausing = new PausingStore();
+            alice = new RemoteSync(pausing);
+            bob = new RemoteSync(new MemoryStore());
+            ({ deviceA: a, deviceB: a2 } = await twoDevices());
+        });
+
+        it("a document is private until it is shared, and its link stays the same", async () => {
+            assert.equal(await alice.getSharedLink(a.getID()), null, "never saved");
+            await alice.saveRemote(a);
+            assert.equal(await alice.getSharedLink(a.getID()), null);
+            const link = await alice.share(a);
+            assert.equal(await alice.getSharedLink(a.getID()), link);
+            const writes = pausing.writesOf("master-index.json");
+            assert.equal(await alice.share(a), link);
+            assert.equal(pausing.writesOf("master-index.json"), writes, "nothing to write");
+            assert.deepEqual((await bob.createFromUrl(link)).getData(), { foo: ["A"] });
+        });
+
+        it("the index files have no other links", async () => {
+            const link = await alice.share(a);
+            const files = JSON.stringify(pausing.files);
+            assert.equal(files.split("memory:").length, 2);
+            assert.ok(files.includes(link));
+        });
+
+        it("shares every device's saves, and stays shared after a save, a rename and a retirement", async () => {
+            const link = await alice.share(a);
+            const b = await bob.createFromUrl(link);
+            await bob.saveRemote(b);
+            // a device that never shared makes the latest save
+            a2.get("/foo").push("B");
+            await alice.saveRemote(a2);
+            await bob.mergeFromRemotePeers(b);
+            assert.deepEqual(b.get("/foo").getData(), ["A", "B"]);
+            await alice.saveRemote(a2, { clientName: "Phone", label: "Alice" });
+            await alice.mergeFromRemoteClients(a);
+            a.get("/foo").push("C");
+            await alice.saveRemote(a);
+            await alice.retireClient(a, a2.getClientID());
+            await alice.deleteRetiredClient(a, a2.getClientID());
+            assert.equal(await alice.getSharedLink(a.getID()), link);
+            assert.deepEqual(await peerErrors(b), []);
+            assert.deepEqual(b.get("/foo").getData(), ["A", "B", "C"]);
+            assert.deepEqual((await bob.listPeers(b)).map((peer) => peer.label), ["Alice"]);
+        });
+
+        it("saves unsaved edits first, with the options of a save", async () => {
+            await alice.saveRemote(a);
+            a.get("/foo").push("B");
+            const link = await alice.share(a, { label: "Alice", clientName: "Laptop" });
+            const b = await bob.createFromUrl(link);
+            assert.deepEqual(b.getData(), { foo: ["A", "B"] });
+            assert.deepEqual(b.getPeers().map((peer) => [peer.url, peer.label]), [[link, "Alice"]]);
+            assert.equal((await alice.listClients(a))[0].label, "Laptop");
+        });
+
+        it("writes no part without unsaved edits", async () => {
+            await alice.saveRemote(a);
+            await alice.share(a);
+            assert.equal(pausing.writesOf("part-00000000.json"), 1);
+            assert.equal(pausing.writesOf("client-index.json"), 1);
+        });
+
+        it("shares nothing if the save fails", async () => {
+            const shareFolder = mock.method(pausing, "shareFolder");
+            pausing.conflictsFor("master-index.json", 3);
+            await assert.rejects(alice.share(a), ConflictError);
+            assert.equal(shareFolder.mock.callCount(), 0);
+        });
+
+        it("gives the store's error if it can't share, and the document stays private", async () => {
+            mock.method(pausing, "shareFolder", async () => { throw new UnsupportedAccessError("not here"); });
+            await assert.rejects(alice.share(a), UnsupportedAccessError);
+            assert.equal(await alice.getSharedLink(a.getID()), null);
+        });
+
+        it("asks the store for access by link, unless given another access", async () => {
+            const shareFolder = mock.method(pausing, "shareFolder");
+            await alice.share(a);
+            const other = { mode: "other" } as unknown as Access;
+            await assert.rejects(alice.share(a, { access: other }), UnsupportedAccessError);
+            assert.deepEqual(shareFolder.mock.calls.map((call) => call.arguments[1]), [byLink, other]);
+        });
+
+        it("gives a working link again after it was turned off outside of minisync", async () => {
+            const link = await alice.share(a);
+            await pausing.unshareFolder(pathOf(a));
+            const again = await alice.share(a);
+            assert.notEqual(again, link);
+            assert.equal(await alice.getSharedLink(a.getID()), again);
+            assert.deepEqual((await bob.createFromUrl(again)).getData(), { foo: ["A"] });
+        });
+
+        it("stays shared when another device saves at the same time", async () => {
+            await alice.saveRemote(a);
+            const paused = pausing.pauseAfterReading("master-index.json");
+            const saving = alice.saveRemote(a2);
+            await paused.reached;
+            const link = await new RemoteSync(pausing).share(a);
+            paused.resume();
+            await saving;
+            assert.equal(await alice.getSharedLink(a.getID()), link);
+            assert.equal((await alice.listClients(a)).length, 2);
+        });
+
+        describe("unshare", () => {
+
+            it("turns off the link and stops following, and the user's devices still sync", async () => {
+                const link = await alice.share(a);
+                const b = await bob.createFromUrl(link);
+                follow(a, { url: await bob.share(b), label: "Bob", latestUpdate: null });
+                await alice.saveRemote(a);
+
+                await alice.unshare(a);
+
+                assert.equal(await alice.getSharedLink(a.getID()), null);
+                assert.deepEqual(await alice.listPeers(a), []);
+                assert.deepEqual(a.getPeers(), []);
+                await assert.rejects(bob.createFromUrl(link), refused(link));
+                assert.deepEqual((await peerErrors(b)).map(([url]) => url), [link]);
+                b.get("/foo").push("B");
+                await bob.saveRemote(b);
+                await alice.mergeFromRemotePeers(a);
+                assert.deepEqual(a.get("/foo").getData(), ["A"]);
+
+                a.get("/foo").push("C");
+                await alice.saveRemote(a);
+                await alice.mergeFromRemoteClients(a2);
+                assert.deepEqual(a2.get("/foo").getData(), ["A", "C"]);
+            });
+
+            it("works for a document that follows others and was never shared, and writes nothing when done", async () => {
+                follow(a, { url: "memory://9/folder?share=1", label: "Bob", latestUpdate: null });
+                await alice.saveRemote(a);
+                await alice.unshare(a);
+                assert.deepEqual(await alice.listPeers(a), []);
+                const writes = pausing.writesOf("master-index.json");
+                await alice.unshare(a);
+                assert.equal(pausing.writesOf("master-index.json"), writes);
+            });
+
+            it("writes no files for a document that was never saved", async () => {
+                follow(a, { url: "memory://9/folder?share=1", label: "Bob", latestUpdate: null });
+                await alice.unshare(a);
+                assert.deepEqual(a.getPeers(), []);
+                assert.deepEqual(pausing.files, {});
+            });
+
+            it("is finished by calling it again after it failed halfway", async () => {
+                const link = await alice.share(a);
+                pausing.conflictsFor("master-index.json", 3);
+                await assert.rejects(alice.unshare(a), ConflictError);
+                // it looks shared, but is private
+                assert.equal(await alice.getSharedLink(a.getID()), link);
+                await assert.rejects(bob.createFromUrl(link), refused(link));
+                await alice.unshare(a);
+                assert.equal(await alice.getSharedLink(a.getID()), null);
+            });
+
+            it("stays private when another device saves at the same time", async () => {
+                await alice.share(a);
+                const paused = pausing.pauseAfterReading("master-index.json");
+                const saving = alice.saveRemote(a2);
+                await paused.reached;
+                await new RemoteSync(pausing).unshare(a);
+                paused.resume();
+                await saving;
+                assert.equal(await alice.getSharedLink(a.getID()), null);
+            });
+
+            it("stops following on both devices when they unshare at the same time", async () => {
+                for (const document of [a, a2]) {
+                    follow(document, { url: "memory://9/folder?share=1", label: "Bob", latestUpdate: null });
+                }
+                await alice.share(a);
+                const paused = pausing.pauseAfterReading("master-index.json");
+                const unsharing = alice.unshare(a);
+                await paused.reached;
+                await new RemoteSync(pausing).unshare(a2);
+                paused.resume();
+                await unsharing;
+                assert.deepEqual([a.getPeers(), a2.getPeers()], [[], []]);
+                assert.deepEqual(await alice.listPeers(a), []);
+            });
+
+            it("can turn off a link that another device makes meanwhile, and sharing again works", async () => {
+                const other = new RemoteSync(pausing);
+                await alice.share(a);
+                await other.saveRemote(a2);
+                const paused = pausing.pauseAfterReading("master-index.json");
+                const unsharing = alice.unshare(a);
+                await paused.reached;
+                await other.unshare(a2);
+                follow(a2, { url: "memory://9/folder?share=1", label: "Bob", latestUpdate: null });
+                const link = await other.share(a2);
+                paused.resume();
+                await unsharing;
+                // private, while the master index still has the other device's link and peers
+                assert.equal(await other.getSharedLink(a.getID()), link);
+                assert.equal((await other.listPeers(a)).length, 1);
+                assert.deepEqual(a.getPeers(), (await other.getMasterIndex(a.getID())).peers);
+                await assert.rejects(bob.createFromUrl(link), refused(link));
+                const again = await other.share(a2);
+                assert.deepEqual((await bob.createFromUrl(again)).getData(), { foo: ["A"] });
+            });
+
+            it("sharing again gives a peer every edit made in between, and keeps its own", async () => {
+                const b = await bob.createFromUrl(await alice.share(a));
+                await bob.saveRemote(b);
+                await alice.unshare(a);
+                b.set("/bob", true);
+                for (const value of ["B", "C", "D"]) {
+                    a.get("/foo").push(value);
+                    await alice.saveRemote(a, { partSizeLimit: 1 });
+                }
+                // and from a device that Bob never saw, which saves last
+                await alice.mergeFromRemoteClients(a2);
+                a2.set("/phone", true);
+                await alice.saveRemote(a2);
+                const link = await alice.share(a2);
+                follow(b, { url: link, label: "Alice", latestUpdate: null });
+                await bob.saveRemote(b);
+                await bob.mergeFromRemotePeers(b);
+                assert.deepEqual(b.getData(), { foo: ["A", "B", "C", "D"], phone: true, bob: true });
+            });
+
+        });
+
+        describe("following", () => {
+
+            const urls = (document: Document) => document.getPeers().map((peer) => peer.url);
+            const saved = async (sync: RemoteSync, document: Document) =>
+                (await sync.listPeers(document)).map((peer) => peer.url);
+            /** another user who joined Alice's document, and shares it too */
+            const joined = async (aliceLink: string, label: string) => {
+                const sync = new RemoteSync(new MemoryStore());
+                const document = await sync.createFromUrl(aliceLink);
+                return { sync, document, link: await sync.share(document, { label }) };
+            };
+            const invalid = (link: string, reason: string) => (error: unknown) => {
+                assert.ok(error instanceof InvalidPeerError, String(error));
+                assert.deepEqual([error.link, error.reason], [link, reason]);
+                assert.ok(!String(error).includes(link), "the link gives access, and isn't in the message");
+                return true;
+            };
+
+            it("addPeer follows someone right away, also on the user's other devices", async () => {
+                const { sync, document: b, link } = await joined(await alice.share(a), "Bob");
+                await alice.saveRemote(a2);
+                b.set("/bob", 1);
+                await sync.saveRemote(b);
+                const parts = pausing.writesOf("part-00000000.json");
+                await alice.addPeer(a, link);
+                assert.equal(pausing.writesOf("part-00000000.json"), parts, "it saves only the peer");
+                assert.deepEqual(await alice.listPeers(a2), [{ url: link, label: "Bob" }]);
+                for (const device of [a, a2]) {
+                    await alice.mergeFromRemotePeers(device);
+                    assert.equal(device.get("/bob"), 1);
+                }
+                // the other device's document gets the peer at its next save
+                await alice.saveRemote(a2);
+                assert.deepEqual([urls(a), urls(a2)], [[link], [link]]);
+            });
+
+            it("addPeer again gives one peer, and works again after unshare", async () => {
+                const { link } = await joined(await alice.share(a), "Bob");
+                await alice.addPeer(a, link);
+                await alice.addPeer(a, link);
+                assert.deepEqual(await saved(alice, a), [link]);
+                await alice.unshare(a);
+                assert.deepEqual(await saved(alice, a), []);
+                await alice.addPeer(a, link);
+                assert.deepEqual([await saved(alice, a), urls(a)], [[link], [link]]);
+            });
+
+            it("addPeer on two devices at the same time keeps both peers", async () => {
+                const aliceLink = await alice.share(a);
+                await alice.saveRemote(a2);
+                const b = await joined(aliceLink, "Bob");
+                const c = await joined(aliceLink, "Carol");
+                const paused = pausing.pauseAfterReading("master-index.json");
+                const adding = alice.addPeer(a, b.link);
+                await paused.reached;
+                await new RemoteSync(pausing).addPeer(a2, c.link);
+                paused.resume();
+                await adding;
+                assert.deepEqual((await saved(alice, a)).sort(), [b.link, c.link].sort());
+                assert.deepEqual(urls(a).sort(), [b.link, c.link].sort());
+            });
+
+            it("addPeer for a document that was never saved writes nothing, and the first save does", async () => {
+                const { sync, document: b, link } = await joined(await new RemoteSync(new MemoryStore()).share(a), "Bob");
+                b.set("/bob", 1);
+                await sync.saveRemote(b);
+                await alice.addPeer(a, link);
+                assert.deepEqual(pausing.files, {});
+                await alice.mergeFromRemotePeers(a);
+                assert.equal(a.get("/bob"), 1);
+                await alice.saveRemote(a);
+                assert.deepEqual(await saved(alice, a), [link]);
+            });
+
+            it("a peer added during a first save is kept", async () => {
+                const { link } = await joined(await new RemoteSync(new MemoryStore()).share(a), "Bob");
+                // while the save writes the master index, which doesn't exist yet
+                const putFile = pausing.putFile.bind(pausing);
+                let added = false;
+                pausing.putFile = async (file, options) => {
+                    if (file.fileName === "master-index.json" && !added) {
+                        added = true;
+                        await alice.addPeer(a, link);
+                    }
+                    return putFile(file, options);
+                };
+                await alice.saveRemote(a);
+                assert.deepEqual([await saved(alice, a), urls(a)], [[], [link]]);
+                await alice.saveRemote(a);
+                assert.deepEqual([await saved(alice, a), urls(a)], [[link], [link]]);
+            });
+
+            it("addPeer replaces the old link of the same person, and not that of someone else", async () => {
+                const aliceLink = await alice.share(a);
+                const b = await joined(aliceLink, "Bob");
+                const c = await joined(aliceLink, "Carol");
+                await alice.addPeer(a, b.link);
+                await alice.addPeer(a, c.link);
+                await b.sync.unshare(b.document);
+                // the client that Alice knows of is retired in the meantime
+                const phone = await b.sync.createFromRemote(a.getID());
+                phone.set("/phone", 1);
+                await b.sync.saveRemote(phone);
+                await b.sync.retireClient(phone, b.document.getClientID());
+                const again = await b.sync.share(phone, { label: "Bob B." });
+                assert.notEqual(again, b.link);
+                await alice.addPeer(a, again);
+                assert.deepEqual(await alice.listPeers(a),
+                    [{ url: again, label: "Bob B." }, { url: c.link, label: "Carol" }]);
+                assert.deepEqual(urls(a), [again, c.link]);
+                await alice.mergeFromRemotePeers(a);
+                assert.equal(a.get("/phone"), 1);
+            });
+
+            it("addPeer replaces the link that a document was just created from", async () => {
+                const link = await alice.share(a);
+                const phone = await bob.createFromUrl(link);
+                const laptop = await bob.createFromUrl(link);
+                await alice.unshare(a);
+                const again = await alice.share(a);
+                // before and after there is a master index
+                await bob.addPeer(phone, again);
+                assert.deepEqual(urls(phone), [again]);
+                await bob.saveRemote(phone);
+                await bob.addPeer(laptop, again);
+                await bob.saveRemote(laptop);
+                assert.deepEqual([await saved(bob, laptop), urls(laptop)], [[again], [again]]);
+            });
+
+            it("addPeer throws for a link that can't be read or followed, and changes nothing", async () => {
+                const aliceLink = await alice.share(a);
+                const { link } = await joined(aliceLink, "Bob");
+                await alice.addPeer(a, link);
+                await alice.saveRemote(a2);
+                const other = await bob.share(minisync.create({ foo: ["A"] }));
+                const dead = "memory://0/folder?share=1";
+                const files = JSON.stringify(pausing.files);
+                for (const document of [a, a2]) {
+                    await assert.rejects(alice.addPeer(document, dead), refused(dead));
+                    await assert.rejects(alice.addPeer(document, other), invalid(other, "other-document"));
+                    await assert.rejects(alice.addPeer(document, aliceLink), invalid(aliceLink, "own-link"));
+                    assert.deepEqual(urls(document), [link]);
+                }
+                // a device that isn't listed yet
+                const a3 = await alice.createFromRemote(a.getID());
+                await assert.rejects(alice.addPeer(a3, aliceLink), invalid(aliceLink, "own-link"));
+                assert.equal(JSON.stringify(pausing.files), files);
+                // the document's own client, in a store that doesn't have the document
+                await assert.rejects(bob.addPeer(a, aliceLink), invalid(aliceLink, "own-link"));
+            });
+
+            it("addPeer throws a RetiredError for a retired client", async () => {
+                const { link } = await joined(await alice.share(a), "Bob");
+                await alice.saveRemote(a2);
+                await alice.mergeFromRemoteClients(a);
+                await alice.saveRemote(a);
+                await alice.retireClient(a, a2.getClientID());
+                await assert.rejects(alice.addPeer(a2, link), RetiredError);
+                assert.deepEqual([urls(a2), await saved(alice, a)], [[], []]);
+            });
+
+            it("a device that still has the peers doesn't put them back after unshare on another", async () => {
+                const link = await alice.share(a);
+                const phone = await bob.createFromUrl(link);
+                await bob.saveRemote(phone);
+                const laptop = await bob.createFromRemote(phone.getID());
+                await bob.saveRemote(laptop);
+                assert.deepEqual(urls(laptop), [link]);
+                await bob.unshare(phone);
+
+                a.set("/alice", 1);
+                await alice.saveRemote(a);
+                await bob.mergeFromRemotePeers(laptop);
+                assert.equal(laptop.get("/alice"), undefined);
+                // without changes, and with
+                await bob.saveRemote(laptop);
+                assert.deepEqual([await saved(bob, laptop), urls(laptop)], [[], []]);
+                laptop.set("/laptop", 1);
+                await bob.saveRemote(laptop);
+                // the phone added the peer from the link: that was saved, so it isn't added again
+                phone.set("/phone", 1);
+                await bob.saveRemote(phone);
+                assert.deepEqual(await saved(bob, laptop), []);
+                await bob.mergeFromRemoteClients(laptop);
+                assert.deepEqual(laptop.getData(), { foo: ["A"], laptop: 1, phone: 1 });
+            });
+
+            it("a peer that was saved isn't added again after unshare on another device", async () => {
+                const phone = await bob.createFromUrl(await alice.share(a));
+                await bob.saveRemote(phone);
+                const laptop = await bob.createFromRemote(phone.getID());
+                await bob.unshare(laptop);
+                phone.set("/phone", 1);
+                await bob.saveRemote(phone);
+                assert.deepEqual([await saved(bob, phone), urls(phone)], [[], []]);
+            });
+
+            it("the peers stay cleared when another device saves during unshare", async () => {
+                const store = new PausingStore();
+                bob = new RemoteSync(store);
+                const phone = await bob.createFromUrl(await alice.share(a));
+                await bob.saveRemote(phone);
+                const laptop = await bob.createFromRemote(phone.getID());
+                const paused = store.pauseAfterReading("master-index.json");
+                laptop.set("/laptop", 1);
+                const saving = bob.saveRemote(laptop);
+                await paused.reached;
+                await new RemoteSync(store).unshare(phone);
+                paused.resume();
+                await saving;
+                assert.deepEqual([await saved(bob, phone), urls(laptop)], [[], []]);
+            });
+
+            it("a peer that a document was created from is kept when another device already saved", async () => {
+                const aliceLink = await alice.share(a);
+                const phone = await bob.createFromUrl(aliceLink);
+                await bob.saveRemote(phone);
+                const c = await joined(aliceLink, "Carol");
+                const laptop = await bob.createFromUrl(c.link);
+                // merges from both, before it is saved
+                a.set("/alice", 1);
+                await alice.saveRemote(a);
+                c.document.set("/carol", 1);
+                await c.sync.saveRemote(c.document);
+                await bob.mergeFromRemotePeers(laptop);
+                assert.deepEqual(laptop.getData(), { foo: ["A"], alice: 1, carol: 1 });
+                // also through a save on the device
+                const restored = minisync.restore(JSON.parse(JSON.stringify(laptop.getChanges())));
+                await bob.saveRemote(restored);
+                assert.deepEqual(await saved(bob, phone), [aliceLink, c.link]);
+                assert.deepEqual(urls(restored), [aliceLink, c.link]);
+            });
+
+            it("merges from peers for a document that was never saved, and writes nothing", async () => {
+                const store = new MemoryStore();
+                bob = new RemoteSync(store);
+                const b = await bob.createFromUrl(await alice.share(a));
+                a.set("/alice", 1);
+                await alice.saveRemote(a, { label: "Alice" });
+                await bob.mergeFromRemotePeers(b);
+                assert.deepEqual(b.getData(), { foo: ["A"], alice: 1 });
+                assert.deepEqual(b.getPeers().map((peer) => peer.label), ["Alice"]);
+                assert.deepEqual(store.files, {});
+            });
+
+            it("restoring takes the peers from the master index only, which has no marks", async () => {
+                const link = await alice.share(a);
+                const phone = await bob.createFromUrl(link);
+                await bob.saveRemote(phone);
+                assert.deepEqual(Object.keys((await bob.getMasterIndex(a.getID())).peers[0]).sort(),
+                    ["label", "latestUpdate", "url"]);
+                const laptop = await bob.createFromRemote(a.getID());
+                await bob.saveRemote(laptop);
+                await bob.unshare(laptop);
+                // the phone's part still has the peer, marked as not saved yet
+                const same = await bob.createFromRemote(a.getID(), phone.getClientID());
+                assert.deepEqual(urls(same), []);
+                same.set("/same", 1);
+                await bob.saveRemote(same);
+                assert.deepEqual(await saved(bob, same), []);
+            });
+
+            it("a document keeps its peers when its files in the store are gone", async () => {
+                const link = await alice.share(a);
+                const store = new MemoryStore();
+                bob = new RemoteSync(store);
+                const b = await bob.createFromUrl(link);
+                await bob.saveRemote(b);
+                const c = await joined(link, "Carol");
+                delete store.files.documents;
+                await bob.addPeer(b, c.link);
+                await bob.saveRemote(b);
+                assert.deepEqual([await saved(bob, b), urls(b)], [[link, c.link], [link, c.link]]);
+            });
+
+        });
+
+        describe("reading links", () => {
+
+            /** a reader that recognises every link, and gives this error */
+            const failing = (error: Error): LinkReader =>
+                ({ isValidLink: () => true, getLinkedFile: async () => { throw error; } });
+            const link = "test://link";
+            const offline = new TypeError("fetch failed");
+            const ended = new AuthorizationRequiredError("Test");
+            const notAllowed = new UnsupportedAccessError("the server doesn't allow this app");
+            const noAccess = new LinkAccessError(link);
+            const joining = (...errors: Error[]) =>
+                new RemoteSync(new MemoryStore(), errors.map(failing)).createFromUrl(link);
+
+            it("tries the readers in order, until one can read the link", async () => {
+                const shared = await alice.share(a);
+                const last = failing(new Error("not asked"));
+                const asked = mock.method(last, "getLinkedFile");
+                const sync = new RemoteSync(new MemoryStore(), [failing(noAccess), failing(offline), pausing, last]);
+                assert.deepEqual((await sync.createFromUrl(shared)).getData(), { foo: ["A"] });
+                assert.equal(asked.mock.callCount(), 0);
+            });
+
+            it("says that no connected provider recognises the link", async () => {
+                await assert.rejects(bob.createFromUrl(link), refused(link, 0));
+            });
+
+            it("lists the attempts of every reader that recognised the link", async () => {
+                const other = new LinkAccessError(link);
+                const readers = [failing(noAccess), new MemoryStore(), failing(other)];
+                await assert.rejects(new RemoteSync(new MemoryStore(), readers).createFromUrl(link), (error) => {
+                    refused(link, 2)(error);
+                    const { attempts } = error as AccessRequiredError;
+                    assert.deepEqual(attempts.map((attempt) => attempt.error), [noAccess, other]);
+                    assert.deepEqual(attempts.map((attempt) => attempt.reader), [readers[0], readers[2]]);
+                    return true;
+                });
+            });
+
+            it("gives the error that says what the user can do", async () => {
+                await assert.rejects(joining(noAccess, offline, ended), (e) => e === ended);
+                await assert.rejects(joining(noAccess, offline), (e) => e === offline);
+                await assert.rejects(joining(noAccess, notAllowed), (e) => e === notAllowed);
+            });
+
+            it("says so when there is no document behind the link", async () => {
+                const empty = new MemoryStore();
+                await assert.rejects(bob.createFromUrl(await empty.shareFolder(["folder"], byLink)), /missing/);
+            });
+
+            it("tells why a peer can't be read, and merges the others", async () => {
+                const carolStore = new MemoryStore();
+                const carol = new RemoteSync(carolStore);
+                const aliceLink = await alice.share(a);
+                const c = await carol.createFromUrl(aliceLink);
+                const carolLink = await carol.share(c);
+                const b = await bob.createFromUrl(aliceLink);
+                follow(b, { url: carolLink, label: "Carol", latestUpdate: null });
+                await bob.saveRemote(b);
+                assert.deepEqual(await peerErrors(b), []);
+
+                for (const [i, name] of ["master-index.json", "client-index.json", "part-00000000.json"].entries()) {
+                    c.set("/carol", i);
+                    await carol.saveRemote(c);
+                    a.set("/alice", i);
+                    await alice.saveRemote(a);
+                    let folder = carolStore.files;
+                    for (const part of pathOf(c, i ? c : undefined)) folder = folder[part] as MemoryFolder;
+                    const contents = folder[name];
+                    delete folder[name];
+                    const errors = await peerErrors(b);
+                    assert.deepEqual(errors.map(([url]) => url), [carolLink], name);
+                    assert.match(String(errors[0][1]), /missing/);
+                    assert.equal(b.get("/alice"), i, "the other peer is merged");
+                    folder[name] = contents;
+                }
+                await carol.unshare(c);
+                const errors = await peerErrors(b);
+                assert.equal(errors.length, 1);
+                refused(carolLink)(errors[0][1]);
+            });
+
+        });
+
     });
 
     describe("retiring clients", () => {
@@ -1357,7 +1959,7 @@ describe("storage - remote sync", () => {
                 await syncA.saveRemote(a);
                 await syncB.saveRemote(b);
                 const peerSync = new RemoteSync(new MemoryStore());
-                const peer = await peerSync.createFromUrl((await masterIndex(a)).url!);
+                const peer = await peerSync.createFromUrl(await syncA.share(a));
                 await peerSync.saveRemote(peer);
                 // B syncs directly with A, then saves last: A's merge of B's chain brings nothing new
                 b.get("/foo").push("B");
@@ -1395,7 +1997,7 @@ describe("storage - remote sync", () => {
                 const behind = await syncA.createFromRemote(a.getID());
                 await new RemoteSync(pausing).saveRemote(behind);
                 const peerSync = new RemoteSync(new MemoryStore());
-                const peer = await peerSync.createFromUrl((await masterIndex(a)).url!);
+                const peer = await peerSync.createFromUrl(await syncA.share(a));
                 await peerSync.saveRemote(peer);
                 b.get("/foo").push("B");
                 await syncB.saveRemote(b);
@@ -1715,16 +2317,16 @@ describe("storage - remote sync", () => {
 /** The client folders of a store that an operation reads */
 async function clientFoldersRead(store: MemoryStore, operation: () => Promise<unknown>): Promise<string[]> {
     const getFile = mock.method(store, "getFile");
-    const downloadUrl = mock.method(store, "downloadUrl");
+    const getLinkedFile = mock.method(store, "getLinkedFile");
     try {
         await operation();
         return [
             ...getFile.mock.calls.map((call) => call.arguments[0].path.join("/")),
-            ...downloadUrl.mock.calls.map((call) => call.arguments[0]),
+            ...getLinkedFile.mock.calls.map((call) => call.arguments[1].path.join("/")),
         ].filter((path) => path.includes("client-"));
     } finally {
         getFile.mock.restore();
-        downloadUrl.mock.restore();
+        getLinkedFile.mock.restore();
     }
 }
 
@@ -1747,39 +2349,6 @@ async function twoDevices() {
     const deviceB = minisync.create(deviceA.getChanges());
     return { deviceA, deviceB };
 }
-
-/** A memory store which allows updating content behind static url's */
-class TestStore extends MemoryStore {
-    private static stores: TestStore[] = [];
-
-    public id: number;
-
-    constructor(files: MemoryFolder = {}) {
-        super(files);
-        this.id = TestStore.stores.length;
-        TestStore.stores[this.id] = this;
-    }
-
-    public putFile(file: FileData, options?: PutFileOptions): Promise<RemoteFileHandle> {
-        return super.putFile(file, options).then((handle) => {
-            handle.url = "test://" + this.id + "/" +
-                file.path.join("/") + "/" + file.fileName;
-            return handle;
-        });
-    }
-
-    public canDownloadUrl(url: string): Promise<boolean> {
-        return Promise.resolve(/^test:/.test(url));
-    }
-
-    public downloadUrl(url: string): Promise<string> {
-        const path = url.slice("test://".length).split("/");
-        const fileName: string = path.pop()!;
-        const storeId = parseInt(path.shift()!, 10);
-        const store = TestStore.stores[storeId];
-        return store.getFile({ path, fileName }).then((file) => file ? file.contents : "");
-    }
- }
 
 /**
  * A memory store that can pause a save right after it read a file, so saves interleave exactly,
@@ -1844,7 +2413,7 @@ class PausingStore extends MemoryStore {
         return result;
     }
 
-    public async putFile(file: FileData, options?: PutFileOptions): Promise<RemoteFileHandle> {
+    public async putFile(file: FileData, options?: PutFileOptions): Promise<FileHandle> {
         const conflicts = this.conflicts.get(file.fileName) ?? 0;
         if (conflicts > 0 && options?.ifRevision !== undefined) {
             this.conflicts.set(file.fileName, conflicts - 1);

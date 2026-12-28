@@ -240,33 +240,33 @@ describe("peer to peer", () => {
 
             it("are kept when restoring from a full changes object", () => {
                 const alice = minisync.create({foo: "bar"});
-                alice.addPeer(peer);
+                alice.setPeers([peer]);
                 const restored = minisync.restore(json(alice.getChanges()));
                 assert.deepEqual(restored.getPeers(), [peer]);
             });
 
             it("are not shared with the restored document", () => {
                 const alice = minisync.create({foo: "bar"});
-                alice.addPeer(peer);
+                alice.setPeers([peer]);
                 const changes = alice.getChanges();
                 const restored = minisync.restore(changes);
-                restored.addPeer({ ...peer, label: "Carol" });
+                restored.setPeers([{ ...peer, label: "Carol" }]);
                 assert.deepEqual(alice.getPeers(), [peer]);
             });
 
             it("are not taken over when merging", () => {
                 const alice = minisync.create({foo: "bar"});
-                alice.addPeer(peer);
+                alice.setPeers([peer]);
                 const bob = minisync.create(json(alice.getChanges()));
                 assert.deepEqual(bob.getPeers(), []);
-                bob.addPeer({ ...peer, label: "Carol" });
+                bob.setPeers([{ ...peer, label: "Carol" }]);
                 alice.applyChanges(json(bob.getChanges()));
                 assert.deepEqual(alice.getPeers(), [peer]);
             });
 
             it("are not in delta changes", () => {
                 const alice = minisync.create({foo: "bar"});
-                alice.addPeer(peer);
+                alice.setPeers([peer]);
                 const version = alice.getDocVersion();
                 alice.set("/foo", "baz");
                 assert.equal(alice.getChanges(version).peers, undefined);
@@ -274,7 +274,7 @@ describe("peer to peer", () => {
 
             it("are not sent to another client", () => {
                 const alice = minisync.create({foo: "bar"});
-                alice.addPeer(peer);
+                alice.setPeers([peer]);
                 // a client never synced with before gets all the changes, but not the peers
                 const changes = alice.getChangesForClient("bob");
                 assert.equal(changes.changesSince, null);

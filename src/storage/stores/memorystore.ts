@@ -1,8 +1,9 @@
-import { ConflictError } from "../errors.ts";
-import type { FileData, FileHandle, PutFileOptions, RemoteFileHandle, RemoteStore } from "../types.ts";
+import { ConflictError, LinkAccessError, UnsupportedAccessError } from "../errors.ts";
+import type { Access, FileData, FileHandle, PutFileOptions, RemoteStore } from "../types.ts";
 
-const URL_PREFIX = "memory://";
-/** every MemoryStore, by its id in its urls, so that a store can download another's urls (as peers do) */
+/** a link: the id of the store, the path of the folder, and the number of the share */
+const LINK = /^memory:\/\/(\d+)\/([^?]*)\?share=(\d+)$/;
+/** every MemoryStore, by its id in its links, so that a store can read another's links (as peers do) */
 const stores = new Map<number, WeakRef<MemoryStore>>();
 let nextStoreID = 1;
 
@@ -13,8 +14,8 @@ export interface MemoryFolder {
 
 /**
  * Memory-based store mostly useful for testing.
- * Its urls (`memory://{store}/{path}`) refer to the file in its store: they download its current contents, and fail
- * once it is deleted.
+ * Its links (`memory://{store}/{path of the folder}?share={number}`) can be read through every MemoryStore, until the
+ * folder is unshared. Sharing it again makes a link with another number.
  */
 export class MemoryStore implements RemoteStore {
     readonly files: MemoryFolder;
@@ -22,6 +23,9 @@ export class MemoryStore implements RemoteStore {
     /** per file, its revision and the contents it had at that revision (a file changed in `files` gets a new one) */
     private readonly revisions = new Map<string, { revision: string, contents: string }>();
     private nextRevision = 1;
+    /** the number of the share, per shared folder */
+    private readonly shares = new Map<string, number>();
+    private nextShare = 1;
 
     constructor(files: MemoryFolder = {}) {
         this.files = files;
@@ -39,7 +43,7 @@ export class MemoryStore implements RemoteStore {
         };
     }
 
-    public async putFile(file: FileData, options: PutFileOptions = {}): Promise<RemoteFileHandle> {
+    public async putFile(file: FileData, options: PutFileOptions = {}): Promise<FileHandle> {
         // checked and written in the same synchronous step
         if (options.ifRevision !== undefined) {
             const stored = this.valueAtPath([...file.path, file.fileName]);
@@ -59,7 +63,6 @@ export class MemoryStore implements RemoteStore {
         return {
             path: file.path,
             fileName: file.fileName,
-            url: URL_PREFIX + this.#id + "/" + [...file.path, file.fileName].map(encodeURIComponent).join("/"),
             revision
         };
     }
@@ -78,15 +81,29 @@ export class MemoryStore implements RemoteStore {
         this.revisions.delete(keyOf(file));
     }
 
-    public async canDownloadUrl(url: string): Promise<boolean> {
-        return !!storeAndPathOf(url);
+    public async shareFolder(path: string[], access: Access): Promise<string> {
+        if (access.mode !== "link") throw new UnsupportedAccessError("a MemoryStore can only share by link");
+        const folder = linkPathOf(path);
+        const share = this.shares.get(folder) ?? this.nextShare++;
+        this.shares.set(folder, share);
+        return `memory://${this.#id}/${folder}?share=${share}`;
     }
 
-    public async downloadUrl(url: string): Promise<string> {
-        const target = storeAndPathOf(url);
-        const file = target && await target.store.getFile(target.file);
-        if (!file) throw new Error(`unable to download ${url}: no such file`);
-        return file.contents;
+    public async unshareFolder(path: string[]): Promise<void> {
+        this.shares.delete(linkPathOf(path));
+    }
+
+    public isValidLink(link: string): boolean {
+        return LINK.test(link);
+    }
+
+    public async getLinkedFile(link: string, file: FileHandle): Promise<FileData|null> {
+        const [, id, folder, share] = LINK.exec(link) ?? [];
+        const store = stores.get(Number(id))?.deref();
+        if (!store || store.shares.get(folder) !== Number(share)) throw new LinkAccessError(link);
+        const path = folder.split("/").filter((part) => part).map(decodeURIComponent);
+        const found = await store.getFile({ path: [...path, ...file.path], fileName: file.fileName });
+        return found && { path: file.path, fileName: file.fileName, contents: found.contents };
     }
 
     /** The revision of a file with these contents, a new one if it was changed outside the store */
@@ -113,11 +130,7 @@ function keyOf(file: FileHandle): string {
     return [...file.path, file.fileName].join("/");
 }
 
-/** The store and the file a MemoryStore url refers to, or null if it isn't one */
-function storeAndPathOf(url: string): { store: MemoryStore, file: FileHandle } | null {
-    if (!url.startsWith(URL_PREFIX)) return null;
-    const [id, ...path] = url.slice(URL_PREFIX.length).split("/").map(decodeURIComponent);
-    const store = stores.get(Number(id))?.deref();
-    const fileName = path.pop();
-    return store && fileName ? { store, file: { path, fileName } } : null;
+/** The path of a folder, as it is in a link */
+function linkPathOf(path: string[]): string {
+    return path.map(encodeURIComponent).join("/");
 }

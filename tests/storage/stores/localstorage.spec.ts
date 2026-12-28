@@ -99,7 +99,7 @@ describe("storage - LocalStorage", () => {
     it("should keep the peers when saving and restoring a document", async () => {
         const original = minisync.create({foo: "bar"});
         const peer = { url: "test://peer/master-index.json", latestUpdate: null, label: "Bob" };
-        original.addPeer(peer);
+        original.setPeers([peer]);
         const sync = new storage.LocalSync(store);
         const restored = await sync.restoreLocal(await sync.saveLocal(original));
         assert.deepEqual(restored.getPeers(), [peer]);
