@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach, mock } from "node:test";
+import { LogKeeper } from "../support/log-keeper.ts";
 import { typeOf } from "../support/test-utils.ts";
 import * as minisync from "../../src/minisync.ts";
 import type { Document } from "../../src/document.ts";
@@ -1170,6 +1171,36 @@ describe("storage - remote sync", () => {
                 assert.deepEqual(mine.getData(), { base: true, carol: true }, fileName);
             }
         });
+    });
+
+    it("skips a peer whose index is another type of file, without its contents in the error", async () => {
+        const theirStore = new MemoryStore();
+        const theirs = minisync.create({ foo: "s3cret" });
+        const url = (await new RemoteSync(theirStore).saveRemote(theirs))!.masterIndexUrl!;
+        store = new MemoryStore();
+        sync = new RemoteSync(store, [store, theirStore]);
+        const mine = await sync.createFromUrl(url);
+        await sync.saveRemote(mine);
+        theirs.set("/bar", 1);
+        await new RemoteSync(theirStore).saveRemote(theirs);
+
+        const path = ["documents", "document-" + theirs.getID()];
+        const clientPath = [...path, "client-" + theirs.getClientID()];
+        const part = (await theirStore.getFile({ path: clientPath, fileName: "part-00000000.json" }))!.contents;
+        const log = new LogKeeper();
+        try {
+            for (const [handle, message] of [
+                [{ path: clientPath, fileName: "client-index.json" }, "Error: not a client index file"],
+                [{ path, fileName: "master-index.json" }, "Error: not a master index file"],
+            ] as const) {
+                await theirStore.putFile({ ...handle, contents: part });
+                await sync.mergeFromRemotePeers(mine);
+                assert.equal(String(log.last("remote: skipped").error), message);
+            }
+        } finally {
+            log.stop();
+        }
+        assert.deepEqual(mine.getData(), { foo: "s3cret" });
     });
 
     describe("retiring clients", () => {

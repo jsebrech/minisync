@@ -760,11 +760,10 @@ function pathFor(documentID: ObjectID, clientID?: ClientID): string[] {
     return path;
 }
 
-function errorFor(handle: FileHandle|string, message: string): Error {
-    return new Error("Error at " +
-        ((typeof handle === "string") ? handle :
-            [...handle.path, handle.fileName].filter((s) => s).join("/")) +
-        (message ? ": " + message : ""));
+/** An error about a file, named by its path. One downloaded from a link is only its contents, which don't go in an error. */
+function errorFor(file: FileHandle|string, message: string): Error {
+    if (typeof file === "string") return new Error(message);
+    return new Error(`Error at ${[...file.path, file.fileName].filter((s) => s).join("/")}: ${message}`);
 }
 
 /**
