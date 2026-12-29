@@ -20,6 +20,8 @@ export interface StoreContractOptions {
     revisions?: boolean;
     /** false for a store that can't share by link (default true) */
     sharing?: boolean;
+    /** false for a store whose links can be read without a login (default true) */
+    linksNeedLogin?: boolean;
     /** the time limit per spec in ms, for a real provider */
     timeout?: number;
     /** the reason to skip the suite */
@@ -30,7 +32,7 @@ const byLink: Access = { mode: "link" };
 
 /** What every RemoteStore has to do: run for each store, on a fake of its provider and on the real one */
 export function describeStoreContract(name: string, options: StoreContractOptions): void {
-    const { revisions = true, sharing = true, timeout, skip } = options;
+    const { revisions = true, sharing = true, linksNeedLogin = true, timeout, skip } = options;
 
     describe(`store contract - ${name}`, { skip }, () => {
 
@@ -243,16 +245,18 @@ export function describeStoreContract(name: string, options: StoreContractOption
             const link = sharing ? await store.shareFolder(path, byLink) : "";
             const file = { path, fileName: "file.json" };
             const ended = createUnauthorized();
+            const readLink = () => ended.getLinkedFile(link, { path: [], fileName: "file.json" });
             for (const call of [
                 () => ended.getFile(file), () => ended.putFile({ ...file, contents: "2" }), () => ended.deleteFile(file),
                 () => ended.listFiles(path),
                 ...(sharing ? [
                     () => ended.shareFolder(path, byLink), () => ended.unshareFolder(path),
-                    () => ended.getLinkedFile(link, { path: [], fileName: "file.json" })
+                    ...(linksNeedLogin ? [readLink] : [])
                 ] : [])
             ]) {
                 await assert.rejects(call, (e) => e instanceof AuthorizationRequiredError && !!e.provider, String(call));
             }
+            if (sharing && !linksNeedLogin) assert.equal((await readLink())?.contents, "1");
         });
 
     });

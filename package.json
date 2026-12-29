@@ -42,6 +42,8 @@
     "test:coverage": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --experimental-test-coverage --test-coverage-exclude=\"tests/**\" \"tests/**/*.spec.ts\"",
     "test:watch": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --watch \"tests/**/*.spec.ts\"",
     "test:dropbox": "node --env-file-if-exists=.env --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/storage/stores/dropbox.spec.ts",
+    "nextcloud": "node --experimental-strip-types --disable-warning=ExperimentalWarning tests/nextcloud/main.ts",
+    "test:nextcloud": "npm run build:js && node --env-file-if-exists=.env --experimental-strip-types --disable-warning=ExperimentalWarning tests/nextcloud/main.ts test",
     "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build",
     "lint": "eslint .",
     "fuzz": "node --experimental-strip-types --disable-warning=ExperimentalWarning tests/fuzz/main.ts",

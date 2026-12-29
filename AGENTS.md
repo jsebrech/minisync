@@ -13,6 +13,7 @@ Development needs Node 22.6 or later. TypeScript runs directly through `--experi
   Add `--test-name-pattern="..."` for a single test.
 - `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:coverage`.
 - `npm run test:dropbox`: Dropbox store tests against a real account (`DROPBOX_ACCESS_TOKEN` in `.env`).
+- `npm run test:nextcloud`: Nextcloud store tests against two real servers in containers (needs Docker or Colima), in Node and in Chrome (`CHROME_PATH`, can be in `.env`). It removes the servers it started. `npm run nextcloud` starts them and leaves them running, and `npm run nextcloud -- stop` removes them. `NEXTCLOUD_IMAGE` picks another version: run it on 32 and 34 too before a release.
 - `npm run fuzz -- --runs 1000 --clock tick|same --mode serial|concurrent [--tabs 0|2] [--moves 0.2] [--joins 0.03] [--crossing 0] [--skew 90] [--seed N] [--run N] [--print]`: randomized convergence test with three clients. With `--tabs 2` (the default) client A is an authority with two mirrored tabs over an unreliable network (delays, dropped connections, lost sends and replies, saves and restarts of the authority, tabs closing), and A and B have observer mirrors; `--tabs 0` runs without them and replays seeds recorded before the tabs (seeds of `--tabs 2` recorded before the faults don't replay). `--joins` is the chance per step that a client is replaced mid-run by a new one created from a full snapshot (its own: a rejoin; another's: a new device), with tabs never A; `--joins 0` replays seeds recorded before the joins. `--crossing` is the chance per step (in concurrent mode) that two clients both generate changes before either applies them (crossing messages), and also checks at the end of a run that A and B converge through crossing messages only; `--crossing 0` (the default) replays seeds recorded before it. It minimizes and prints the first run that diverges (removing network steps first, then tab steps, then peer steps), and the layer it diverged in (observer, tab or peers), and names the run: `--seed N --run N` with the same other options replays that run alone.
 - `npm run bench`: delta sizes and merge times for outline-shaped documents (an array of rows, and a map of rows), and the cost of streams and selections on a Document and a Mirror (none, one stream, one fanned out to 1000 subscribers, one selection, and 1000 selections), and of debug logging in a merge.
 
@@ -42,12 +43,13 @@ must not change anything: read the state directly, as `getClientID()` and the li
 
 **Storage** (`src/storage/`):
 - `LocalSync` saves to and restores from a device-local `Store` (localStorage, IndexedDB, memory).
-- `RemoteSync` saves to `RemoteStore`s (Dropbox, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files. Files are read by their path in the document's folder, in the user's own store or behind the link of a shared document. A store has to pass the contract suite (`tests/support/store-contract.ts`), on a fake of its provider (`tests/support/fake-dropbox.ts`) and on the real one.
+- `RemoteSync` saves to `RemoteStore`s (Dropbox, Nextcloud, memory) in the folder layout of `docs/design.md`: a master index, then a client index per client, then part files. Files are read by their path in the document's folder, in the user's own store or behind the link of a shared document. A store has to pass the contract suite (`tests/support/store-contract.ts`), on a fake of its provider (`tests/support/fake-dropbox.ts`, `fake-nextcloud.ts`) and on the real one.
 
 **Tests.** The top level of `tests/` holds only specs, laid out like `src/`; code that isn't a spec goes in a
 folder named for what it does: `support/` (`test-utils.ts` has helpers such as `setClientID`, and
-`log-keeper.ts` keeps what is logged, `store-contract.ts` is the suite that every `RemoteStore` runs, `fake-dropbox.ts` is Dropbox in memory, and `memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
-against, its header explaining how they fit together), `fuzz/` (`main.ts` is the fuzzer, `peers.ts` its peer actions, `tabs.ts` the tabs, observers and their invariants)
+`log-keeper.ts` keeps what is logged, `store-contract.ts` is the suite that every `RemoteStore` runs, `fake-dropbox.ts` and `fake-nextcloud.ts` are the providers in memory, and `memory-transport.ts` has the in-memory authority, network and transport that the Mirror's specs and the fuzzer run
+against, its header explaining how they fit together), `fuzz/` (`main.ts` is the fuzzer, `peers.ts` its peer actions, `tabs.ts` the tabs, observers and their invariants),
+`nextcloud/` (`main.ts` runs the live tests, `server.ts` the containers, `browser.ts` and `page.ts` the check in Chrome)
 and `bench/` (`main.ts`). The fuzzer is the main protection against divergence: run it after any change to merging.
 
 ## Working in this repo

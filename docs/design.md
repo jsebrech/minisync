@@ -106,7 +106,7 @@ Everything is read by a **path relative to the document's folder**. What differs
 
 The files are the same in both places, so the same code reads the chain of an own client and of a peer's client (`readChain` in `remote.ts`). If one of its files is missing or can't be read, none of the chain is used, as applying the parts after a gap would lose changes: in a merge that client or peer is skipped until the next sync, and creating a document from it throws.
 
-A link can only be read through a store that is connected to the provider it came from. A user who saves to Dropbox and follows someone on another provider needs a store for that provider too. So `RemoteSync` takes a list of stores to read links with, the **readers** (by default only the user's own store).
+A link can only be read through a store that is connected to the provider it came from. A user who saves to Dropbox and follows someone on another provider needs a store for that provider too, or only a `LinkReader` if its links can be read without an account (`NextcloudLinks`). So `RemoteSync` takes a list of stores to read links with, the **readers** (by default only the user's own store).
 
 To read a link, it asks the readers in order, skipping those that don't recognise it as their provider's link, until one succeeds. If none does, it throws one error, the first of these that applies:
 
@@ -121,6 +121,8 @@ A document starts **private**. `share` saves it, has the store make a read-only 
 `unshare` turns off the link first, and then clears the link and the peers in the master index, in one conditional write. So a failure halfway leaves a document that looks shared but is private, and not the other way around; calling it again finishes it. If another device shared the document again in between, its link and peers are left alone. The other devices stop following at their next sync, as the master index decides who is followed (see "Peers" below). That new link may then be turned off as well, and sharing again repairs it.
 
 On a store without conditional writes, or one that can miss a conflict, a save of another device at the same moment can bring back the old link in the master index and the cleared peers. The link itself stays off.
+
+A browser can't always turn off a link at Nextcloud. The store can't see why it failed, only that the link is still on. It then throws an `UnshareFailedError`, before anything in the master index changed, so the document stays marked as shared, which it is.
 
 ### Format version
 

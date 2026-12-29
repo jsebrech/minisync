@@ -4,10 +4,11 @@ Syncing through cloud drives
 This guide is for a web app without a server of its own, whose users keep their documents in their own cloud drive, on several devices, and share them with others. It assumes you know the readme's [storage part](../readme.md#in-a-cloud-drive), and has the parts that minisync leaves to the app: connecting an account, passing links between people, and what to show when something fails.
 
 1. [Connecting to Dropbox](#connecting-to-dropbox)
-2. [Syncing](#syncing)
-3. [Sharing with people](#sharing-with-people)
-4. [Several accounts](#several-accounts)
-5. [Writing a store of your own](#writing-a-store-of-your-own)
+2. [Connecting to Nextcloud](#connecting-to-nextcloud)
+3. [Syncing](#syncing)
+4. [Sharing with people](#sharing-with-people)
+5. [Several accounts](#several-accounts)
+6. [Writing a store of your own](#writing-a-store-of-your-own)
 
 In the recipes, `local` is a `LocalSync` and `remote` a `RemoteSync`. Functions that aren't defined here, such as `showMessage`, are the app's own.
 
@@ -107,6 +108,141 @@ The user can disconnect the app at Dropbox at any time. From then on, saving and
 - **Rate limits.** When Dropbox limits the rate, `DropboxStore` waits and tries again: up to 3 times, for up to 60 seconds each time. After that, or if Dropbox asks for a longer wait, the app gets the SDK's error (`status` 429), and can sync again later.
 - **Syncing takes seconds.** A save or merge makes several requests in a row. Sync in the background, and don't make the user wait for it.
 
+## Connecting to Nextcloud
+
+People host [Nextcloud](https://nextcloud.com) themselves, or get it from a provider. **It only works on servers whose admin installed an add-on,** [WebAppPassword](https://github.com/digital-blueprint/webapppassword), and allowed your app in it. So first give the admin [the part for them](#for-server-admins). Nextcloud 32 to 35 are supported, with the add-on from version 26.10.0.
+
+### Logging in
+
+The user makes an **app password** in Nextcloud, a password for one app, and pastes it in yours. They do this once per device: it works until they revoke it. Ask for three things:
+
+1. **The address of their server,** such as `https://cloud.example.com`. With that, show a link to `{server}/index.php/settings/user/security`, the page where they make the password.
+2. **The login name.** Nextcloud shows it together with the new password.
+3. **The app password.** Nextcloud shows it only once.
+
+```js
+const { NextcloudStore } = minisync.storage;
+
+/** Call this when the user submits the form. It throws if the connection doesn't work */
+async function connectNextcloud({ server, loginName, password, userID = loginName }) {
+    const address = server.trim().replace(/\/+$/, "");
+    const connection = {
+        webdavUrl: `${address}/remote.php/dav/files/${encodeURIComponent(userID.trim())}/`,
+        loginName: loginName.trim(),
+        password: password.trim()
+    };
+    // writing a small file shows whether everything is right
+    await new NextcloudStore(connection).putFile({ path: [], fileName: "connected.json", contents: "{}" });
+    localStorage.setItem("nextcloud", JSON.stringify(connection));
+    return connection;
+}
+```
+
+When the page starts:
+
+```js
+const connection = JSON.parse(localStorage.getItem("nextcloud"));
+if (connection) remote = new RemoteSync(new NextcloudStore(connection));
+else showConnectForm();
+```
+
+What to show when `connectNextcloud` throws:
+
+| Error | What to show |
+|---|---|
+| `AuthorizationRequiredError` | "The login name or the password is wrong" |
+| `UnsupportedAccessError` | its message: the admin has to allow the app |
+| an error with `status` 403 or 404 | ask for the user ID too, and try again with it as `userID`. It can differ from the login name, for example for people who log in with their email address. It is the last part of the WebDAV address in the settings of Nextcloud's Files page |
+| a `TypeError` | "The server can't be reached. Is the address right?" |
+
+**When the user revokes the password,** saving and merging throw an `AuthorizationRequiredError`. Show the form again, and set the new connection as the store's `connection`: the store and the `RemoteSync` stay the same. The edits stay in the document, and sync after that.
+
+### What to tell the user
+
+- **An app password gives access to all of the user's files,** not to one folder as at Dropbox. Any script on the page can read `localStorage`, so don't load scripts that you don't trust. A separate Nextcloud account for the app avoids that it can reach anything else.
+- **Nextcloud keeps old versions** of files that were overwritten, and deleted files in the trash bin. It cleans these up by itself, but until then they count towards the user's storage.
+
+### Turning off a link
+
+When `unshare` can't turn off the link, it throws an `UnshareFailedError`. The link then still works, and the document is still shared. The app can't see why it failed. Usually it is because the server doesn't let web apps turn off links, which most don't, but the connection may also have failed at that moment.
+
+The error has the address of the page in Nextcloud where the user can turn off the link (`url`). When they are back, call `unshare` again to finish it.
+
+```js
+async function stopSharing(doc) {
+    try {
+        await remote.unshare(doc);
+        showMessage("Not shared anymore.");
+    } catch (e) {
+        if (!(e instanceof minisync.storage.UnshareFailedError)) throw e;
+        // a button, as the browser only allows a new tab after a click
+        showButton("Stop sharing in Nextcloud", () => {
+            window.open(e.url, "_blank", "noopener");
+            window.addEventListener("focus", () => stopSharing(doc), { once: true });
+        });
+    }
+}
+```
+
+- **Show the document as shared until `unshare` succeeds.**
+- **Explain what to do there:** choose "Stop sharing" in the menu of the link, and for each link if there are several. (Nextcloud 32 doesn't open the sharing panel by itself: click "Shared" next to the folder first.)
+- If the user didn't do it, `unshare` throws the same error again.
+- If the admin added the [rule for this](#optional-let-the-app-turn-off-links), `unshare` works right away.
+
+### Reading links
+
+Links can be read **without an account**, with `NextcloudLinks`. Give it to every `RemoteSync`, so that a user of Dropbox can follow someone on Nextcloud: `new RemoteSync(dropboxStore, [dropboxStore, new NextcloudLinks()])`.
+
+- **The server of the other person has to allow the app too.** Their admin has to add it, as the link is read from there by the reader's browser.
+- **A link that was refused isn't tried again for 30 minutes.** It gives the same error without a request, as Nextcloud blocks an internet address that tries too many links that don't work. This is remembered in `localStorage`.
+
+### Limits
+
+- **`UnsupportedAccessError`** means one of these, and its message says which: the server doesn't allow the app (with the origin that the admin has to add), or it doesn't allow links that anyone can open, or only with an end date.
+- **Offline or in maintenance:** the app gets a network error (a `TypeError`) if the server can't be reached, and an error whose message says so if it is in maintenance.
+- **Devices that save at the same moment can miss each other,** more often than at Dropbox, though still rarely. No edits are lost, and the next save of each device repairs it. But some changes don't repair themselves, so do these when no other device is saving, and again if they got lost:
+
+| Change | When it got lost |
+|---|---|
+| `retireClient` | the client isn't retired |
+| `unshare` | the user follows the others again, but the link stays off |
+| `addPeer` | the person isn't followed, on any device |
+| `share` | the link works, but `getSharedLink` gives `null`. Sharing again gives the same link |
+
+### For server admins
+
+To let an app sync through your Nextcloud:
+
+1. Install the app **WebAppPassword** from Nextcloud's app store, version 26.10.0 or later.
+2. In its administration settings, add the origin of the app (such as `https://app.example.com`) **to two lists**: the origins for WebDAV/CalDAV, and those for file sharing.
+
+Or on the command line, which replaces what is in the lists:
+
+```
+occ app:install webapppassword
+occ config:app:set webapppassword origins --value "https://app.example.com"
+occ config:app:set webapppassword files_sharing_origins --value "https://app.example.com"
+```
+
+Pages on that origin can then use the files of users who log in to them, so only add apps that you trust. To share documents, users have to be allowed to share by link, without a mandatory password or end date.
+
+#### Optional: let the app turn off links
+
+The add-on doesn't answer the browser when it asks whether the app may delete a link, so users have to do that on Nextcloud's own page. The web server can answer instead. For Apache, with `mod_rewrite` and `mod_headers`:
+
+```apache
+<LocationMatch "^(/index\.php)?/apps/webapppassword/api/v1/shares/[0-9]+$">
+  RewriteEngine On
+  RewriteCond %{REQUEST_METHOD} =OPTIONS
+  RewriteRule ^ - [R=204,L]
+  Header always set Access-Control-Allow-Origin "https://app.example.com" "expr=%{REQUEST_METHOD} == 'OPTIONS'"
+  Header always set Access-Control-Allow-Methods "DELETE" "expr=%{REQUEST_METHOD} == 'OPTIONS'"
+  Header always set Access-Control-Allow-Headers "authorization, content-type, ocs-apirequest" "expr=%{REQUEST_METHOD} == 'OPTIONS'"
+</LocationMatch>
+```
+
+Replace the origin (`https://app.example.com`) with the app's. If your Nextcloud is in a sub-folder, add that to the path. The rule only answers the question: deleting a link still needs the user's login. There is no tested version for nginx yet.
+
 ## Syncing
 
 A sync gets what others saved, and then saves what is new here:
@@ -133,6 +269,7 @@ What to show for each error, whether it is thrown or in `problems`:
 | Error | What to show |
 |---|---|
 | `AuthorizationRequiredError` | "Reconnect to Dropbox" (the error's `provider`) |
+| `UnsupportedAccessError` | its message: the server doesn't allow this app ([Nextcloud](#limits-1)) |
 | `AccessRequiredError`, with nothing in `attempts` | "Connect an account to see this person's edits": the link is of a provider that the user isn't connected to |
 | `AccessRequiredError`, with `attempts` | "This person changed or turned off their link. Ask them for a new one" |
 | a network error (at Dropbox a `TypeError`, or the SDK's error with a `status` of 500 or higher) | "Offline". Nothing is lost, so just sync again later |
@@ -211,9 +348,9 @@ function openedWith() {
 
 ### Stop sharing
 
-`await remote.unshare(doc)` turns off the link and stops following everyone. Explain that this is **for everyone at once**, and that the others keep the copy they have, and keep syncing with each other.
+`await remote.unshare(doc)` turns off the link and stops following everyone. At Nextcloud, the user may have to [turn off the link there](#turning-off-a-link). Explain that this is **for everyone at once**, and that the others keep the copy they have, and keep syncing with each other.
 
-**To share again,** call `share` and send everyone a new invite, as the link may have changed (at Dropbox it always does). Their apps call `addPeer`, as `join` does, which replaces the old link. The user follows nobody after `unshare`, so the others have to reply again too.
+**To share again,** call `share` and send everyone a new invite, as the link may have changed (at Dropbox and Nextcloud it always does). Their apps call `addPeer`, as `join` does, which replaces the old link. The user follows nobody after `unshare`, so the others have to reply again too.
 
 Before sharing again, warn that **everything written in the meantime becomes visible**. A document isn't a good place for private notes between two periods of sharing: offer a new document for those.
 
@@ -243,6 +380,7 @@ const remote = new RemoteSync(home, [home, ...others]);
 
 - **Saves go to the home store.** A link is read through the stores in the second argument that recognise it, in that order, until one can.
 - **Put the home store first.** Two accounts at the same provider both recognise each other's links, and usually either can read them.
+- **Someone at Nextcloud:** add a `new NextcloudLinks()` at the end of the list. It reads their links without an account, so the user has nothing to connect.
 - **Someone at another provider:** the user connects an account there too, only for reading. Nothing is saved in it. Without one, that person's link gives an `AccessRequiredError` with nothing in `attempts`.
 - **What to remember** per connection: the provider, a name to show, and the login. Per document: which connection is its home. For example in a minisync document of its own, saved with `LocalSync` (but not in a remote store, as it has the logins).
 
@@ -268,7 +406,7 @@ async function move(doc, from, to) {   // from, to: a RemoteSync per account
 
 ## Writing a store of your own
 
-A store for `RemoteSync` implements the `RemoteStore` interface (in [src/storage/types.ts](../src/storage/types.ts)). [dropbox.ts](../src/storage/stores/dropbox.ts) and [memorystore.ts](../src/storage/stores/memorystore.ts) are examples.
+A store for `RemoteSync` implements the `RemoteStore` interface (in [src/storage/types.ts](../src/storage/types.ts)). [dropbox.ts](../src/storage/stores/dropbox.ts), [nextcloud.ts](../src/storage/stores/nextcloud.ts) and [memorystore.ts](../src/storage/stores/memorystore.ts) are examples.
 
 **Files:**
 - `putFile` saves a file, and makes the folders it needs. `getFile` gives `null` for a missing file, also when its folder is missing.
@@ -282,7 +420,7 @@ A store for `RemoteSync` implements the `RemoteStore` interface (in [src/storage
 
 **Sharing:**
 - `shareFolder` makes a folder readable for whoever has the link, with everything in it now and later, and **never writable**. It gives the same link when the folder is already shared. If the account or the provider can't do that, throw an `UnsupportedAccessError`, with a message for the user.
-- `unshareFolder` turns off the link, and succeeds if there is none.
+- `unshareFolder` turns off the link, and succeeds if there is none. If the link is still on after trying, and the user can turn it off at the provider, throw an `UnshareFailedError` with the address of the page for that.
 - `isValidLink` recognises the provider's links by their shape, without a request.
 - `getLinkedFile` reads a file by its path in the linked folder. Give `null` if the file is missing, and throw a `LinkAccessError` only if **the link itself** is refused. Some providers give the same error for both, and then need another request to tell them apart.
 - A store that can't share throws `UnsupportedAccessError` in `shareFolder`, and gives `false` in `isValidLink`. It still syncs a user's own devices.
@@ -301,6 +439,7 @@ describeStoreContract("MyStore", {
     createReader: () => new MyStore(anotherAccount),        // not the owner, who can often read more than others can
     createUnauthorized: () => new MyStore(expiredAccount),
     otherLinks: ["https://drive.example/", "https://drive.example/a-file"],   // look like links to a folder, but aren't
+    linksNeedLogin: true,   // false if links can be read without an account
     timeout: 60000
 });
 ```

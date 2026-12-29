@@ -8,4 +8,5 @@ export * from "./remote.ts";
 export * from "./stores/localstorage.ts";
 export * from "./stores/indexeddb.ts";
 export * from "./stores/dropbox.ts";
+export * from "./stores/nextcloud.ts";
 export * from "./stores/memorystore.ts";

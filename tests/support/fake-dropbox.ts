@@ -17,7 +17,7 @@ export function dropboxError(status: number, body: unknown): Error {
 const refused = (summary: string) => dropboxError(409, { error_summary: summary + "/...", error: { ".tag": summary.split("/")[0] } });
 
 /**
- * Dropbox in memory, for the calls that DropboxStore uses, answering as plans/dropbox-findings.md describes
+ * Dropbox in memory, for the calls that DropboxStore uses. It answers as the real one was seen to do
  * (the contract suite also runs on the real one, which keeps this one honest)
  */
 export class FakeDropbox {

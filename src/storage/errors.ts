@@ -53,6 +53,22 @@ export class UnsupportedAccessError extends Error {
 }
 
 /**
+ * Thrown by `unshare` when the link is still on after trying to turn it off, for a reason that the store can't see:
+ * often the server doesn't let the app do it, but the connection may also have failed. The document is still shared.
+ * Calling `unshare` again can work, also after the user turned off the link at the provider, on the page at `url`.
+ */
+export class UnshareFailedError extends Error {
+    /** the provider's page where the user can turn off the link (not in the message) */
+    readonly url: string;
+
+    constructor(url: string, options?: ErrorOptions) {
+        super("the link couldn't be turned off, and still works", options);
+        this.name = "UnshareFailedError";
+        this.url = url;
+    }
+}
+
+/**
  * Thrown by a store's `getLinkedFile` when the provider refuses the link (it was turned off, or never existed).
  * Only for stores: `RemoteSync` turns it into an `AccessRequiredError`.
  */

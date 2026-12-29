@@ -221,11 +221,12 @@ const restored = await local.restoreLocal(id);
 
 `RemoteSync` keeps a document in a folder of a `RemoteStore`, a store that can share a folder by link. Every client saves its own changes there, and reads what the others saved, so a user's devices and other users sync without a server of their own (the folder layout is in [docs/design.md](docs/design.md)).
 
-[docs/cloud-stores.md](docs/cloud-stores.md) is the guide for apps: logging in to Dropbox, inviting people and accepting their replies, what to show for each error, using several accounts, and writing a store of your own.
+[docs/cloud-stores.md](docs/cloud-stores.md) is the guide for apps: logging in to Dropbox and Nextcloud, inviting people and accepting their replies, what to show for each error, using several accounts, and writing a store of your own.
 
 | Store | Needs | Conditional writes | Sharing | To read a link |
 |---|---|---|---|---|
 | `DropboxStore` | an instance of the [Dropbox SDK](https://github.com/dropbox/dropbox-sdk-js)'s `Dropbox` class | yes | by link, with a verified email address | a Dropbox account, connected to the app |
+| `NextcloudStore` | the user's WebDAV address and an app password, on a server whose admin installed the [WebAppPassword](https://github.com/digital-blueprint/webapppassword) add-on and allowed the app | yes, but can miss a conflict | by link, which the user may have to turn off at Nextcloud | nothing: `NextcloudLinks` reads links without an account |
 | `MemoryStore` (for tests) | nothing | yes | by link | any `MemoryStore` in the same program |
 
 ```js
@@ -252,9 +253,9 @@ await remote.addPeer(doc, await bobsRemote.share(theirs));
 await remote.mergeFromRemotePeers(doc);
 ```
 
-- **Sharing.** A document is private until `share`, which also saves it (with the options of `saveRemote`) and returns the link. Whoever has the link, and an account at the provider, can read the document, everything that is saved later, the names of your devices, and the links of the peers you follow, and so those peers' copies too. `getSharedLink(doc.getID())` gives the link of a shared document, and `null` for a private one.
+- **Sharing.** A document is private until `share`, which also saves it (with the options of `saveRemote`) and returns the link. Whoever has the link (and, depending on the provider, an account there) can read the document, everything that is saved later, the names of your devices, and the links of the peers you follow, and so those peers' copies too. `getSharedLink(doc.getID())` gives the link of a shared document, and `null` for a private one.
 - **Peers.** Links are read-only, so two users who edit together follow each other's links. Edits are passed on: if you follow Bob and he follows Carol, you get her edits too. `addPeer(doc, link)` follows someone who shared their link with you, on all your devices. It reads the link, so it needs to be online, and throws without changing anything if the link can't be read or isn't of a peer (see the errors below). When someone shares again with a new link, add that one: it replaces their old link. Peers are only for `RemoteSync`: an app that sends changes objects over a channel of its own doesn't add any.
-- **Unsharing.** `unshare(doc)` turns off the link and stops following everyone. The others keep what they have, and keep syncing with each other. One person can't be removed, as the edits still reach them through the others: continue in a new document without them. Sharing again shows the edits made in between, and may give a new link. To edit together again after that, follow the others again with `addPeer`. On a store without conditional writes, only unshare, and only retire clients, when no other device is saving.
+- **Unsharing.** `unshare(doc)` turns off the link and stops following everyone. The others keep what they have, and keep syncing with each other. One person can't be removed, as the edits still reach them through the others: continue in a new document without them. Sharing again shows the edits made in between, and may give a new link. To edit together again after that, follow the others again with `addPeer`. If the link can't be turned off, it throws an `UnshareFailedError`, and the document is still shared. On a store without conditional writes, or one that can miss a conflict, only unshare, and only retire clients, when no other device is saving.
 - **Peers that can't be read.** A merge skips them. `mergeFromRemotePeers(doc, { onPeerError: (link, error) => ... })` tells you which and why.
 - **Names.** Name the device with `clientName` and the user with `label`: `saveRemote(doc, { clientName, label })`. A save without them keeps the saved ones. Show them with `await remote.listClients(doc)` (this user's devices: `{ clientID, label, ours, updated }`) and `await remote.listPeers(doc)` (the other users: `{ url, label }`, up to date after `mergeFromRemotePeers`, rather than `doc.getPeers()`, whose labels can lag). Peers can read these names.
 - **Saving after merging.** Call `saveRemote` after a merge too, so the others see what was merged.
@@ -274,6 +275,7 @@ These are in `minisync.storage`:
 | `AccessRequiredError` | a `link` can't be read | without `attempts`, no connected provider recognises the link: ask the user to connect an account there. Otherwise ask the owner for a new link |
 | `InvalidPeerError` | the link given to `addPeer` works, but its `reason` is `"other-document"` (it is to another document) or `"own-link"` (it is the user's own) | explain it, and ask for the right link |
 | `UnsupportedAccessError` | the account can't share by link (at Dropbox for example until the email address is verified), or a server doesn't allow the app | show the message |
+| `UnshareFailedError` | `unshare` couldn't turn off the link, which still works (at Nextcloud, where servers often don't let an app do it) | send the user to its `url` to turn it off there, and call `unshare` again after that ([recipe](docs/cloud-stores.md#turning-off-a-link)) |
 
 Other errors, such as a network error when offline, are passed on as they are.
 
