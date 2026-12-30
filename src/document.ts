@@ -600,6 +600,9 @@ export class Document extends Syncable implements PatchTarget {
             });
             this.inBulkOperation = true;
             try {
+                // this client saved more than this document has: it was restored from an older copy
+                const isOwnLaterSave = (data.sentBy === this.getClientID()) && base64.isNewerVersion(data.fromVersion, lastReceived);
+                if (isOwnLaterSave) this.rebaseEdits(lastReceived, data.fromVersion);
                 // last known state of the remote client as stored in our copy of the document
                 const clientState: ClientState = this.getClientState(data.sentBy);
                 // last known state of this client as stored in the remote copy of the document
@@ -671,6 +674,17 @@ export class Document extends Syncable implements PatchTarget {
         } else {
             throw new Error("Invalid changes object");
         }
+    }
+
+    /**
+     * Put the edits made since `base` after `saved`, like a git rebase, before `saved` is merged.
+     * They reused version numbers up to `saved`, so clients that already have `saved` would skip them.
+     * @param base the last version of this client that both the document and the store have (none: rebase everything)
+     * @param saved the later version that this client saved to the store
+     */
+    private rebaseEdits(base: Version|undefined, saved: Version): void {
+        if (base64.isNewerVersion(saved, this.getDocVersion())) this.setDocVersion(saved);
+        this.renumberChanges(base, this.nextDocVersion());
     }
 
     /**

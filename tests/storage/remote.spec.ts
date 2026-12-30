@@ -4,6 +4,7 @@ import { LogKeeper } from "../support/log-keeper.ts";
 import { follow, typeOf } from "../support/test-utils.ts";
 import * as minisync from "../../src/minisync.ts";
 import type { Document } from "../../src/document.ts";
+import type { ChangesObject } from "../../src/types.ts";
 import { RemoteSync } from "../../src/storage/remote.ts";
 import { type MemoryFolder, MemoryStore } from "../../src/storage/stores/memorystore.ts";
 import { readFileSync } from "node:fs";
@@ -293,6 +294,329 @@ describe("storage - remote sync", () => {
         } finally {
             getFile.mock.restore();
         }
+    });
+
+    for (const [from, saved] of [["one of the user's clients", 1], ["a peer", 1], ["a client with several parts", 3]] as const) {
+        it(`keeps newer changes that arrive directly while the files of ${from} are read`, async () => {
+            const theirStore = from === "a peer" ? new MemoryStore() : store;
+            const theirSync = new RemoteSync(theirStore);
+            const ours = minisync.create({ foo: ["A"] });
+            const link = await sync.share(ours);
+            const theirs = await (from === "a peer" ? theirSync.createFromUrl(link) : sync.createFromRemote(ours.getID()));
+            await theirSync.saveRemote(theirs);
+            if (from === "a peer") await sync.addPeer(ours, await theirSync.share(theirs));
+            for (let i = 0; i < saved; i++) {
+                theirs.set("/saved" + i, i);
+                await theirSync.saveRemote(theirs, { partSizeLimit: 1 });
+            }
+
+            // a newer version arrives after the last part was read, and before it is merged
+            const merge = from === "a peer" ? sync.mergeFromRemotePeers(ours, { onProgress }) : sync.mergeFromRemoteClients(ours, onProgress);
+            let sent = false;
+            function onProgress(completion: number) {
+                if (sent || completion < 0.89) return;
+                sent = true;
+                theirs.set("/direct", true);
+                ours.applyChanges(theirs.getChangesForClient(ours.getClientID()));
+            }
+            await merge;
+            assert.ok(sent);
+            assert.equal(ours.getClientState(theirs.getClientID()).lastReceived, theirs.getDocVersion());
+            assert.deepEqual(ours.getData(), theirs.getData());
+        });
+    }
+
+    describe("a client's own files", () => {
+
+        /** The names of the files that a merge from the user's clients reads */
+        const readsOfMerge = async (document: Document) => {
+            const getFile = mock.method(store, "getFile");
+            try {
+                await sync.mergeFromRemoteClients(document);
+                return getFile.mock.calls.map((call) => call.arguments[0].fileName);
+            } finally {
+                getFile.mock.restore();
+            }
+        };
+
+        it("aren't read again after a save, also with several parts", async () => {
+            const document = minisync.create({ foo: ["A"] });
+            await sync.saveRemote(document);
+            assert.deepEqual(await readsOfMerge(document), ["master-index.json"]);
+            for (const value of ["B", "C"]) {
+                (document.get("/foo") as string[]).push(value);
+                await sync.saveRemote(document, { partSizeLimit: 1 });
+                assert.deepEqual(await readsOfMerge(document), ["master-index.json"]);
+            }
+        });
+
+        it("are still read for an edit made during the save", async () => {
+            const document = minisync.create({ foo: ["A"] });
+            const putFile = mock.method(store, "putFile", async (file: FileData, options?: PutFileOptions) => {
+                if (file.fileName.startsWith("part-")) document.set("/bar", "during");
+                return MemoryStore.prototype.putFile.call(store, file, options);
+            });
+            try {
+                await sync.saveRemote(document);
+            } finally {
+                putFile.mock.restore();
+            }
+            // the save didn't have it, and the next one does
+            const { latest } = await sync.getClientIndex(document.getID(), document.getClientID());
+            assert.ok(latest < document.getDocVersion());
+            assert.equal(document.getClientState(document.getClientID()).lastReceived, latest);
+            await sync.saveRemote(document);
+            assert.equal((await sync.createFromRemote(document.getID())).get("/bar"), "during");
+        });
+
+    });
+
+    // an edit can reach the store and not the device (made during a save, for example). A restart then goes on from
+    // an older copy, as the same client
+    describe("a restart from an older local copy", () => {
+
+        const restart = (local: string) => minisync.restore(JSON.parse(local) as ChangesObject);
+        const localCopy = (document: Document) => JSON.stringify(document.getChanges());
+        const syncDevice = async (document: Document, options = {}) => {
+            await sync.mergeFromRemoteClients(document);
+            await sync.saveRemote(document, options);
+        };
+
+        beforeEach(() => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+        });
+
+        /** A device that lost edits of /a that another device has, and then made new ones of /b */
+        async function restarted(lost: number, edits: number, options: { partSizeLimit?: number }) {
+            const document = minisync.create({ a: {}, b: {} });
+            await sync.saveRemote(document, options);
+            const other = await sync.createFromRemote(document.getID());
+            await syncDevice(other, options);
+            const local = localCopy(document);
+            for (let i = 1; i <= lost; i++) document.set("/a/lost", i);
+            await sync.saveRemote(document, options);
+            await syncDevice(other, options);
+            const device = restart(local);
+            for (let i = 1; i <= edits; i++) device.set("/b/new", i);
+            return { device, other };
+        }
+
+        for (const partSizeLimit of [undefined, 1]) {
+            const parts = partSizeLimit ? "a part per save" : "one part";
+            for (const first of ["merge", "save"]) {
+                it(`gets the lost edits back, and others get the new ones, with a ${first} first and ${parts}`, async () => {
+                    for (const lost of [1, 2, 3]) {
+                        for (const edits of [0, 1, 2, 3, 5]) {
+                            const { device, other } = await restarted(lost, edits, { partSizeLimit });
+                            if (first === "merge") await sync.mergeFromRemoteClients(device);
+                            await sync.saveRemote(device, { partSizeLimit });
+                            await sync.mergeFromRemoteClients(other);
+                            const expected = { a: { lost }, b: edits ? { new: edits } : {} };
+                            assert.deepEqual(device.getData(), expected, `${lost} lost, ${edits} new`);
+                            assert.deepEqual(other.getData(), expected, `${lost} lost, ${edits} new`);
+                            assert.deepEqual((await sync.createFromRemote(device.getID())).getData(), expected);
+                        }
+                    }
+                });
+            }
+        }
+
+        it("gets them back after a second restart too, with edits saved only on the device in between", async () => {
+            const { device, other } = await restarted(2, 3, {});
+            // it was at an older version than the store, and now it is at a newer one
+            const { latest } = await sync.getClientIndex(device.getID(), device.getClientID());
+            assert.ok(device.getDocVersion() > latest);
+            const again = restart(localCopy(device));
+            again.set("/b/again", true);
+            await sync.saveRemote(again);
+            await sync.mergeFromRemoteClients(other);
+            assert.deepEqual(again.getData(), { a: { lost: 2 }, b: { new: 3, again: true } });
+            assert.deepEqual(other.getData(), again.getData());
+        });
+
+        it("goes on from the store when nothing changed, with versions after the saved ones", async () => {
+            const { device, other } = await restarted(3, 0, {});
+            await sync.mergeFromRemoteClients(device);
+            device.set("/b/new", 1);
+            const saved = await sync.saveRemote(device);
+            assert.ok(saved && saved.latest > other.getClientState(device.getClientID()).lastReceived!);
+            await sync.mergeFromRemoteClients(other);
+            assert.deepEqual(other.getData(), { a: { lost: 3 }, b: { new: 1 } });
+        });
+
+        for (const merges of [true, false]) {
+            it(`keeps all edits when it restarts after every save, ${merges ? "with" : "without"} merges`, async () => {
+                let document = minisync.create({ a: 0 });
+                for (let i = 1; i <= 50; i++) {
+                    // some restarts change nothing, and some changes are saved only on the device
+                    if (i % 3) document.set("/a", i);
+                    if (merges) await sync.mergeFromRemoteClients(document);
+                    const local = localCopy(document);
+                    if (i % 4) await sync.saveRemote(document);
+                    document = restart(local);
+                }
+                await sync.saveRemote(document);
+                assert.equal((await sync.createFromRemote(document.getID())).get("/a"), 50);
+            });
+        }
+
+        it("a client restored from the store can save", async () => {
+            const { device } = await restarted(2, 0, { partSizeLimit: 1 });
+            const restored = await sync.createFromRemote(device.getID(), device.getClientID());
+            restored.set("/b/new", 1);
+            assert.ok(await sync.saveRemote(restored));
+            assert.deepEqual((await sync.createFromRemote(device.getID())).getData(), { a: { lost: 2 }, b: { new: 1 } });
+        });
+
+        it("a save that can't read the client's own files writes nothing", async () => {
+            const { device } = await restarted(1, 1, { partSizeLimit: 1 });
+            await store.deleteFile({
+                path: ["documents", "document-" + device.getID(), "client-" + device.getClientID()],
+                fileName: "part-00000001.json"
+            });
+            const before = structuredClone(store.files);
+            await assert.rejects(sync.saveRemote(device), /part 1 of client .* is missing/);
+            assert.deepEqual(store.files, before);
+        });
+
+        it("a save throws a RetiredError when the client was retired and its files are being deleted", async () => {
+            const { device, other } = await restarted(1, 1, { partSizeLimit: 1 });
+            await sync.retireClient(other, device.getClientID());
+            // the client index is deleted last
+            await store.deleteFile({
+                path: ["documents", "document-" + device.getID(), "client-" + device.getClientID()],
+                fileName: "part-00000001.json"
+            });
+            await assert.rejects(sync.saveRemote(device), RetiredError);
+        });
+
+        for (const failing of ["part-", "client-index", "master-index"]) {
+            it(`loses nothing when the write of the ${failing} file fails before the restart`, async () => {
+                for (const localFirst of [true, false]) {
+                    const { device, other } = await restarted(1, 1, {});
+                    const putFile = mock.method(store, "putFile", async (file: FileData, options?: PutFileOptions) => {
+                        if (file.fileName.startsWith(failing)) throw new TypeError("offline");
+                        return MemoryStore.prototype.putFile.call(store, file, options);
+                    });
+                    let local = localCopy(device);
+                    try {
+                        await assert.rejects(sync.saveRemote(device), TypeError);
+                    } finally {
+                        putFile.mock.restore();
+                    }
+                    if (!localFirst) local = localCopy(device);
+                    // the next save works, and isn't saved on the device
+                    device.set("/a/later", 1);
+                    await sync.saveRemote(device);
+                    await syncDevice(other);
+                    const again = restart(local);
+                    again.set("/b/again", 1);
+                    await sync.saveRemote(again);
+                    await sync.mergeFromRemoteClients(other);
+                    assert.deepEqual(again.getData(), { a: { lost: 1, later: 1 }, b: { new: 1, again: 1 } });
+                    assert.deepEqual(other.getData(), again.getData());
+                }
+            });
+        }
+
+        it("is back to saving nothing after one sync, also when it lost nothing", async () => {
+            for (const lost of [0, 2]) {
+                const { device } = await restarted(lost, 0, {});
+                await syncDevice(device);
+                const before = structuredClone(store.files);
+                await sync.mergeFromRemoteClients(device);
+                assert.equal(await sync.saveRemote(device), null);
+                assert.deepEqual(store.files, before);
+            }
+        });
+
+        it("keeps the new edits of an array that another device changed after the lost edit", async () => {
+            const document = minisync.create({ list: ["a"] });
+            await sync.saveRemote(document);
+            const other = await sync.createFromRemote(document.getID());
+            await syncDevice(other);
+            const local = localCopy(document);
+            (document.get("/list") as string[]).push("lost");
+            await sync.saveRemote(document);
+            await sync.mergeFromRemoteClients(other);
+            other.set("/other", 1);
+            await sync.saveRemote(other);
+            const device = restart(local);
+            device.set("/list/0", "new");
+            await syncDevice(device);
+            await syncDevice(other);
+            // both changed the array: the last change wins, on every device
+            assert.deepEqual(device.getData(), { list: ["new"], other: 1 });
+            assert.deepEqual(other.getData(), device.getData());
+        });
+
+        it("sends an object that was moved after the restart to its new place", async () => {
+            const document = minisync.create({ from: { item: { name: "x" } }, to: {} });
+            await sync.saveRemote(document);
+            const other = await sync.createFromRemote(document.getID());
+            await syncDevice(other);
+            const local = localCopy(document);
+            document.set("/lost", 1);
+            document.set("/lost", 2);
+            document.set("/lost", 3);
+            await sync.saveRemote(document);
+            await syncDevice(other);
+            const device = restart(local);
+            const id = (device.get("/from/item") as { getID(): string }).getID();
+            device.set("/to/item", (device.get("/from") as { remove(key: string): unknown }).remove("item"));
+            const sent = device.getChanges();
+            const copy = structuredClone(sent.changes);
+            await syncDevice(device);
+            // a changes object that was made before keeps its versions
+            assert.deepEqual(sent.changes, copy);
+            await syncDevice(other);
+            assert.deepEqual(other.getData(), { from: {}, to: { item: { name: "x" } }, lost: 3 });
+            assert.equal((other.get("/to/item") as { getID(): string }).getID(), id);
+        });
+
+        it("converges in random runs, and no saved edit is lost", async () => {
+            for (let run = 0; run < 150; run++) {
+                let seed = run * 7919 + 3;
+                const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+                const options = { partSizeLimit: random() < 0.5 ? 1 : undefined };
+                let device = minisync.create({ a: {}, b: {}, c: {} });
+                await sync.saveRemote(device, options);
+                const other = await sync.createFromRemote(device.getID());
+                await syncDevice(other, options);
+                let local = localCopy(device);
+                let edits = new Set<string>(), localEdits = new Set<string>();
+                const saved = new Set<string>();
+                const saveLocal = () => { local = localCopy(device); localEdits = new Set(edits); };
+                for (let step = 0; step < 25; step++) {
+                    const action = random();
+                    if (action < 0.4) {
+                        device.set(`/${"abc"[Math.floor(random() * 3)]}/k${step}`, step);
+                        edits.add("k" + step);
+                    } else if (action < 0.5) {
+                        saveLocal();
+                    } else if (action < 0.65) {
+                        device = restart(local);
+                        edits = new Set(localEdits);
+                    } else if (action < 0.85) {
+                        if (random() < 0.5) await sync.mergeFromRemoteClients(device);
+                        if (random() < 0.5) saveLocal();
+                        await sync.saveRemote(device, options);
+                        for (const key of edits) saved.add(key);
+                    } else {
+                        await syncDevice(other, options);
+                    }
+                }
+                for (let i = 0; i < 2; i++) {
+                    await syncDevice(device, options);
+                    await syncDevice(other, options);
+                }
+                assert.deepEqual(other.getData(), device.getData(), `run ${run}`);
+                const { a, b, c } = device.getData() as Record<string, object>;
+                const keys = Object.keys({ ...a, ...b, ...c });
+                for (const key of [...saved, ...edits]) assert.ok(keys.includes(key), `run ${run} lost ${key}`);
+            }
+        });
     });
 
     it("restores from a documentID and a store", async () => {

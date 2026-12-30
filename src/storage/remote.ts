@@ -61,6 +61,8 @@ export class RemoteSync {
      *    - `master-index.json`: the index for all the user's clients that have synced to this folder
      *
      * The files are private, unless the document is shared (see `share`).
+     *
+     * If the document was restored from an older copy than what this client saved here, it first merges what it misses.
      */
     public async saveRemote(
         document: Document, options: SaveRemoteOptions = {}
@@ -93,6 +95,9 @@ export class RemoteSync {
             // if we've never written to this store for this client, create a fresh client index
             if (!clientIndex) {
                 clientIndex = newClientIndex(document.getClientID(), options.clientName);
+            }
+            if (clientIndex.latest > (lastReceived(document, clientIndex.clientID) ?? "")) {
+                await this.mergeOwnFiles(document);
             }
             if (clientIndex.latest && document.getDocVersion() <= clientIndex.latest) {
                 // only what differs from the stored master index (usually nothing)
@@ -277,6 +282,10 @@ export class RemoteSync {
             const previous = clientStates.find((s) => s.clientID === clientID);
             return !previous || !previous.lastReceived || previous.lastReceived < client.lastReceived;
         }).map((v) => v[0]);
+        // our own files only have something new if the document was restored from an older copy. They go first, so that
+        // its changes have their new versions before it is compared with what others received
+        const ownID = document.getClientID();
+        clients.sort((a, b) => Number(b === ownID) - Number(a === ownID));
 
         onProgress(0.1);
         const read = this.ownFiles(document.getID());
@@ -521,6 +530,21 @@ export class RemoteSync {
         throw error;
     }
 
+    /**
+     * Merge what the document's own client saved to this store and the document misses, because it was restored from an
+     * older copy (its changes since then get new versions, see `Document.rebaseEdits`)
+     */
+    private async mergeOwnFiles(document: Document): Promise<void> {
+        const clientID = document.getClientID();
+        try {
+            applyNewer(document, await readChain(this.ownFiles(document.getID()), clientID, lastReceived(document, clientID)));
+        } catch (e) {
+            // the files of a retired client can be deleted
+            await this.throwIfRetired(document);
+            throw e;
+        }
+    }
+
     /** Write the document's changes to its latest part file, or to a new one, and update the client index for it */
     private async writePart(
         document: Document, clientIndex: ClientIndex, { partSizeLimit }: SaveRemoteOptions
@@ -548,6 +572,8 @@ export class RemoteSync {
             clientIndex.parts.push(writeToPart);
         }
         writeToPart.toVersion = document.getDocVersion();
+        // the document has everything in its own files up to here, also when it is restored from this part
+        document.getClientState(document.getClientID()).lastReceived = writeToPart.toVersion;
         const dataStr = JSON.stringify(document.getChanges(writeToPart.fromVersion || undefined));
         writeToPart.size = dataStr.length;
         await this.store.putFile({
@@ -738,15 +764,31 @@ interface ChainSource {
 async function mergeChains(document: Document, sources: ChainSource[], onProgress: ProgressFunction): Promise<void> {
     const progress = progressOfAll(sources.length, onProgress);
     const chains = await Promise.all(sources.map(async ({ read, clientID, skip }, i) => {
-        const received = document.getClientStates().find((state) => state.clientID === clientID)?.lastReceived;
         try {
-            return await readChain(read, clientID, received, progress(i));
+            return await readChain(read, clientID, lastReceived(document, clientID), progress(i));
         } catch (e) {
             skip(e);
             return [];
         }
     }));
-    for (const changes of chains.flat()) document.applyChanges(changes);
+    applyNewer(document, chains.flat());
+}
+
+/** Which version of a client a document has, undefined if it has none */
+function lastReceived(document: Document, clientID: ClientID): Version|undefined {
+    return document.getClientStates().find((state) => state.clientID === clientID)?.lastReceived;
+}
+
+/**
+ * Apply changes that were read from files, except what the document already has: while the files were read, it can have
+ * received newer changes of that client another way (sent directly, for example). Applying the older ones after those
+ * would set what was received back to an older version.
+ */
+function applyNewer(document: Document, chain: ChangesObject[]): void {
+    for (const changes of chain) {
+        const received = lastReceived(document, changes.sentBy);
+        if (!received || received < changes.fromVersion) document.applyChanges(changes);
+    }
 }
 
 /** Splits the progress of an operation over a number of equal parts, which can run at the same time */

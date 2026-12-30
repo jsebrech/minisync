@@ -255,13 +255,14 @@ async function sync(doc) {
     await remote.mergeFromRemotePeers(doc, {    // other people
         onPeerError: (link, error) => problems.push({ link, error })
     });
-    await local.saveLocal(doc);
     await remote.saveRemote(doc, { clientName: "Alice's laptop", label: "Alice" });
+    await local.saveLocal(doc);                 // last, so the device also knows what was uploaded
     return problems;
 }
 ```
 
 - **When to sync** is up to the app: when it starts, some seconds after an edit, and every so often to see what others did. Run one sync of a document at a time.
+- **Save on the device last.** Otherwise the app uploads the last changes again every time it starts. This doesn't replace saving the user's edits on the device when they make them: `sync` throws before it gets there when the drive can't be reached.
 - **When the user's own drive can't be reached,** `sync` throws. When only another person's link can't be read, the sync goes on, and that person is in `problems`.
 
 What to show for each error, whether it is thrown or in `problems`:

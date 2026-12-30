@@ -310,6 +310,23 @@ export class Syncable {
     }
 
     /**
+     * Give everything that changed since a version (what getChangesSince sends) a new version
+     */
+    protected renumberChanges(since: Version|undefined, toVersion: Version): void {
+        const state = this.getState();
+        if (isNewerVersion(state.u, since)) state.u = toVersion;
+        // new arrays: a changes object that was made before can have the old ones
+        if (state.p && isNewerVersion(state.p[0], since)) state.p = [toVersion, ...state.p.slice(1)] as Placement;
+        for (const [key, [time, changed, ...removed]] of Object.entries(state.k ?? {})) {
+            if (isNewerVersion(changed, since)) state.k![key] = [time, toVersion, ...removed];
+        }
+        for (const key of Object.keys(this.data)) {
+            const value = (key === "_s") ? undefined : this.wrap(this.data[key]);
+            if (value instanceof Syncable) value.renumberChanges(since, toVersion);
+        }
+    }
+
+    /**
      * Returns an object containing an empty result object for this value object
      * @param [version] the version changes are reported since (only key changes since then are included)
      * @internal

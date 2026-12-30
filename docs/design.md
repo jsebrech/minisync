@@ -183,21 +183,23 @@ To download remote changes (from our clients)
 2. For every client from master index file, download changes: its client index and its part files, read by path from our own store. A client with a missing file is skipped until the next sync, as applying the parts after a gap would lose changes.
     - Check client index file and compare with local ClientState.lastReceived
     - If newer, download all parts with versions we need
-    - Merge the parts in order
+    - Merge the parts in order, except those that the document got another way while they were read (sent directly, for example)
+    - Our own client goes first. A save sets its `lastReceived` to the saved version, so its files are only read after a restart from an older local copy (see "Restarting from a save")
 3. Sync remote users (see below)
 
 To upload changes, for every linked cloud storage account:
-  1. Write the necessary parts files
-  2. Write an updated client index file
-  3. Fetch the master index file
-  4. Update master index with all necessary info (adding the document's new peers), write it
+  1. Read our client index file. If it has a later save than we know of, merge that first (see "Restarting from a save")
+  2. Write the necessary parts files
+  3. Write an updated client index file
+  4. Fetch the master index file
+  5. Update master index with all necessary info (adding the document's new peers), write it
 
-> A save without changes (the document is at the version in its client index) skips steps 1 and 2, and only writes the
+> A save without changes (the document is at the version in its client index) skips steps 2 and 3, and only writes the
 > master index if the names it is given differ from the stored ones, or if the document has new peers. If the master index
 > doesn't have the client's last save, because writing it failed, the save writes both indexes again.
 
 > Several devices can save at the same time. Where the store supports conditional writes, the master index is only
-> written if nobody wrote it since step 3, and otherwise the save starts again at step 3. On other stores the syncing
+> written if nobody wrote it since step 4, and otherwise the save starts again at step 4. On other stores the syncing
 > still works, but may not be aware of some clients until those save again. The client index is written the same way,
 > to detect two documents saving under the same client id, which would overwrite each other's parts.
 
@@ -311,6 +313,7 @@ Strategy 3: publish the document to two stores as different clients
 A Document restored with `minisync.restore` resumes as the client that saved it, at the version of the save. Whatever it did after that save is gone, and its version counts up again through numbers it already used, now with other content.
 
 - **Peers:** if a peer had already received one of those lost versions, or had sent changes that the lost state merged and acknowledged, the peers' bookkeeping (`lastReceived`, `lastAcknowledged`) is ahead of the restored Document. The peer then skips the new content under the reused versions, and never sends again what the restored Document lost. The two don't converge. **Rule: save after every exchange with a peer** (after `applyChanges`, and before sending what `getChanges` gave, including a full snapshot handed to a new client), so a restart only loses what no peer has seen. The fuzzer's authority follows this rule.
+- **The user's store:** needs no such rule. The next merge or save gets back what the local copy misses, and keeps the edits made since the restart (`Document.rebaseEdits`). With several stores, this only works fully for the first one that is synced after the restart.
 - **Mirrors:** a mirror can't tell a reused version by its number, so on a snapshot of the version it has, it also compares the data. Only a snapshot with the same version and the same data means nothing changed.
 
 Streams and mirrors
