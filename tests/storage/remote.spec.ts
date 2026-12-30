@@ -520,6 +520,36 @@ describe("storage - remote sync", () => {
             });
         }
 
+        for (const failing of ["part-", "client-index", "master-index"]) {
+            it(`knows that it isn't saved when the write of the ${failing} file fails, until the next save`, async () => {
+                const document = minisync.create({ a: 1 });
+                const saved = () => document.getClientState(document.getClientID()).lastReceived;
+                await sync.saveRemote(document);
+                const before = document.getDocVersion();
+                assert.equal(saved(), before);
+                document.set("/a", 2);
+                let during: ReturnType<typeof localCopy>|undefined;
+                const putFile = mock.method(store, "putFile", async (file: FileData, options?: PutFileOptions) => {
+                    if (!file.fileName.startsWith(failing)) return MemoryStore.prototype.putFile.call(store, file, options);
+                    during = localCopy(document);
+                    throw new TypeError("offline");
+                });
+                try {
+                    await assert.rejects(sync.saveRemote(document), TypeError);
+                } finally {
+                    putFile.mock.restore();
+                }
+                assert.equal(saved(), before);
+                // also in a copy that was saved on the device in the meantime
+                const device = restart(during!);
+                assert.equal(device.getClientState(device.getClientID()).lastReceived, before);
+
+                await sync.saveRemote(document);
+                assert.equal(saved(), document.getDocVersion());
+                assert.equal((await sync.createFromRemote(document.getID())).get("/a"), 2);
+            });
+        }
+
         for (const how of ["merges", "joins"]) {
             for (const partSizeLimit of [undefined, 1]) {
                 it(`gives its new edits to a device that ${how} between the two writes of a save that stopped, with ` +

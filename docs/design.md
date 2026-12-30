@@ -184,7 +184,7 @@ To download remote changes (from our clients)
     - Check client index file and compare with local ClientState.lastReceived
     - If newer, download all parts with versions we need
     - Merge the parts in order, except those that the document got another way while they were read (sent directly, for example)
-    - Our own client goes first. A save sets its `lastReceived` to the saved version, so its files are only read after a restart from an older local copy (see "Restarting from a save")
+    - Our own client goes first. A save sets its `lastReceived` to the saved version once it is complete, so its files are only read after a restart from an older local copy (see "Restarting from a save")
 3. Sync remote users (see below)
 
 To upload changes, for every linked cloud storage account:

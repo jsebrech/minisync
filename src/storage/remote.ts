@@ -96,7 +96,8 @@ export class RemoteSync {
             if (!clientIndex) {
                 clientIndex = newClientIndex(document.getClientID(), options.clientName);
             }
-            if (clientIndex.latest > (lastReceived(document, clientIndex.clientID) ?? "")) {
+            // a later save than the document knows of. If it wrote that itself, only the end of that save failed
+            if (lastWritten === undefined && clientIndex.latest > (lastReceived(document, clientIndex.clientID) ?? "")) {
                 await this.mergeOwnFiles(document);
             }
             if (clientIndex.latest && document.getDocVersion() <= clientIndex.latest) {
@@ -572,8 +573,6 @@ export class RemoteSync {
             clientIndex.parts.push(writeToPart);
         }
         writeToPart.toVersion = document.getDocVersion();
-        // the document has everything in its own files up to here, also when it is restored from this part
-        document.getClientState(document.getClientID()).lastReceived = writeToPart.toVersion;
         const dataStr = JSON.stringify(document.getChanges(writeToPart.fromVersion || undefined));
         writeToPart.size = dataStr.length;
         await this.store.putFile({
@@ -586,6 +585,7 @@ export class RemoteSync {
 
     /**
      * Write a save into the master index: the names it was given, and the peers that were added to the document.
+     * This completes the save, so from then on the document counts as saved up to that version.
      * @param written Whether the client's files were written: then it also gets a new entry, and is the latest update
      * @return false (writing nothing) if they weren't, and the master index misses an earlier save of the client,
      * because writing it failed then
@@ -617,7 +617,10 @@ export class RemoteSync {
             if (label !== undefined) masterIndex.label = label;
             masterIndex.peers = peers = peersToSave(document, file && masterIndex);
         }, onFirstRead);
-        if (upToDate) adoptPeers(document, peers);
+        if (upToDate) {
+            adoptPeers(document, peers);
+            document.getClientState(clientID).lastReceived = latest;
+        }
         return upToDate;
     }
 
@@ -734,7 +737,8 @@ async function readChain(
         // the part can be newer than the index says, when the save stopped halfway. The client can use that version again
         // for other changes, so it doesn't count as received
         const fromVersion = part.toVersion!;
-        const clientStates = changes.clientStates.map((s) => s.clientID === clientID ? { ...s, lastReceived: fromVersion } : s);
+        const clientStates = changes.clientStates.filter((state) => state.clientID !== clientID);
+        clientStates.push({ clientID, lastReceived: fromVersion });
         return { ...changes, fromVersion, clientStates };
     }));
 }
