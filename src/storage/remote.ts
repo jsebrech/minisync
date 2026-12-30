@@ -731,7 +731,11 @@ async function readChain(
         const changes = parseJsonAs<ChangesObject>(file, ObjectDataType.Changes);
         if (!changes) throw new MissingFileError(`part ${part.id} of client ${clientID} is missing`);
         progress(i + 1)(1);
-        return changes;
+        // the part can be newer than the index says, when the save stopped halfway. The client can use that version again
+        // for other changes, so it doesn't count as received
+        const fromVersion = part.toVersion!;
+        const clientStates = changes.clientStates.map((s) => s.clientID === clientID ? { ...s, lastReceived: fromVersion } : s);
+        return { ...changes, fromVersion, clientStates };
     }));
 }
 

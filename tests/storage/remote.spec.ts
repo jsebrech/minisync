@@ -520,6 +520,45 @@ describe("storage - remote sync", () => {
             });
         }
 
+        for (const how of ["merges", "joins"]) {
+            for (const partSizeLimit of [undefined, 1]) {
+                it(`gives its new edits to a device that ${how} between the two writes of a save that stopped, with ` +
+                    (partSizeLimit ? "a part per save" : "one part"), async () => {
+                    const document = minisync.create({ a: 1 });
+                    await sync.saveRemote(document, { partSizeLimit });
+                    let other = await sync.createFromRemote(document.getID());
+                    document.set("/b", 1);
+                    await sync.saveRemote(document, { partSizeLimit });
+                    const local = localCopy(document);
+                    // the part is written, and its index isn't
+                    document.set("/stopped", 1);
+                    document.set("/stopped", 2);
+                    const putFile = mock.method(store, "putFile", async (file: FileData, options?: PutFileOptions) => {
+                        if (file.fileName === "client-index.json") throw new TypeError("offline");
+                        return MemoryStore.prototype.putFile.call(store, file, options);
+                    });
+                    try {
+                        await assert.rejects(sync.saveRemote(document, { partSizeLimit: undefined }), TypeError);
+                    } finally {
+                        putFile.mock.restore();
+                    }
+                    if (how === "merges") await sync.mergeFromRemoteClients(other);
+                    else other = await sync.createFromRemote(document.getID());
+                    // only what the index says counts as received
+                    const { latest } = await sync.getClientIndex(document.getID(), document.getClientID());
+                    assert.equal(other.getClientState(document.getClientID()).lastReceived, latest);
+
+                    const device = restart(local);
+                    device.set("/new", 1);
+                    await sync.saveRemote(device, { partSizeLimit });
+                    await syncDevice(other, { partSizeLimit });
+                    await syncDevice(device, { partSizeLimit });
+                    assert.equal(other.get("/new"), 1);
+                    assert.deepEqual(device.getData(), other.getData());
+                });
+            }
+        }
+
         it("is back to saving nothing after one sync, also when it lost nothing", async () => {
             for (const lost of [0, 2]) {
                 const { device } = await restarted(lost, 0, {});
