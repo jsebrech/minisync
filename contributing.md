@@ -21,6 +21,17 @@ Commands
 - `npm run fuzz` runs a randomized convergence test of peers, mirrored pages (`--tabs`) and observers. It prints the first run that diverges, minimized, and how to replay it.
 - `npm run bench` measures delta sizes, merges, streams and selections.
 
+Devcontainer
+------------
+
+`.devcontainer/` defines a container with everything above plus the coding agents, for working with Vibe or Claude Code inside it. Open the folder in VS Code and run **Dev Containers: Reopen in Container**.
+
+- The image has Node 22, git, Chromium and a current Docker CLI; `postCreateCommand` runs `npm install` and installs the agent-browser skill.
+- Vibe (CLI and VS Code extension), Claude Code (CLI and extension) and agent-browser are installed. Sign in once with each account; the sign-ins persist across rebuilds on named volumes.
+- Inside the container Vibe runs with auto-approve (`VIBE_DEFAULT_APPROVAL_POLICY` in `devcontainer.json`); on the host it asks as usual. Claude Code uses its default auto mode.
+- `node_modules` is a container-local volume: after adding a dependency on the Mac, run `npm install` inside the container too.
+- The Docker socket is mounted so `npm run test:nextcloud` works inside. An agent in the container can therefore drive the host's Docker daemon and reach whatever Colima mounts into its VM — with the default Colima setup that includes the home folder, `.env` and `.git`. This risk is accepted; only open trusted repositories in the devcontainer.
+
 Changing merge or sync behaviour
 --------------------------------
 

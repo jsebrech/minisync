@@ -1,0 +1,29 @@
+{
+  "name": "minisync",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "root",
+  "features": {
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {}
+  },
+  "runArgs": ["--network", "host"],
+  "mounts": [
+    "source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind",
+    "source=${localWorkspaceFolderBasename}-vibe-home,target=/root/.vibe,type=volume",
+    "source=${localWorkspaceFolderBasename}-claude-home,target=/root/.claude,type=volume",
+    "source=${localWorkspaceFolderBasename}-node-modules,target=${containerWorkspaceFolder}/node_modules,type=volume"
+  ],
+  "remoteEnv": {
+    "CHROME_PATH": "/usr/local/bin/chromium-no-sandbox",
+    "VIBE_DEFAULT_APPROVAL_POLICY": "auto-approve"
+  },
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/root/.claude",
+    "AGENT_BROWSER_EXECUTABLE_PATH": "/usr/local/bin/chromium-no-sandbox"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["mistralai.mistral-vibe-code", "anthropic.claude-code"]
+    }
+  },
+  "postCreateCommand": "npm install && npx -y skills add vercel-labs/agent-browser -g -a claude-code -a mistral-vibe -y"
+}
