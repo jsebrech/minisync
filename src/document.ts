@@ -515,6 +515,15 @@ export class Document extends Syncable implements PatchTarget {
     }
 
     /**
+     * The version of a client that this document has, undefined if it has none
+     * (unlike `getClientState`, this doesn't add a client that is missing)
+     * @internal
+     */
+    public getLastReceived(clientID: ClientID): Version|undefined {
+        return this.getClientStates().find((state) => state.clientID === clientID)?.lastReceived;
+    }
+
+    /**
      * The peers whose links RemoteSync reads, as of the document's last save or restore
      * (`RemoteSync.listPeers` gives the current ones)
      */
