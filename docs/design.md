@@ -103,6 +103,9 @@ Everything is read by a **path relative to the document's folder**. What differs
 
 - **The user's own store**, for the user's own devices. They never need a link, so a private document syncs too.
 - **A link** to the folder, for peers. Only the store of its provider understands the link: "link + path" is one request there (`LinkReader.getLinkedFile`), and `RemoteSync` never builds a url from it.
+- **A link to a folder that the document is inside** (see below): the path is then prefixed with the document's folder in the linked one.
+
+A document can be saved **inside another document's folder** (`RemoteSync.inside`, for groups such as a notebook and its pages). Its folder is then `<folder of the other document>/<folder>/<documentPrefix><id>`, with its own `master-index.json` and client folders in it, and behind a link to the other document it is at `<folder>/<documentPrefix><id>`. The names come from the constructor's options (`folder`, `documentPrefix`, `clientPrefix`) and from `inside`'s options; the file names and the ids stay fixed. The building is one place that puts the folder in front of every path (`pathFor` in `remote.ts`), so no method has exceptions for documents inside another one.
 
 The files are the same in both places, so the same code reads the chain of an own client and of a peer's client (`readChain` in `remote.ts`). If one of its files is missing or can't be read, none of the chain is used, as applying the parts after a gap would lose changes: in a merge that client or peer is skipped until the next sync, and creating a document from it throws.
 
@@ -124,6 +127,8 @@ On a store without conditional writes, or one that can miss a conflict, a save o
 
 A browser can't always turn off a link at Nextcloud. The store can't see why it failed, only that the link is still on. It then throws an `UnshareFailedError`, before anything in the master index changed, so the document stays marked as shared, which it is.
 
+A folder **inside a shared folder** can be shared too, with a link of its own that reads only its own folder, and turning off either link leaves the other working (the store contract checks this). So a document inside another one can be shared separately, and `unshare` of the outer document turns off the one link that covers the whole group — at Nextcloud, where the user may have to turn off each link by hand, a document that is also shared separately keeps its own link, which is turned off separately.
+
 ### Format version
 
 Changes objects and index files say what they are in `_minisync`: a `dataType` and a `version`. There is one format version for all of them (`FORMAT_VERSION`, currently 2). It is checked whenever one is read, and any other version, older or newer, throws an `IncompatibleVersionError`:
@@ -133,12 +138,14 @@ Changes objects and index files say what they are in `_minisync`: a `dataType` a
 
 ### Files
 
-Types of files:
-- `document-XXX/` folder: the folder in the store that a document is kept in
-  - `client-YYY/` folder: the folder that a specific client's version of that document is kept in
-    - `client-index.json` file: for a client of a specific Document, keeps track of the version as well as where to find the parts files containing the Document's data.
-    - `part-ZZZ.json` file(s): the actual document as exported by a specific client, split into chunks
-  - `master-index.json` file: for a user, keeps track of all clients of a document, their own and       those by others. Points to client index files for each client.
+Types of files (here with the default names; `folder`, `documentPrefix` and `clientPrefix` are options of `RemoteSync`, and a document made by `inside` adds a folder inside another document's folder, with the same files in it):
+- `documents/` folder: what the documents are in
+  - `document-XXX/` folder: the folder in the store that a document is kept in
+    - `client-YYY/` folder: the folder that a specific client's version of that document is kept in
+      - `client-index.json` file: for a client of a specific Document, keeps track of the version as well as where to find the parts files containing the Document's data.
+      - `part-ZZZ.json` file(s): the actual document as exported by a specific client, split into chunks
+    - `master-index.json` file: for a user, keeps track of all clients of a document, their own and       those by others. Points to client index files for each client.
+    - `pages/document-ZZZ/` folder: a document inside this one (the folder and prefix are `inside`'s options), with its own `master-index.json` and `client-…/` folders
 
 `client-index.json` file contents:
 - `latest`: string = latest version
@@ -273,6 +280,19 @@ only new clients there, so they aren't recognised, and are added next to their o
 A peer's label is the `label` of their master index. `mergeFromRemotePeers` reads every peer's master index and writes
 changed labels into ours. In the documents of the user's other devices the label lags until they save; `listPeers` reads
 the master index.
+
+**A document inside another one has two lists of peers.** Its own (in its master index, for sharing it separately),
+and the peers followed in the documents it is inside, read from their master indexes in the drive — the copy on the
+device can lag, and only a document that was never saved uses the peers on the device. Behind the link of a peer
+followed in the outer document, this document is at the path of its folder in theirs; a merge reads both lists,
+skipping a peer who doesn't have the document yet (no master index at that path behind their link) without an error,
+and checking that what is there is this document's master index. Only the document's own peers get their labels
+refreshed, and `listPeers` lists only them, so the app can tell the two kinds apart (also for `onPeerError`).
+`createFromPeers(id)` creates a document that someone else made: from the user's own drive first, then from the peers
+whose links cover its folder, as a new client, with the document's own peers (usually none yet) — not the source's.
+A peer followed through both lists is read through both links; the second read brings nothing new and is skipped. (A
+later optimization can skip a chain that another peer offers at the same client and version, with the second link as a
+fallback.)
 
 ### Gotcha's
 

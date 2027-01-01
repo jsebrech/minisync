@@ -83,6 +83,18 @@ export class LinkAccessError extends Error {
     }
 }
 
+/**
+ * Thrown when a document or a file of its chain isn't there: by `createFromRemote` and `createFromPeers` when the
+ * document isn't in the drive and none of the peers followed has it, and when a chain has a gap (a file that an
+ * index refers to doesn't exist). Not for a link that can't be read (`AccessRequiredError`).
+ */
+export class MissingFileError extends Error {
+    constructor(message: string = "the document is missing") {
+        super(message);
+        this.name = "MissingFileError";
+    }
+}
+
 /** A reader that recognised a link, and the error it gave */
 export interface ReadAttempt {
     reader: LinkReader;

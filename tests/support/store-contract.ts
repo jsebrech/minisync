@@ -186,6 +186,28 @@ export function describeStoreContract(name: string, options: StoreContractOption
                 await assert.rejects(linked(otherLink, "file.json"), LinkAccessError);
             });
 
+            it("shares a folder inside a shared folder, with a link of its own", async () => {
+                const path = newFolder();
+                await put(path, "only-outer.json", "1");
+                await put([...path, "sub"], "file.json", "2");
+                const outer = await store.shareFolder(path, byLink);
+                const inner = await store.shareFolder([...path, "sub"], byLink);
+                // each link reads its own folder, and not the folder around it
+                assert.equal(await linked(outer, "file.json", ["sub"]), "2");
+                assert.equal(await linked(inner, "file.json"), "2");
+                assert.equal(await linked(inner, "only-outer.json"), null);
+                // turning off either link leaves the other working
+                await store.unshareFolder([...path, "sub"]);
+                await assert.rejects(linked(inner, "file.json"),
+                    (e) => e instanceof LinkAccessError && e.link === inner);
+                assert.equal(await linked(outer, "file.json", ["sub"]), "2");
+                const innerAgain = await store.shareFolder([...path, "sub"], byLink);
+                await store.unshareFolder(path);
+                await assert.rejects(linked(outer, "file.json", ["sub"]),
+                    (e) => e instanceof LinkAccessError && e.link === outer);
+                assert.equal(await linked(innerAgain, "file.json"), "2");
+            });
+
             it("turns off the link, also twice and for a folder that isn't shared", async () => {
                 const path = newFolder();
                 await store.unshareFolder(path);

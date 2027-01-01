@@ -14,7 +14,7 @@ export class LocalSync {
 
     /**
      * Save a document to a local store
-     * @param document Document to aave
+     * @param document Document to save
      * @return The document's ID (to restore from)
      */
     public async saveLocal(document: Document): Promise<ObjectID> {

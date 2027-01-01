@@ -7,8 +7,9 @@ This guide is for a web app without a server of its own, whose users keep their 
 2. [Connecting to Nextcloud](#connecting-to-nextcloud)
 3. [Syncing](#syncing)
 4. [Sharing with people](#sharing-with-people)
-5. [Several accounts](#several-accounts)
-6. [Writing a store of your own](#writing-a-store-of-your-own)
+5. [Groups of documents](#groups-of-documents)
+6. [Several accounts](#several-accounts)
+7. [Writing a store of your own](#writing-a-store-of-your-own)
 
 In the recipes, `local` is a `LocalSync` and `remote` a `RemoteSync`. Functions that aren't defined here, such as `showMessage`, are the app's own.
 
@@ -369,6 +370,95 @@ async function continueWithout(doc) {
 
 Whoever was left out keeps the old document as it was. Everyone who stays should stop editing it, as edits in the old document don't reach the new one.
 
+## Groups of documents
+
+An app can have documents that belong together, such as a notebook and its pages. The group can then be shared as a whole, instead of needing to share each document separately. This is implemented by storing documents inside of the folder of another document. The app is responsible for managing groups, all minisync provides is a basic folder primitive `remote.inside()`.
+
+```js
+const remote = new RemoteSync(store, [store], {
+    folder: "notebooks", documentPrefix: "notebook-", clientPrefix: "device-"   // optional; the defaults are "documents", "document-", "client-"
+});
+const pages = remote.inside(notebook, { folder: "pages", documentPrefix: "page-" });
+
+await pages.saveRemote(page);                  // saved in the notebook's folder: notebooks/notebook-7/pages/page-2/…
+await pages.mergeFromRemotePeers(page);        // from the peers followed in the notebook, and the page's own peers
+const page = await pages.createFromPeers(id);  // a page that someone else in the group made
+await pages.share(page);                       // a link to only this page
+```
+
+- **`inside` takes the document, or only its id,** for someone who doesn't have the notebook. Then there are only the page's own peers. The page is saved in the same place either way, so nothing has to move when the notebook arrives later.
+- **A page has two lists of peers,** and a merge reads both. `remote.listPeers(notebook)` gives the people followed in the notebook, and so in every page. `pages.listPeers(page)` gives only those that this page is shared with separately. `addPeer` and `unshare` work the same way: on the notebook they count for all pages, on a page only for its separate sharing.
+- **The names of the folders can't change once something was saved,** so keep them in one place in the app, such as a function `pagesOf(notebook)`. The readme has [the rules for names](../readme.md#in-a-cloud-drive).
+- **Every method works for a document inside another one,** also `mergeFromRemoteClients`, `retireClient` and `deleteRetiredClient`.
+
+### How to implement
+
+The list of the group is **in the app's own document**, such as the notebook, next to its title and the order of its pages.
+
+```js
+// The notebook's data: { "title": "Recipes", "pages": { "<page id>": { "title": "Soup" } } }
+```
+
+Syncing a group then looks like this. `pagesOf(notebook)` gives the `RemoteSync` for its pages, `localPage(id)` gives the device's copy of a page of this group (or `null`), and `keepPage(page)` remembers a new page:
+
+```js
+/** Gives the pages that failed, with the reason */
+async function syncGroup(notebook) {
+    const pages = pagesOf(notebook);
+    const problems = [];
+    await remote.mergeFromRemoteClients(notebook);
+    await remote.mergeFromRemotePeers(notebook);
+    for (const id of Object.keys(notebook.getData("/pages") ?? {})) {
+        const known = localPage(id);
+        let page = known;
+        if (!page) {
+            try {
+                page = await pages.createFromPeers(id);
+            } catch {
+                continue;   // nobody followed has it yet; a later sync tries again
+            }
+        }
+        try {
+            await pages.mergeFromRemoteClients(page);
+            await pages.mergeFromRemotePeers(page);
+            await pages.saveRemote(page);
+            if (!known) keepPage(page);   // only once its copy is in the drive
+            await local.saveLocal(page);
+        } catch (error) {
+            problems.push({ id, error });   // the next sync tries this page again
+        }
+    }
+    // the pages go first, then the notebook
+    await remote.saveRemote(notebook);
+    await local.saveLocal(notebook);   // last, so the device also knows what was uploaded
+    return problems;
+}
+```
+
+It doesn't have to run in one go. An app can sync the open page first and the others in the background, and save the notebook once for several pages. What matters:
+
+- **Save the pages in the drive before the notebook.** Otherwise the list can promise a page that isn't there yet. If saving a page fails, the next sync tries again.
+- **Keep a new page only once its copy is in the drive.**
+- **Only look for a page among the pages of this group,** not among all documents on the device. Anyone in the group can edit the list, and what is synced ends up in the group's folder.
+- **Save every edit on the device right away,** not only during a sync. Otherwise a restart can lose the edit before the next sync.
+
+**For a large group,** checking every page makes the requests grow with the number of pages. An app can keep an index of saved client versions in the notebook and skip unchanged pages as an optimization, at the cost of extra bookkeeping and ordering rules.
+
+### Joining a group
+
+Whoever joins gets the notebook as usual (`createFromUrl`, then `share` to save it and reply), and then syncs the group to get the pages. **In a large group that is slow at Dropbox,** so get the open page first, then the others a few at a time, and save the copies in the background.
+
+### Sharing only a page
+
+The app puts the notebook's id in the invite, next to the page's id and link. Whoever joins saves the page with `remote.inside(notebookID, names)`, never by itself — the id gives no access to the notebook. The page then has its own link and its own peers, next to the notebook's.
+
+### If someone has a page and joins the notebook later
+
+Bob has one page of Alice, and gets an invite to her notebook:
+
+- **His page is already in the right place.** The app only adds the notebook, and uses `inside(notebook)` from then on. The page keeps its own link and peers, and he still has it when he loses the notebook.
+- **The app asks him before it sends his link to the notebook**, as that link also covers his page: "People in this notebook will also see your copy of this page." If he doesn't want that, he can follow the notebook without sending a link back.
+
 ## Several accounts
 
 An app can be connected to several accounts, at one provider or at different ones. Each document lives in one of them, its **home**. The others can still be needed to read the links of people whose documents live elsewhere.
@@ -421,6 +511,7 @@ A store for `RemoteSync` implements the `RemoteStore` interface (in [src/storage
 
 **Sharing:**
 - `shareFolder` makes a folder readable for whoever has the link, with everything in it now and later, and **never writable**. It gives the same link when the folder is already shared. If the account or the provider can't do that, throw an `UnsupportedAccessError`, with a message for the user.
+- A folder **inside a shared folder** can be shared too, with a link of its own that reads only its own folder, and turning off either link leaves the other working. (Documents can be saved inside another document's folder, and one of them shared separately; see [Groups of documents](#groups-of-documents).)
 - `unshareFolder` turns off the link, and succeeds if there is none. If the link is still on after trying, and the user can turn it off at the provider, throw an `UnshareFailedError` with the address of the page for that.
 - `isValidLink` recognises the provider's links by their shape, without a request.
 - `getLinkedFile` reads a file by its path in the linked folder. Give `null` if the file is missing, and throw a `LinkAccessError` only if **the link itself** is refused. Some providers give the same error for both, and then need another request to tell them apart.

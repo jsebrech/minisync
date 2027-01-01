@@ -6,8 +6,8 @@ import {
     type Version
 } from "../types.ts";
 import {
-    AccessRequiredError, AuthorizationRequiredError, ConflictError, InvalidPeerError, LinkAccessError, type ReadAttempt,
-    RetiredError
+    AccessRequiredError, AuthorizationRequiredError, ConflictError, InvalidPeerError, LinkAccessError,
+    MissingFileError, type ReadAttempt, RetiredError
 } from "./errors.ts";
 import type {
     Access, ClientIndex, ClientIndexPart, ClientInfo, FileData, FileHandle, LinkReader, ListClientsOptions, MasterIndex,
@@ -23,11 +23,49 @@ const MASTER_INDEX_ATTEMPTS = 3;
 const RETRY_DELAY = 250;
 
 /**
- * Per document and store, the revision of the client index last written for that document, to detect another
- * document saving under the same client id (only when the store returns revisions). Kept per document rather than
- * per RemoteSync, so that several RemoteSyncs saving the same document don't look like two writers.
+ * Per document, store and client index path, the revision of the client index last written for that document, to
+ * detect another document saving under the same client id (only when the store returns revisions). Kept per document
+ * and path rather than per RemoteSync, so that several RemoteSyncs saving the same document in the same place (such
+ * as two `inside` calls for the same document and folder) don't look like two writers.
  */
-const clientIndexRevisions = new WeakMap<Document, WeakMap<RemoteStore, string>>();
+const clientIndexRevisions = new WeakMap<Document, WeakMap<RemoteStore, Map<string, string>>>();
+
+/** What a folder or prefix of the layout may look like: lower-case letters, digits, `-` and `_` (Dropbox ignores case) */
+const NAME_PATTERN = /^[a-z0-9_-]+$/;
+
+/** The folder in a document's folder that attachments live in (see the attachments plan); no other folder may use it */
+const ATTACHMENTS_FOLDER = "attachments";
+
+function checkName(kind: string, name: string, allowEmpty: boolean): void {
+    if (!name) {
+        if (!allowEmpty) throw new Error(`${kind} can't be empty`);
+        return;
+    }
+    if (!NAME_PATTERN.test(name)) {
+        throw new Error(`${kind} "${name}" may only have lower-case letters, digits, - and _`);
+    }
+}
+
+/** The options of `RemoteSync`: the names of the folders in the store (see `inside` for the names inside a document) */
+export interface RemoteSyncOptions {
+    /** the folder that the documents are in (default "documents"); the same on all of a user's devices */
+    folder?: string;
+    /** what comes before a document's id in the name of its folder (default "document-", may be empty) */
+    documentPrefix?: string;
+    /**
+     * what comes before a client's id in the name of its folder (default "client-", can't be empty);
+     * the same for everyone, as others read these folders behind every link
+     */
+    clientPrefix?: string;
+}
+
+/** The options of `RemoteSync.inside`: the names of the folders inside a document (the same for everyone) */
+export interface InsideOptions {
+    /** the folder inside the document that its documents are in (default "documents") */
+    folder?: string;
+    /** what comes before a document's id in the name of its folder (default "document-", may be empty) */
+    documentPrefix?: string;
+}
 
 /**
  * Syncing documents to remote stores
@@ -39,9 +77,62 @@ export class RemoteSync {
     /** what reads the links of peers: the first one that recognises a link and can read it is used */
     public readonly readers: LinkReader[];
 
-    constructor(store: RemoteStore, readers: LinkReader[] = [store]) {
+    /** the folder that this sync's documents are in, and what comes before their ids and their clients' ids */
+    private readonly folder: string;
+    private readonly documentPrefix: string;
+    private readonly clientPrefix: string;
+    /**
+     * Set for a sync made by `inside`: the document that this sync's documents are inside, and its sync.
+     * The peers followed in it are followed in this sync's documents too, as its link covers their folders.
+     */
+    private parent?: { sync: RemoteSync, documentID: ObjectID, document?: Document };
+
+    constructor(store: RemoteStore, readers: LinkReader[] = [store], options: RemoteSyncOptions = {}) {
         this.store = store;
         this.readers = readers;
+        this.folder = options.folder ?? "documents";
+        this.documentPrefix = options.documentPrefix ?? "document-";
+        this.clientPrefix = options.clientPrefix ?? "client-";
+        checkName("folder", this.folder, false);
+        checkName("documentPrefix", this.documentPrefix, true);
+        checkName("clientPrefix", this.clientPrefix, false);
+        // a client's folder is next to the attachments folder in every document's folder, so their names can't mix
+        if (ATTACHMENTS_FOLDER.startsWith(this.clientPrefix)) {
+            throw new Error(`clientPrefix "${this.clientPrefix}" would let a client's folder be called ${ATTACHMENTS_FOLDER}`);
+        }
+    }
+
+    /**
+     * A sync for the documents inside another document's folder: they are saved in that folder, and its link covers
+     * them. The peers followed in the document are followed in these too (read from its master index in the drive,
+     * or from the document itself if it was never saved); the documents here have a list of their own peers as well,
+     * for sharing one of them separately. The names are the same for everyone, as others look for these documents by
+     * them behind the document's link.
+     * @param document The document, or only its id (for someone who doesn't have it: then there are only the
+     * documents' own peers)
+     * @param options The names of the folder inside the document and of the documents' folders in it
+     */
+    public inside(document: Document|ObjectID, options: InsideOptions = {}): RemoteSync {
+        const folder = options.folder ?? "documents";
+        const documentPrefix = options.documentPrefix ?? "document-";
+        checkName("folder", folder, false);
+        checkName("documentPrefix", documentPrefix, true);
+        if (folder === ATTACHMENTS_FOLDER) {
+            throw new Error(`a folder inside a document can't be called ${ATTACHMENTS_FOLDER}`);
+        }
+        if (folder.startsWith(this.clientPrefix)) {
+            throw new Error(`a folder inside a document can't start with clientPrefix "${this.clientPrefix}", ` +
+                "as a client's folder could then have its name");
+        }
+        const sync = new RemoteSync(this.store, this.readers, {
+            folder, documentPrefix, clientPrefix: this.clientPrefix
+        });
+        sync.parent = {
+            sync: this,
+            documentID: typeof document === "string" ? document : document.getID(),
+            document: typeof document === "string" ? undefined : document
+        };
+        return sync;
     }
 
     /**
@@ -51,7 +142,7 @@ export class RemoteSync {
      * @return the updated client index in case data was saved (or the master index had missed an earlier save),
      * null otherwise
      *
-     * The remote store is organized like this:
+     * The remote store is organized like this (the names are the options of the constructor, here the defaults):
      * - `documents/`
      *   - `document-{id}/`: all data for a specific document belonging to this store's user
      *     - `client-{id}/`; data for a specific client that the user has synced
@@ -59,6 +150,8 @@ export class RemoteSync {
      *       - `part-00000XYZ.json`: a changes file for a particular range of versions uploaded by this client
      *       - `part-...`
      *    - `master-index.json`: the index for all the user's clients that have synced to this folder
+     * Documents made by `inside` are in a folder inside another document's folder, and their clients' folders are in
+     * their own folder, with the same names.
      *
      * The files are private, unless the document is shared (see `share`).
      *
@@ -72,7 +165,7 @@ export class RemoteSync {
         try {
             // what have we stored before?
             const clientIndexHandle = {
-                path: pathFor(document.getID(), document.getClientID()),
+                path: this.pathFor(document.getID(), document.getClientID()),
                 fileName: "client-index.json"
             };
             const clientIndexFile = await this.store.getFile(clientIndexHandle);
@@ -82,9 +175,12 @@ export class RemoteSync {
             // the client index has only one writer: this document. When someone else wrote it since this document did,
             // another document saves under the same client id, and saving would overwrite its parts.
             // (a missing client index is no other writer: its files were deleted, and this save starts them again)
-            const revisions = clientIndexRevisions.get(document) ?? new WeakMap<RemoteStore, string>();
-            clientIndexRevisions.set(document, revisions);
-            const lastWritten = clientIndexFile ? revisions.get(this.store) : undefined;
+            const key = [...clientIndexHandle.path, clientIndexHandle.fileName].join("/");
+            let revisions = clientIndexRevisions.get(document);
+            if (!revisions) clientIndexRevisions.set(document, revisions = new WeakMap());
+            let byPath = revisions.get(this.store);
+            if (!byPath) revisions.set(this.store, byPath = new Map());
+            const lastWritten = clientIndexFile ? byPath.get(key) : undefined;
             if (lastWritten !== undefined && clientIndexFile?.revision !== undefined && clientIndexFile.revision !== lastWritten) {
                 throw twoWritersError(document);
             }
@@ -127,13 +223,13 @@ export class RemoteSync {
                     throw twoWritersError(document);
                 }
                 // the write may have happened with its reply lost: the next save takes the revision it reads
-                revisions.delete(this.store);
+                byPath.delete(key);
                 throw e;
             }
             if (savedClientIndex.revision !== undefined) {
-                revisions.set(this.store, savedClientIndex.revision);
+                byPath.set(key, savedClientIndex.revision);
             } else {
-                revisions.delete(this.store);
+                byPath.delete(key);
             }
             onProgress(0.6); // 3 of 5 steps done
             await this.updateMasterIndex(
@@ -162,7 +258,7 @@ export class RemoteSync {
         document: Document, { access = { mode: "link" }, ...options }: ShareOptions = {}
     ): Promise<string> {
         await this.saveRemote(document, options);
-        const link = await this.store.shareFolder(pathFor(document.getID()), access);
+        const link = await this.store.shareFolder(this.pathFor(document.getID()), access);
         await this.writeMasterIndex(document, (masterIndex) => {
             masterIndex.url = link;
         });
@@ -177,7 +273,7 @@ export class RemoteSync {
         const documentID = document.getID();
         const link = await this.getSharedLink(documentID);
         // first, so that a failure after it leaves a document that looks shared but is private, not the other way around
-        await this.store.unshareFolder(pathFor(documentID));
+        await this.store.unshareFolder(this.pathFor(documentID));
         let peers: Peer[] = [];
         await this.writeMasterIndex(document, (masterIndex, file) => {
             peers = [];
@@ -240,7 +336,7 @@ export class RemoteSync {
     public async createFromRemote(
         documentID: ObjectID, forClientID ?: ObjectID
     ): Promise<Document> {
-        const { document, masterIndex } = await restoreFrom(this.ownFiles(documentID), forClientID);
+        const { document, masterIndex } = await restoreFrom(this.ownFiles(documentID), forClientID, this.clientPrefix);
         // the master index has this user's peers: those in the parts are older
         document.setPeers(masterIndex.peers ?? []);
         return document;
@@ -252,12 +348,46 @@ export class RemoteSync {
      * @throws AccessRequiredError if the link can't be read (or another error: see `readLinked`)
      */
     public async createFromUrl(url: string): Promise<Document> {
-        const { document, masterIndex } = await restoreFrom(this.linkedFiles(url));
+        const { document, masterIndex } = await restoreFrom(this.linkedFiles(url), undefined, this.clientPrefix);
         // sync with them from now on (the first save adds them to the peers that this user already has)
         document.setPeers([
             { url, latestUpdate: masterIndex.latestUpdate, label: masterIndex.label, unsaved: true }
         ]);
         return document;
+    }
+
+    /**
+     * Create a document that this user doesn't have yet, from the user's own drive or from the peers whose links
+     * cover its folder: its own peers (if its master index is in the drive), and the peers followed in the documents
+     * it is inside (see `inside`), whose links cover its folder. Useful for a document that someone else added to a
+     * document that this user follows. The new document is a new client; its own peers are the ones in its master
+     * index in the drive (usually none yet), not the peers of the documents it is inside.
+     * @param documentID The document's ID
+     * @throws if none of them has the document, or what they have can't be read (the first such error)
+     */
+    public async createFromPeers(documentID: ObjectID): Promise<Document> {
+        // the user's own drive first: another device may have saved the document there
+        try {
+            return await this.createFromRemote(documentID);
+        } catch (e) {
+            if (!(e instanceof MissingFileError)) throw e;
+        }
+        const covering = await this.coveringPeers(documentID);
+        const errors: unknown[] = [];
+        for (const { peer, prefix } of covering) {
+            try {
+                const { document } = await restoreFrom(
+                    this.linkedFiles(peer.url, prefix), undefined, this.clientPrefix, documentID);
+                // the peers of the lists above, not the source's own peers (see `inside`)
+                document.setPeers(covering.filter((source) => source.direct).map((source) => source.peer));
+                return document;
+            } catch (e) {
+                errors.push(e);
+            }
+        }
+        const failed = errors.find((e): e is Error => e instanceof Error && !(e instanceof MissingFileError));
+        if (failed) throw failed;
+        throw new MissingFileError("the document is not in the drive, and none of the peers followed has it");
     }
 
     /**
@@ -294,7 +424,7 @@ export class RemoteSync {
         // (mid-update) because it would slow us down a lot and it should fix itself on the next sync.
         await mergeChains(document, clients.map((clientID) => ({
             read, clientID, skip: (e) => logSkipped(document, { client: clientID }, e)
-        })), (completion) => onProgress(0.1 + 0.8 * completion));
+        })), (completion) => onProgress(0.1 + 0.8 * completion), this.clientPrefix);
         onProgress(1);
         log("debug", "remote: merge", () => ({
             ...logIDs(document), from: "clients", listed: listed.length,
@@ -306,6 +436,9 @@ export class RemoteSync {
     /**
      * Merge changes from other users.
      * A peer that can't be read is skipped (and logged): a later merge tries it again.
+     * For a document made by `inside`, this reads both its own peers and the peers followed in the documents it is
+     * inside (see `inside`): behind their links, this document is at the path of its folder in theirs. A peer who
+     * doesn't have the document yet is skipped without an error.
      * @param document The document to merge changes into (this is modified by this operation!)
      * @param options.onProgress A function called to indicate progress of this operation
      * @param options.onPeerError A function called with the link of each peer that was skipped, and why:
@@ -317,8 +450,8 @@ export class RemoteSync {
         { onProgress = defaultProgress, onPeerError }: MergePeersOptions = {}
     ): Promise<Document> {
         const start = performance.now();
-        // also those that aren't saved yet
-        const myPeers = peersToSave(document, await this.getMasterIndex(document.getID()));
+        // the document's own peers (also those that aren't saved yet), and those of the documents it is inside
+        const covering = await this.coveringPeers(document.getID(), document);
         // (the link isn't logged, as it gives access to the data)
         const skip = (link: string, who: LogDetails, error: unknown) => {
             onPeerError?.(link, error);
@@ -326,21 +459,34 @@ export class RemoteSync {
         };
 
         onProgress(0.1);
-        const indexProgress = progressOfAll(myPeers.length, (completion) => onProgress(0.1 + 0.3 * completion));
-        // fetch the master index of every peer
-        const theirMasterIndexes = (await Promise.all(myPeers.map(async (peer, position) => {
+        const indexProgress = progressOfAll(covering.length, (completion) => onProgress(0.1 + 0.3 * completion));
+        // fetch the master index of every peer, at the path where this document is behind their link
+        const theirMasterIndexes = (await Promise.all(covering.map(async ({ peer, prefix, direct }, position) => {
             try {
-                const theirMasterIndex = await readMasterIndex(this.linkedFiles(peer.url));
+                const read = this.linkedFiles(peer.url, prefix);
+                // behind a link of the documents it is inside, a missing master index means they don't have this
+                // document yet, which is not an error; behind a link to its own folder, it is
+                const theirMasterIndex = direct ? await readMasterIndex(read) : await readMasterIndexIfPresent(read);
+                if (!theirMasterIndex) {
+                    indexProgress(position)(1);
+                    return null;
+                }
+                if (!direct && theirMasterIndex.documentID !== document.getID()) {
+                    // at this path behind their link is another document, not this one
+                    return logSkipped(document, { peer: position },
+                        new Error(`the master index there is of another document (${theirMasterIndex.documentID})`));
+                }
                 indexProgress(position)(1);
-                return { peer, position, theirMasterIndex };
+                return { peer, prefix, direct, position, theirMasterIndex };
             } catch (e) {
                 return skip(peer.url, { peer: position }, e);
             }
         }))).filter((s) => !!s); // remove nulls
-        // refresh the labels that the peers changed (usually none, and then nothing is written)
+        // refresh the labels that the peers changed (usually none, and then nothing is written).
+        // Only the document's own peers: the labels of the peers of the documents it is inside belong to their lists
         const labels = new Map(theirMasterIndexes
-            .filter(({ peer, theirMasterIndex }) =>
-                typeof theirMasterIndex.label === "string" && theirMasterIndex.label !== peer.label)
+            .filter(({ direct, peer, theirMasterIndex }) =>
+                direct && typeof theirMasterIndex.label === "string" && theirMasterIndex.label !== peer.label)
             .map(({ peer, theirMasterIndex }) => [peer.url, theirMasterIndex.label]));
         if (labels.size > 0) {
             const relabel = (peers: Peer[]) => {
@@ -360,16 +506,16 @@ export class RemoteSync {
         onProgress(0.4);
         // for every peer, read the chain of the latest updated client of that peer
         // (this should already contain the clientState of the clients we know)
-        await mergeChains(document, peers.map(({ peer, position, theirMasterIndex }) => {
+        await mergeChains(document, peers.map(({ peer, prefix, position, theirMasterIndex }) => {
             const { clientID } = theirMasterIndex.latestUpdate;
             return {
-                read: this.linkedFiles(peer.url), clientID,
+                read: this.linkedFiles(peer.url, prefix), clientID,
                 skip: (e) => skip(peer.url, { peer: position, client: clientID }, e)
             };
-        }), (completion) => onProgress(0.4 + 0.5 * completion));
+        }), (completion) => onProgress(0.4 + 0.5 * completion), this.clientPrefix);
         onProgress(1);
         log("debug", "remote: merge", () => ({
-            ...logIDs(document), from: "peers", listed: myPeers.length, newer: peers.length, duration: since(start),
+            ...logIDs(document), from: "peers", listed: covering.length, newer: peers.length, duration: since(start),
         }));
         return document;
     }
@@ -470,7 +616,7 @@ export class RemoteSync {
             throw new Error(`unable to delete the files of client ${clientID} of document ${document.getID()}: ` +
                 "it is not retired from this store (retireClient retires it)");
         }
-        const files = await this.store.listFiles(pathFor(document.getID(), clientID));
+        const files = await this.store.listFiles(this.pathFor(document.getID(), clientID));
         const isClientIndex = (file: FileHandle) => file.fileName === "client-index.json";
         const results = await Promise.allSettled(
             files.filter((file) => !isClientIndex(file)).map((file) => this.store.deleteFile(file)));
@@ -496,17 +642,55 @@ export class RemoteSync {
 
     public async getClientIndex(documentID: ObjectID, clientID: ClientID): Promise<ClientIndex> {
         return parseJsonAs<ClientIndex>(
-            await this.ownFiles(documentID)(clientIndexOf(clientID)), ObjectDataType.ClientIndex)!;
+            await this.ownFiles(documentID)(clientIndexOf(clientID, this.clientPrefix)), ObjectDataType.ClientIndex)!;
+    }
+
+    /** The path of a document's folder in the store, and of a client's folder in it */
+    private pathFor(documentID: ObjectID, clientID?: ClientID): string[] {
+        const path = [...this.basePath(), this.documentPrefix + documentID];
+        if (clientID) path.push(this.clientPrefix + clientID);
+        return path;
+    }
+
+    /** The path of the folder that this sync's document folders are in */
+    private basePath(): string[] {
+        return this.parent ? [...this.parent.sync.pathFor(this.parent.documentID), this.folder] : [this.folder];
+    }
+
+    /**
+     * The peers whose links cover a document's folder: its own peers, and (for a document made by `inside`) the
+     * peers followed in the documents it is inside, recursively. Each comes with the path of this document's folder
+     * behind their link, and whether their link points to this document's own folder (then a missing master index
+     * behind it is an error) or to a folder that contains it (then it means they don't have this document yet).
+     */
+    private async coveringPeers(documentID: ObjectID, document?: Document): Promise<CoveringPeer[]> {
+        const masterIndex = await this.getMasterIndex(documentID);
+        // the document's own peers: those in its master index, and those added to the document since its last save.
+        // Without the document (creating one), only the master index's
+        const own = document ? peersToSave(document, masterIndex) : (masterIndex?.peers ?? []);
+        const covering: CoveringPeer[] = own.map((peer) => ({ peer, prefix: [], direct: true }));
+        if (this.parent) {
+            // behind a link that covers the parent document, this document is in its folder, in this sync's folder
+            const here = [this.folder, this.documentPrefix + documentID];
+            const above = await this.parent.sync.coveringPeers(this.parent.documentID, this.parent.document);
+            for (const { peer, prefix } of above) {
+                covering.push({ peer, prefix: [...prefix, ...here], direct: false });
+            }
+        }
+        return covering;
     }
 
     /** Reads the files of a document in the user's own store */
     private ownFiles(documentID: ObjectID): ReadFile {
-        return ({ path, fileName }) => this.store.getFile({ path: [...pathFor(documentID), ...path], fileName });
+        return ({ path, fileName }) => this.store.getFile({ path: [...this.pathFor(documentID), ...path], fileName });
     }
 
-    /** Reads the files of a document that someone shared */
-    private linkedFiles(link: string): ReadFile {
-        return (file) => this.readLinked(link, file);
+    /**
+     * Reads the files of a document that someone shared, at `prefix` behind their link: the path of this document's
+     * folder in the folder the link points to (empty for a link to the document's own folder)
+     */
+    private linkedFiles(link: string, prefix: string[] = []): ReadFile {
+        return (file) => this.readLinked(link, { ...file, path: [...prefix, ...file.path] });
     }
 
     /**
@@ -538,7 +722,8 @@ export class RemoteSync {
     private async mergeOwnFiles(document: Document): Promise<void> {
         const clientID = document.getClientID();
         try {
-            applyNewer(document, await readChain(this.ownFiles(document.getID()), clientID, lastReceived(document, clientID)));
+            applyNewer(document, await readChain(
+                this.ownFiles(document.getID()), clientID, this.clientPrefix, lastReceived(document, clientID)));
         } catch (e) {
             // the files of a retired client can be deleted
             await this.throwIfRetired(document);
@@ -576,7 +761,7 @@ export class RemoteSync {
         const dataStr = JSON.stringify(document.getChanges(writeToPart.fromVersion || undefined));
         writeToPart.size = dataStr.length;
         await this.store.putFile({
-            path: pathFor(document.getID(), document.getClientID()),
+            path: this.pathFor(document.getID(), document.getClientID()),
             fileName: partFileName(writeToPart),
             contents: dataStr
         });
@@ -636,7 +821,7 @@ export class RemoteSync {
         change: (masterIndex: MasterIndex, file: FileData|null) => boolean|void|Promise<boolean|void>,
         onFirstRead?: () => void
     ): Promise<void> {
-        const handle = { ...MASTER_INDEX, path: pathFor(document.getID()) };
+        const handle = { ...MASTER_INDEX, path: this.pathFor(document.getID()) };
         for (let attempt = 1; ; attempt++) {
             const file = await this.store.getFile(handle);
             if (attempt === 1) onFirstRead?.();
@@ -701,13 +886,10 @@ interface MergePeersOptions {
  */
 type ReadFile = (file: FileHandle) => Promise<FileData|null>;
 
-/** Thrown when a file that an index refers to doesn't exist */
-class MissingFileError extends Error {}
-
 const MASTER_INDEX: FileHandle = { path: [], fileName: "master-index.json" };
 
-function clientIndexOf(clientID: ClientID): FileHandle {
-    return { path: ["client-" + clientID], fileName: "client-index.json" };
+function clientIndexOf(clientID: ClientID, clientPrefix: string): FileHandle {
+    return { path: [clientPrefix + clientID], fileName: "client-index.json" };
 }
 
 /** Read the master index of a saved document */
@@ -718,19 +900,31 @@ async function readMasterIndex(read: ReadFile): Promise<MasterIndex & { latestUp
 }
 
 /**
+ * Read the master index behind a link that may not have the document: null if there is none, or nothing was saved
+ * @throws if the file that is there isn't a master index, or can't be read
+ */
+async function readMasterIndexIfPresent(read: ReadFile): Promise<(MasterIndex & { latestUpdate: LatestUpdate })|null> {
+    const masterIndex = parseJsonAs<MasterIndex>(await read(MASTER_INDEX), ObjectDataType.MasterIndex);
+    if (!masterIndex?.latestUpdate) return null;
+    return { ...masterIndex, latestUpdate: masterIndex.latestUpdate };
+}
+
+/**
  * Read what a client saved: its index, and its parts after a version (all of them without one), in order.
  * @throws if one can't be read: applying the parts after a gap would lose changes for good
  */
 async function readChain(
-    read: ReadFile, clientID: ClientID, after?: Version|null, onProgress: ProgressFunction = defaultProgress
+    read: ReadFile, clientID: ClientID, clientPrefix: string,
+    after?: Version|null, onProgress: ProgressFunction = defaultProgress
 ): Promise<ChangesObject[]> {
-    const clientIndex = parseJsonAs<ClientIndex>(await read(clientIndexOf(clientID)), ObjectDataType.ClientIndex);
+    const clientIndex = parseJsonAs<ClientIndex>(
+        await read(clientIndexOf(clientID, clientPrefix)), ObjectDataType.ClientIndex);
     if (!clientIndex) throw new MissingFileError(`the index of client ${clientID} is missing`);
     const parts = clientIndex.parts.filter((part) => !after || after < part.toVersion!);
     const progress = progressOfAll(parts.length + 1, onProgress);
     progress(0)(1);
     return Promise.all(parts.map(async (part, i) => {
-        const file = await read({ path: ["client-" + clientID], fileName: partFileName(part) });
+        const file = await read({ path: [clientPrefix + clientID], fileName: partFileName(part) });
         const changes = parseJsonAs<ChangesObject>(file, ObjectDataType.Changes);
         if (!changes) throw new MissingFileError(`part ${part.id} of client ${clientID} is missing`);
         progress(i + 1)(1);
@@ -745,15 +939,18 @@ async function readChain(
 
 /** Create a document from what the latest client saved, as a new client, or as the client that is asked for */
 async function restoreFrom(
-    read: ReadFile, forClientID?: ClientID
+    read: ReadFile, forClientID?: ClientID, clientPrefix: string = "client-", expectedDocumentID?: ObjectID
 ): Promise<{ document: Document, masterIndex: MasterIndex & { latestUpdate: LatestUpdate } }> {
     // a file can go missing while it is read, when its client is deleted in the meantime:
     // then the master index is read again, once, as it then points to another client
     for (let attempt = 1; ; attempt++) {
         try {
             const masterIndex = await readMasterIndex(read);
+            if (expectedDocumentID !== undefined && masterIndex.documentID !== expectedDocumentID) {
+                throw new MissingFileError("the document is missing");
+            }
             if (forClientID && masterIndex.clients[forClientID]?.retired) throw new RetiredError(forClientID);
-            const chain = await readChain(read, forClientID ?? masterIndex.latestUpdate.clientID);
+            const chain = await readChain(read, forClientID ?? masterIndex.latestUpdate.clientID, clientPrefix);
             return { document: documentFromParts(chain, !!forClientID), masterIndex };
         } catch (e) {
             if (!(e instanceof MissingFileError) || attempt >= 2) throw e;
@@ -769,11 +966,13 @@ interface ChainSource {
 }
 
 /** Read what the document doesn't have yet of each client, all at the same time, and then merge it one by one */
-async function mergeChains(document: Document, sources: ChainSource[], onProgress: ProgressFunction): Promise<void> {
+async function mergeChains(
+    document: Document, sources: ChainSource[], onProgress: ProgressFunction, clientPrefix: string
+): Promise<void> {
     const progress = progressOfAll(sources.length, onProgress);
     const chains = await Promise.all(sources.map(async ({ read, clientID, skip }, i) => {
         try {
-            return await readChain(read, clientID, lastReceived(document, clientID), progress(i));
+            return await readChain(read, clientID, clientPrefix, lastReceived(document, clientID), progress(i));
         } catch (e) {
             skip(e);
             return [];
@@ -833,17 +1032,18 @@ function parseJsonAs<T>(file: FileData|null, dataType: ObjectDataType): T|null {
     return result as T;
 }
 
+/** A peer whose link covers a document's folder, and where the document is behind that link */
+interface CoveringPeer {
+    peer: Peer;
+    /** the path of the document's folder in the folder that the link points to */
+    prefix: string[];
+    /** whether the link points to the document's own folder (a missing master index behind it is an error) */
+    direct: boolean;
+}
+
 /** The name of a part's file, in its client's folder */
 function partFileName(part: ClientIndexPart): string {
     return "part-" + String(part.id).padStart(8, "0") + ".json";
-}
-
-function pathFor(documentID: ObjectID, clientID?: ClientID): string[] {
-    const path = ["documents", "document-" + documentID];
-    if (clientID) {
-        path.push("client-" + clientID);
-    }
-    return path;
 }
 
 /** An error about a file, named by its path (behind a link, its path in the shared folder) */

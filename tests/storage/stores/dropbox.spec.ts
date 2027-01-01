@@ -28,7 +28,7 @@ describeStoreContract("DropboxStore on Dropbox", {
     },
     createUnauthorized: () => new DropboxStore(new Dropbox({ accessToken: "sl.invalid" }), "minisync_test_contract"),
     otherLinks: ["https://www.dropbox.com/", "https://www.dropbox.com/scl/fi/abc/file.json?rlkey=x"],
-    timeout: 60000,
+    timeout: 120000,
     skip
 });
 

@@ -688,10 +688,10 @@ export class Document extends Syncable implements PatchTarget {
     }
 
     /**
-     * Is this document newer than the latest update of another client?
-     * @param otherUpdate The other client's latest update
+     * Does this document have that version of that client (or a newer one)?
+     * @param otherUpdate The client and version to compare with; `updated` isn't used
      */
-    public isNewerThan(otherUpdate: LatestUpdate): boolean {
+    public isNewerThan(otherUpdate: Pick<LatestUpdate, "clientID"|"version">): boolean {
         // crossed wires, assume we're older
         if (!otherUpdate) return false;
         const clientState = this.getClientState(otherUpdate.clientID);
