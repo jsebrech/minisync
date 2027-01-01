@@ -1,5 +1,4 @@
 import type { Document } from "../document.ts";
-import { report } from "./report.ts";
 
 /** The level of an entry, the most severe first */
 export type LogLevel = "error" | "warn" | "info" | "debug";
@@ -99,4 +98,15 @@ export function logIDs(document: Document): LogDetails {
 /** How long it is since a performance.now(), in ms */
 export function since(start: number): number {
     return Math.round(performance.now() - start);
+}
+
+/**
+ * Report an error without throwing it at the caller: with reportError where there is one (browsers), otherwise as an
+ * uncaught exception, which ends the process by default (Node)
+ * @see https://developer.mozilla.org/en-US/docs/Web/API/Window/reportError
+ */
+export function report(error: unknown): void {
+    const reportError = (globalThis as { reportError?: (e: unknown) => void; }).reportError;
+    if (reportError) reportError(error);
+    else queueMicrotask(() => { throw error; });
 }

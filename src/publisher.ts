@@ -3,7 +3,7 @@
  * publish (the diff from the tree before), and keeps the selections on them up to date.
  * The Document and the Mirror both offer their stream() and select() through one.
  */
-import { report } from "./helpers/report.ts";
+import { report } from "./helpers/logging.ts";
 import { diff } from "./json/diff.ts";
 import type { PatchOp } from "./json/patch.ts";
 import { TreeIndex } from "./json/tree.ts";
