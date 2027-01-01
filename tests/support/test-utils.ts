@@ -97,6 +97,46 @@ export function applyToTree(tree: unknown, ops: PatchOp[]): unknown {
     return applyOps(tree, TreeIndex.of(tree), ops, { withMeta: true }).root;
 }
 
+/**
+ * Whether two JSON values are deeply equal, ignoring the order of object keys (as two canonically stringified values
+ * compare). Allocation-free, and with an identity short-circuit, so frozen, structurally shared trees compare in the
+ * size of their difference. The values are JSON: no undefined object properties, NaN, functions or symbols in them.
+ */
+export function sameJSON(a: unknown, b: unknown): boolean {
+    return sameValue(a, b, false);
+}
+
+/**
+ * Whether two JSON values are deeply equal, ignoring object keys named _s (minisync's state: ids and times).
+ * For comparing states captured at different times, whose object ids differ: a fuzzer replay makes its ids at a
+ * later time than the run that was recorded.
+ */
+export function sameData(a: unknown, b: unknown): boolean {
+    return sameValue(a, b, true);
+}
+
+function sameValue(a: unknown, b: unknown, ignoreState: boolean): boolean {
+    if (a === b) return true;
+    if (!a || !b || (typeof a !== "object") || (typeof b !== "object")) return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {
+        const other = b as unknown[];
+        if (a.length !== other.length) return false;
+        for (let i = 0; i < a.length; i++) if (!sameValue(a[i], other[i], ignoreState)) return false;
+        return true;
+    }
+    const record = a as Record<string, unknown>;
+    const other = b as Record<string, unknown>;
+    const keys = ignoreState ? Object.keys(record).filter((key) => key !== "_s") : Object.keys(record);
+    const otherKeys = ignoreState ? Object.keys(other).filter((key) => key !== "_s") : Object.keys(other);
+    if (keys.length !== otherKeys.length) return false;
+    for (const key of keys) {
+        if (!Object.hasOwn(other, key)) return false;
+        if (!sameValue(record[key], other[key], ignoreState)) return false;
+    }
+    return true;
+}
+
 export { deepFreeze } from "../../src/json/helpers.ts";
 
 /** A row of a published tree: an object with an id */

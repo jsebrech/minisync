@@ -4,7 +4,7 @@ import * as minisync from "../src/minisync.ts";
 import type { Document } from "../src/document.ts";
 import type { ChangeMessage, SnapshotMessage, StreamMessage } from "../src/publisher.ts";
 import { PatchError, type PatchOp } from "../src/json/patch.ts";
-import { applyToTree } from "./support/test-utils.ts";
+import { applyToTree, sameJSON } from "./support/test-utils.ts";
 
 // the Document's side of streams: its published tree, the messages it sends, and its versions
 describe("Document streams", () => {
@@ -426,6 +426,82 @@ describe("Document streams", () => {
             c1.set("/a", 3);
             await tick();
             assert.deepEqual(s.changes().map((m) => [m.source, m.prevVersion]), [["local", version]]);
+        });
+
+        it("bumps the version on every local change of the data", () => {
+            // The fuzzer skips its per-step checks for a client whose version didn't move since its last
+            // check, which is only sound when its data can't have changed either. Local edits go through
+            // updateState (syncable.ts), which bumps the document version; merges bump it through
+            // adoptChange and the placement paths (see the next test and "pass on a merged move" in
+            // syncable.spec.ts). Each case here must both change the data and bump the version, so a
+            // mutation path that doesn't bump it fails here once it has a case. (A restart replaces the
+            // Document, which the fuzzer's identity check covers.)
+            const cases: [string, (doc: Document) => void][] = [
+                ["set a key", (doc) => doc.set("/b/x", 1)],
+                ["set an array element", (doc) => doc.set("/l/0", 9)],
+                ["set a nested key", (doc) => doc.set("/n/d/e/0/o", 2)],
+                ["remove a key", (doc) => doc.get("/b").remove("x")],
+                ["remove an array entry", (doc) => doc.get("/l").remove(0)],
+                ["push", (doc) => doc.get("/l").push(4)],
+                ["pop", (doc) => doc.get("/l").pop()],
+                ["shift", (doc) => doc.get("/l").shift()],
+                ["unshift", (doc) => doc.get("/l").unshift(0)],
+                ["splice out", (doc) => doc.get("/l").splice(1, 1)],
+                ["splice in", (doc) => doc.get("/l").splice(1, 0, "x")],
+                ["a move, removed and put back", (doc) => {
+                    const row = doc.get("/l").splice(0, 1)[0];
+                    doc.get("/l").splice(2, 0, row);
+                }],
+                ["a proxy index set", (doc) => { doc.get("/l").getProxy()[0] = 9; }],
+                ["a proxy length", (doc) => { doc.get("/l").getProxy().length = 1; }],
+                ["a proxy fill", (doc) => { doc.get("/l").getProxy().fill(0); }],
+                ["a proxy copyWithin", (doc) => { doc.get("/l").getProxy().copyWithin(0, 1); }],
+                ["a proxy delete", (doc) => { delete doc.get("/l").getProxy()[0]; }],
+                ["a proxy sort", (doc) => { doc.get("/l").getProxy().sort(); }],
+                ["applyPatch add", (doc) => doc.applyPatch([{ op: "add", path: "/b/y", value: 1 }])],
+                ["applyPatch remove", (doc) => doc.applyPatch([{ op: "remove", path: "/b/x" }])],
+                ["applyPatch replace", (doc) => doc.applyPatch([{ op: "replace", path: "/b/x", value: 1 }])],
+                ["applyPatch move", (doc) => doc.applyPatch([{ op: "move", from: "/l/0", path: "/l/2" }])],
+                ["applyPatch copy", (doc) => doc.applyPatch([{ op: "copy", from: "/b", path: "/c" }])],
+            ];
+            for (const [name, mutate] of cases) {
+                const doc = minisync.create({ b: { x: 0 }, l: [3, 1, 2], n: { d: { e: [{ o: 1 }] } } });
+                const before = doc.getData("", { ids: true });
+                const version = doc.getDocVersion();
+                mutate(doc);
+                assert.ok(!sameJSON(before, doc.getData("", { ids: true })), `${name}: the case must change the data`);
+                assert.notEqual(doc.getDocVersion(), version, `${name} changed the data without bumping the version`);
+            }
+        });
+
+        it("bumps the version when a merge changes the data", (t) => {
+            // Merges that change the data bump the version too, through adoptChange on the merged objects
+            // (syncable.ts). The placement paths' own version bumps (mergePlacement, createFromRemote) are
+            // pinned by "pass on a merged move" in syncable.spec.ts: without them a merged move is not
+            // passed on and the clients diverge
+            t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+            const merges: [string, (c2: Document) => void][] = [
+                ["an edit", (c2) => c2.set("/b/x", 1)],
+                ["a removal", (c2) => c2.get("/b").remove("x")],
+                ["a move within an array", (c2) => {
+                    const row = c2.get("/l").splice(0, 1)[0];
+                    c2.get("/l").push(row);
+                }],
+                ["a move into another key", (c2) => {
+                    const row = c2.get("/l").splice(0, 1)[0];
+                    c2.get("/b").set("/moved", row);
+                }],
+            ];
+            for (const [name, edit] of merges) {
+                const [c1, c2] = synced({ b: { x: 0 }, l: [{ o: 1 }, { o: 2 }, { o: 3 }] });
+                t.mock.timers.tick(1000);
+                edit(c2);
+                const before = c1.getData("", { ids: true });
+                const version = c1.getDocVersion();
+                send(c2, c1);
+                assert.ok(!sameJSON(before, c1.getData("", { ids: true })), `${name}: the merge must change the data`);
+                assert.notEqual(c1.getDocVersion(), version, `merging ${name} changed the data without bumping the version`);
+            }
         });
     });
 

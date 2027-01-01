@@ -21,7 +21,7 @@ import type { AnyValue, Transport } from "../../src/types.ts";
 import {
     type MemoryAuthority, memoryAuthority, MemoryNetwork, memoryTransport, type MemoryTransport,
 } from "../support/memory-transport.ts";
-import { applyToTree } from "../support/test-utils.ts";
+import { applyToTree, sameData, sameJSON } from "../support/test-utils.ts";
 import type { Step } from "./peers.ts";
 
 /** The layer an invariant is about: an observer (the recorder), a tab (mirror or transport) */
@@ -41,9 +41,6 @@ export const TAB_COUNT = 2;
 /** The most steps the network holds a message back */
 const MAX_DELAY = 20;
 
-// stringify with sorted keys, so key order doesn't count as a difference
-const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
-    ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 // linear congruential generator of 31 bit numbers (as main.ts)
 const lcg = (n: number) => ((Math.imul(n, 1103515245) + 12345) & 0x7fffffff);
@@ -167,8 +164,9 @@ export class TabWorld {
     private changesA = 0;
     private tabCount = 0;
     private readonly observers: Observer[];
-    /** A's data (with ids) at each version it published since it (re)started, built from its stream */
-    private stateAt = new Map<string, string>();
+    /** A's data (with ids) at each version it published since it (re)started, built from its stream.
+     *  The trees are copy-on-write, so a stored one stays valid */
+    private stateAt = new Map<string, unknown>();
     private treeA: { version: string|null; data: unknown } = { version: null, data: undefined };
     /** what A's stream showed of the tabs' batches since it (re)started: their batch ids, the markers of the rows */
     private appliedBatches = new Set<string>();
@@ -177,8 +175,9 @@ export class TabWorld {
     private saved = { version: "", batches: new Set<string>(), markers: new Set<string>() };
     /** the tabs' batches the authority applied, in any of its lives ("tab/batchId") */
     private readonly everApplied = new Set<string>();
-    /** the state each batch was written against, for a batch made when its tab had nothing pending ("tab/batchId") */
-    private readonly bases = new Map<string, string>();
+    /** the state each batch was written against, for a batch made when its tab had nothing pending ("tab/batchId").
+     *  A frozen node of the tab's mirror, so it stays valid */
+    private readonly bases = new Map<string, unknown>();
     /** invariants broken between the checks: in A's stream as its messages pass, in the batches, in the refreshes */
     private readonly errors: LayerError[] = [];
     /** the next marker of a row added in this run */
@@ -205,7 +204,7 @@ export class TabWorld {
         this.authority.send = (client, batch) => {
             const key = `${client}/${batch.batchId}`;
             const base = this.bases.get(key);
-            const atBase = (base !== undefined) && (base === canonical(this.authority.doc.getData("", { ids: true })));
+            const atBase = (base !== undefined) && sameJSON(base, this.authority.doc.getData("", { ids: true }));
             const result = send(client, batch);
             result.then(() => this.everApplied.add(key), (e: unknown) => {
                 // a plain error isn't a refusal: the client had no open stream (the authority restarted)
@@ -236,7 +235,7 @@ export class TabWorld {
     edit(slot: number, ops: PatchOp[]): void {
         const tab = this.slots[slot];
         const { mirror } = tab;
-        const base = mirror.state.pending ? null : canonical(mirror.getData());
+        const base = mirror.state.pending ? null : mirror.getData();
         mirror.applyPatch(ops);
         const batchId = mirror.state.batchIds.at(-1);
         if ((base !== null) && (batchId !== undefined)) this.bases.set(`${tab.id}/${batchId}`, base);
@@ -320,7 +319,7 @@ export class TabWorld {
         const doc = clients[1];
         const { confirmed, confirmedVersion } = observer.mirror.state;
         observer.restarts++;
-        if ((confirmedVersion !== doc.getDocVersion()) || (canonical(confirmed) !== canonical(doc.getData("", { ids: true })))) {
+        if ((confirmedVersion !== doc.getDocVersion()) || !sameJSON(confirmed, doc.getData("", { ids: true }))) {
             observer.lossyRestarts++;
         }
         observer.doc = doc;
@@ -363,12 +362,12 @@ export class TabWorld {
                 throw new LayerError("observer", `observer ${observer.name} refreshed ${observer.refreshes.length} times ` +
                     `in ${observer.restarts} restarts of which ${observer.lossyRestarts} lost changes`);
             }
-            if (canonical(observer.mirror.getData()) !== canonical(observer.doc.getData("", { ids: true }))) {
+            if (!sameJSON(observer.mirror.getData(), observer.doc.getData("", { ids: true }))) {
                 throw new LayerError("observer", `observer ${observer.name} differs from its Document`);
             }
         }
-        const data = canonical(a.getData("", { ids: true }));
-        if (this.stateAt.get(a.getDocVersion()) !== data) {
+        const data = a.getData("", { ids: true });
+        if (!sameJSON(this.stateAt.get(a.getDocVersion()), data)) {
             throw new LayerError("observer", `A's stream doesn't add up to A at its version ${a.getDocVersion()}`);
         }
         for (const tab of this.slots) {
@@ -377,7 +376,7 @@ export class TabWorld {
             const twice = nodeInTwoPlaces(shown);
             if (twice) throw new LayerError("tab", `${tab.id} has one node in two places: ${twice}`);
             if (tab.view.error) throw new LayerError("tab", `${tab.id}'s own stream: ${tab.view.error}`);
-            if (canonical(tab.view.data) !== canonical(shown)) {
+            if (!sameJSON(tab.view.data, shown)) {
                 throw new LayerError("tab", `${tab.id}'s own stream differs from what it shows`);
             }
         }
@@ -396,12 +395,12 @@ export class TabWorld {
             if (pending || inFlight) {
                 throw new LayerError("tab", `${tab.id} has a batch pending, with nothing in flight on the network`);
             }
-            if (canonical(tab.mirror.getData()) !== data) throw new LayerError("tab", `${tab.id} differs from A`);
+            if (!sameJSON(tab.mirror.getData(), data)) throw new LayerError("tab", `${tab.id} differs from A`);
             const expected = (confirmedVersion === null) ? undefined : this.stateAt.get(confirmedVersion);
             if (expected === undefined) {
                 throw new LayerError("tab", `${tab.id} is at version ${confirmedVersion}, which A didn't publish since it started`);
             }
-            if (canonical(confirmed) !== expected) {
+            if (!sameJSON(confirmed, expected)) {
                 throw new LayerError("tab", `${tab.id}'s confirmed state differs from A's at version ${confirmedVersion}`);
             }
         }
@@ -506,7 +505,7 @@ export class TabWorld {
             this.treeA = { version: message.version, data: applyToTree(this.treeA.data, json<PatchOp[]>(message.ops)) };
             this.changesA++;
         }
-        this.stateAt.set(message.version, canonical(this.treeA.data));
+        this.stateAt.set(message.version, this.treeA.data);
         if ((message.type !== "change") || !message.source.startsWith("tab")) return;
         const batch = `${message.source}/${message.batchId}`;
         if (this.appliedBatches.has(batch)) {
@@ -561,8 +560,8 @@ export interface TabContext {
 
 /** One action of a tab step, drawn when the run is generated and replayed as it is */
 type Action =
-    /** drawnOn: the tab's state the ops were drawn from (canonical): on that state they must apply */
-    | { kind: "tab"; tab: number; ops: PatchOp[]; drawnOn: string }
+    /** drawnOn: the tab's state the ops were drawn from (a frozen node): on that state they must apply */
+    | { kind: "tab"; tab: number; ops: PatchOp[]; drawnOn: unknown }
     | { kind: "a"; array: string; index: number; insert: string|null };
 
 const escape = (key: string) => key.replaceAll("~", "~0").replaceAll("/", "~1");
@@ -638,7 +637,11 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step; networkStep
             const others = arrays.filter((c) => (c.pointer !== from) && !c.pointer.startsWith(from + "/"));
             const target = ((random() < 0.5) || !others.length) ? source : pick(others);
             const length = (target === source) ? source.node.length - 1 : target.node.length;
-            return [{ op: "move", from, path: `${afterRemoval(target.pointer, from)}/${int(length + 1)}` }];
+            const path = `${afterRemoval(target.pointer, from)}/${int(length + 1)}`;
+            // RFC 6902 forbids a from that is a prefix of the path: afterRemoval shifts a target inside the next
+            // element of the same array into the moved element's own place, which would move it into itself
+            if (path.startsWith(`${from}/`)) return null;
+            return [{ op: "move", from, path }];
         }
     }
 
@@ -665,13 +668,13 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step; networkStep
                 world.stats.skipped++;
                 return;
             }
-            const state = canonical(data);
             try {
                 world.edit(action.tab, action.ops);
             } catch (e) {
                 if (!(e instanceof PatchError)) throw e;
-                // ops drawn from this very state must apply to it
-                if (state === action.drawnOn) {
+                // ops drawn from this very state must apply to it. The comparison ignores _s: a replay makes
+                // its object ids at a later time than the run that drew the ops, and ids must not hide a refusal
+                if (sameData(data, action.drawnOn)) {
                     throw new LayerError("tab", `${world.tabId(action.tab)} refused an edit drawn from its own state: ${e.message}`);
                 }
                 // when replaying a shorter run, the ops may not apply to the tab's state anymore
@@ -714,7 +717,7 @@ export function tabActions(fuzz: TabContext): { tabStep: () => Step; networkStep
                         const data = world.tabs[tab].getData();
                         // a new tab has no data until its first snapshot
                         const ops = (data === undefined) ? null : drawEdit(data, world);
-                        return ops && { kind: "tab" as const, tab, ops, drawnOn: canonical(data) };
+                        return ops && { kind: "tab" as const, tab, ops, drawnOn: data };
                     })(int(TAB_COUNT));
                     if (!action) continue;
                     actions.push(action);

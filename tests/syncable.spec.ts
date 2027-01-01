@@ -631,6 +631,43 @@ describe("peer to peer", () => {
                 for (const client of [c0, c1, c2]) assert.deepEqual(client.getData(), {b: [1, 2, 2]});
             });
 
+            it("should pass on a merged move to clients that only sync through the merger", (t) => {
+                // Minimized fuzzer run (seed 1, run 21, --tabs 0): without the version bump of the placement
+                // paths in syncable.ts (mergePlacement, createFromRemote), c1 never learns of the moved map
+                t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+                // the run's clock skews, emulated by setting the time before each client's step
+                const skew = [0, -38000, 35000];
+                let now = Date.UTC(2026, 0, 1);
+                const at = (client: number) => {
+                    now += 1000;
+                    t.mock.timers.setTime(now + skew[client]);
+                };
+                const c0 = minisync.create({ a: [1, { o: 0 }], b: { x: 0 }, c: 1,
+                    l: Array.from({ length: 30 }, (_, i) => (i % 3) ? i : { o: i }),
+                    m: Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["k" + i, (i % 2) ? i : { x: i }])),
+                    n: { d: { e: [{ o: 1, f: { x: 1 } }], g: { x: 1 } } } });
+                setClientID(c0, "c0");
+                const c1 = minisync.create(json(c0.getChanges()));
+                setClientID(c1, "c1");
+                const c2 = minisync.create(json(c0.getChanges()));
+                setClientID(c2, "c2");
+                const clients = [c0, c1, c2];
+                const sync = (from: number, to: number) => {
+                    at(to);
+                    clients[to].applyChanges(json(clients[from].getChangesForClient(clients[to].getClientID())));
+                };
+                at(2);
+                c2.set("/x", c2.remove("m"));
+                sync(2, 0);
+                sync(1, 0);
+                for (let round = 0; round < 4; round++) {
+                    for (let from = 0; from < 3; from++) {
+                        for (let to = 0; to < 3; to++) if (from !== to) sync(from, to);
+                    }
+                }
+                for (const client of clients) assert.deepEqual(client.getData(), c0.getData());
+            });
+
             it("should give objects the time at which they were added to an array", (t) => {
                 t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
                 const [c1] = synced({a: []});

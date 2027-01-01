@@ -45,14 +45,15 @@
  * The peer actions (edits and syncs) are in peers.ts, the tabs and their invariants in tabs.ts. The library is loaded
  * below, once Date is patched: no fuzz module imports it statically, except tabs.ts, which is itself loaded then.
  *
- * The runner is async: after every step, both when a run is generated and when it is replayed, it awaits a
- * macrotask, so the Documents' flush and their stream deliveries have run before the next step is drawn or checked.
- * Generating and replaying must wait the same way, or a replay could see another state than the run it replays;
- * steps that wait for the network (the network steps) return a promise, which is awaited too.
+ * The runner is async: after every step it awaits a macrotask, so the Documents' flush and their stream deliveries
+ * have run before the next step is drawn or checked. A run is generated and checked in one pass; a failing run is
+ * replayed (by diverges) for its report and the minimizer, and the replay waits the same way, or it could see
+ * another state than the run it replays; steps that wait for the network (the network steps) return a promise,
+ * which is awaited too.
  */
 import { parseArgs } from "node:util";
 import type { Document } from "../../src/document.ts";
-import { setClientID } from "../support/test-utils.ts";
+import { setClientID, sameJSON } from "../support/test-utils.ts";
 import { peerActions, type Step } from "./peers.ts";
 
 const { values: args } = parseArgs({
@@ -147,7 +148,8 @@ const joinRandom = () => ((joinSeed = lcg(joinSeed)) / 2147483648);
 let crossingSeed = 0;
 const crossingRandom = () => ((crossingSeed = lcg(crossingSeed)) / 2147483648);
 const json = (o: unknown) => JSON.parse(JSON.stringify(o));
-// stringify with sorted keys, so key order doesn't count as a difference
+// stringify with sorted keys, so key order doesn't count as a difference.
+// Kept for the end-of-run comparison and the --print output; the per-step checks use sameJSON (cheaper)
 const canonical = (v: unknown) => JSON.stringify(v, (_key, x) => (x && (typeof x === "object") && !Array.isArray(x))
     ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
 /**
@@ -213,18 +215,80 @@ function createClients(): Document[] {
     return clients;
 }
 
-/** Generate and run the steps of a random run (it ends early at a step that crashes) */
-async function generateRun(steps: number): Promise<Step[]> {
+/** One in this many skips of a client's checks is verified against its data at the last check */
+const SKIP_SAMPLE = 16;
+
+/**
+ * The checks of a run, shared by the single pass and the replays, so they check the same way: the streams (without
+ * tabs, on every client; with tabs, A and B are streamed by their observers and A by the tabs, and C keeps none),
+ * and after every step the index and the published tree of every client, and the tabs' invariants. A client whose
+ * document and version are as they were at its last check is skipped: every change bumps the document version, so
+ * its data, index and published tree can't have changed since they were checked. One in SKIP_SAMPLE skips is
+ * verified against the data kept from its last check, so a change that didn't bump the version fails the run (the
+ * invariant itself is pinned by the "bumps the version" tests in document.spec.ts).
+ */
+function stepChecker(clients: Document[], tabs: TabWorld|null) {
+    const streams = new AbortController();
+    if (!tabs) for (const client of clients) client.stream({ signal: streams.signal });
+    const isStreamed = (at: number) => !tabs || (at < 2);
+    const seen = new Set<string>();
+    const lastChecked: { doc: Document; version: string; data?: unknown }[] = [];
+    let skipped = 0;
+    /** The checks after a step; a client that joined gets its stream first, from the caller */
+    const check = () => {
+        const due: number[] = [];
+        for (let at = 0; at < clients.length; at++) {
+            const client = clients[at];
+            const version = client.getDocVersion();
+            const last = lastChecked[at];
+            if (last && (last.doc === client) && (last.version === version)) {
+                if ((last.data !== undefined) && (++skipped % SKIP_SAMPLE === 0)
+                    && !sameJSON(last.data, client.getData("", { ids: true }))) {
+                    throw new Error(`${client.getClientID()} changed its data without bumping its version`);
+                }
+                continue;
+            }
+            due.push(at);
+            lastChecked[at] = { doc: client, version };
+        }
+        for (const at of due) checkIndex(clients[at], seen);
+        for (const at of due) {
+            const client = clients[at];
+            // the data at this check, kept to verify later skips against (checkPublished returns what it compared)
+            lastChecked[at].data = isStreamed(at) ? checkPublished(client) : client.getData("", { ids: true });
+        }
+        tabs?.check(clients);
+    };
+    return { streams, isStreamed, check };
+}
+
+/**
+ * Generate and run the steps of a random run, with the checks after every step and the end phase, so a run that
+ * passes is executed once, not generated and then replayed. The checks draw no randomness, so the steps drawn are
+ * the same as without them; a failing run is replayed by diverges, for its report and the minimizer.
+ * @return the steps, and null if the run converged, otherwise what diverged
+ */
+async function generateAndCheck(steps: number): Promise<{ steps: Step[]; result: string[] | null }> {
     idSeed = runSeed;
     tabSeed = lcg(runSeed ^ 0x7ab5);
     joinSeed = lcg(runSeed ^ 0x101e);
     crossingSeed = lcg(runSeed ^ 0xc255);
     const clients = createClients();
     const tabs = await createTabs(clients);
+    const checker = stepChecker(clients, tabs);
     const result: Step[] = [];
+    let failure: string[] | null = null;
     const add = async (step: Step) => {
         result.push(step);
-        await runStep(step, clients, tabs);
+        try {
+            await runStep(step, clients, tabs);
+            if (!tabs && step.join) clients[step.join.client].stream({ signal: checker.streams.signal });
+            checker.check();
+        } catch (e) {
+            failure = (e instanceof LayerError) ? [`diverged in ${e.layer}: ${e.message}`]
+                : [`crashed: ${(e as Error).message}`];
+            throw e;
+        }
     };
     // with tabs, a network step after a step, more often than not
     const maybeNetwork = async () => {
@@ -272,12 +336,66 @@ async function generateRun(steps: number): Promise<Step[]> {
                 await maybeTabs();
             }
         }
-    } catch {
-        // the run crashed, replaying it reports the error
-    } finally {
-        tabs?.close();
+    } catch (e) {
+        // a step or check failed (recorded in failure by add), or drawing a step crashed: both fail the run
+        if (!failure) {
+            failure = (e instanceof LayerError) ? [`diverged in ${e.layer}: ${e.message}`]
+                : [`crashed: ${(e as Error).message}`];
+        }
     }
-    return result;
+    if (!failure) failure = await finishRun(clients, tabs, checker);
+    tabs?.close();
+    if (tabs) addStats(tabs.stats);
+    return { steps: result, result: failure };
+}
+
+/**
+ * The end of a run: the network delivers everything, then the peers sync (through crossing messages only first,
+ * when --crossing is on), and it is checked that they converged, that the published trees are their data, and that
+ * a full snapshot restores to the same data.
+ * @return null if they have the same data, otherwise their data or the error that occurred
+ */
+async function finishRun(clients: Document[], tabs: TabWorld|null,
+    checker: ReturnType<typeof stepChecker>): Promise<string[] | null> {
+    try {
+        // the network delivers everything, then the peers sync (and the network delivers what each sync sends)
+        await tabs?.settle();
+        tabs?.check(clients);
+        if (crossing > 0) {
+            for (let round = 0; round < 6; round++) {
+                await runStep(crossingStep(0, 1), clients, tabs);
+                await tabs?.settle();
+                tabs?.check(clients);
+            }
+            const [a, b] = clients.map((client) => canonical(client.getData()));
+            if (a !== b) return [`c0 after crossing messages: ${a}`, `c1 after crossing messages: ${b}`];
+        }
+        for (let round = 0; round < 4; round++) {
+            for (let from = 0; from < 3; from++) {
+                for (let to = 0; to < 3; to++) {
+                    if (from === to) continue;
+                    await runStep(syncStep(from, to), clients, tabs);
+                    await tabs?.settle();
+                    tabs?.check(clients);
+                }
+            }
+        }
+        for (let at = 0; at < clients.length; at++) if (checker.isStreamed(at)) checkPublished(clients[at]);
+        tabs?.checkEnd(clients);
+        checker.streams.abort();
+        const data = clients.map((client) => canonical(client.getData()));
+        if ((data[0] !== data[1]) || (data[1] !== data[2])) return data;
+        lastData = data[0];
+        // a full snapshot must restore to the same data
+        const restored = clients.map((client) => canonical(minisync.restore(json(client.getChanges())).getData()));
+        if (restored.some((r, i) => r !== data[i])) {
+            return [`same data: ${data[0]}`, ...restored.map((r, i) => `restored c${i}: ${r}`)];
+        }
+        return null;
+    } catch (e) {
+        if (e instanceof LayerError) return [`diverged in ${e.layer}: ${e.message}`];
+        return [`crashed: ${(e as Error).message}`];
+    }
 }
 
 /**
@@ -305,21 +423,25 @@ function checkIndex(client: Document, seen: Set<string>): void {
 
 /**
  * Check that the published tree of a client (with a stream open) is its data
+ * @returns the data it compared, for the caller to keep
  */
-function checkPublished(client: Document): void {
-    if (canonical(client.getSnapshot().data) !== canonical(client.getData("", { ids: true }))) {
+function checkPublished(client: Document): unknown {
+    const snapshot = client.getSnapshot().data;
+    const data = client.getData("", { ids: true });
+    if (!sameJSON(snapshot, data)) {
         throw new Error(`the published tree of ${client.getClientID()} is out of date`);
     }
+    return data;
 }
 
 /** The data of the last run that converged */
 let lastData = "";
 /** What the tabs did in the runs (not in the minimizer's replays) */
 const tabStats = emptyStats();
-let countTabs = false;
 
 /**
- * Replay steps and synchronize all clients
+ * Replay steps and synchronize all clients: for a failing run's report and the minimizer (a run that passed in the
+ * single pass is not replayed)
  * @return null if they have the same data, otherwise their data or the error that occurred
  */
 async function diverges(steps: Step[]): Promise<string[] | null> {
@@ -332,60 +454,19 @@ async function diverges(steps: Step[]): Promise<string[] | null> {
         // streams that aren't read: only their published tree is checked. With tabs, A and B are streamed by their
         // observers (and A by the tabs), and C keeps none
         // (a client that joins gets a stream too, and B's observer follows it)
-        const streams = new AbortController();
-        if (!tabs) for (const client of clients) client.stream({ signal: streams.signal });
-        const streamed = () => tabs ? clients.slice(0, 2) : clients;
-        const seen = new Set<string>();
+        const checker = stepChecker(clients, tabs);
         tabs?.check(clients);
         for (const step of steps) {
             await runStep(step, clients, tabs);
-            if (!tabs && step.join) clients[step.join.client].stream({ signal: streams.signal });
-            for (const client of clients) checkIndex(client, seen);
-            for (const client of streamed()) checkPublished(client);
-            tabs?.check(clients);
+            if (!tabs && step.join) clients[step.join.client].stream({ signal: checker.streams.signal });
+            checker.check();
         }
-        // the network delivers everything, then the peers sync (and the network delivers what each sync sends)
-        await tabs?.settle();
-        tabs?.check(clients);
-        if (crossing > 0) {
-            for (let round = 0; round < 6; round++) {
-                await runStep(crossingStep(0, 1), clients, tabs);
-                await tabs?.settle();
-                tabs?.check(clients);
-            }
-            const [a, b] = clients.map((client) => canonical(client.getData()));
-            if (a !== b) return [`c0 after crossing messages: ${a}`, `c1 after crossing messages: ${b}`];
-        }
-        for (let round = 0; round < 4; round++) {
-            for (let from = 0; from < 3; from++) {
-                for (let to = 0; to < 3; to++) {
-                    if (from === to) continue;
-                    await runStep(syncStep(from, to), clients, tabs);
-                    await tabs?.settle();
-                    tabs?.check(clients);
-                }
-            }
-        }
-        for (const client of streamed()) checkPublished(client);
-        tabs?.checkEnd(clients);
-        streams.abort();
-        const data = clients.map((client) => canonical(client.getData()));
-        if ((data[0] !== data[1]) || (data[1] !== data[2])) return data;
-        lastData = data[0];
-        // a full snapshot must restore to the same data
-        const restored = clients.map((client) => canonical(minisync.restore(json(client.getChanges())).getData()));
-        if (restored.some((r, i) => r !== data[i])) {
-            return [`same data: ${data[0]}`, ...restored.map((r, i) => `restored c${i}: ${r}`)];
-        }
-        return null;
+        return await finishRun(clients, tabs, checker);
     } catch (e) {
         if (e instanceof LayerError) return [`diverged in ${e.layer}: ${e.message}`];
         return [`crashed: ${(e as Error).message}`];
     } finally {
-        if (tabs) {
-            tabs.close();
-            if (countTabs) addStats(tabs.stats);
-        }
+        tabs?.close();
     }
 }
 
@@ -470,13 +551,11 @@ let crashed = 0;
 let firstFailed: Step[] | null = null;
 let firstFailedSeed = 0;
 let firstFailedRun = 0;
+let firstFailedResult: string[] | null = null;
 for (let run = first; run < first + runs; run++) {
     seed = runSeed = Number(args.seed) * 100003 + run;
     startClock();
-    const steps = await generateRun(Number(args.steps));
-    countTabs = true;
-    const result = await diverges(steps);
-    countTabs = false;
+    const { steps, result } = await generateAndCheck(Number(args.steps));
     if (args.print) {
         console.log(`run ${runSeed}`);
         for (const step of steps) console.log("  " + step.description);
@@ -488,6 +567,7 @@ for (let run = first; run < first + runs; run++) {
             firstFailed = steps;
             firstFailedSeed = runSeed;
             firstFailedRun = run;
+            firstFailedResult = result;
         }
     }
 }
@@ -504,12 +584,23 @@ if (firstFailed) {
     console.log(`\nthe first failing run is run ${firstFailedRun}: replay it alone with --seed ${args.seed} ` +
         `--run ${firstFailedRun} (and the same other options)`);
     runSeed = firstFailedSeed;
-    const steps = await minimize(firstFailed);
-    console.log(`\nshortest failing steps of the first failing run (clock skew of c0, c1, c2: ${skew.map((s) => s / 1000 + "s").join(", ")}):`);
-    for (const step of steps) console.log("  " + step.description);
-    const result = await diverges(steps);
-    if (withTabs && layerOf(result)) console.log(`diverged first in: ${layerOf(result)}`);
-    console.log("result after synchronizing:");
-    for (const data of result ?? []) console.log("  " + data);
+    const replayed = await diverges(firstFailed);
+    const skews = skew.map((s) => s / 1000 + "s").join(", ");
+    if (!replayed) {
+        // the failure didn't reproduce in a replay: it can depend on the run's object ids, which a replay
+        // makes at a later time. Report the steps and the error as they happened, without minimizing
+        console.log(`\nthe failure didn't reproduce in a replay; the steps and the error as they happened ` +
+            `(clock skew of c0, c1, c2: ${skews}):`);
+        for (const step of firstFailed) console.log("  " + step.description);
+        for (const line of firstFailedResult ?? []) console.log("  " + line);
+    } else {
+        const steps = await minimize(firstFailed);
+        console.log(`\nshortest failing steps of the first failing run (clock skew of c0, c1, c2: ${skews}):`);
+        for (const step of steps) console.log("  " + step.description);
+        const result = await diverges(steps);
+        if (withTabs && layerOf(result)) console.log(`diverged first in: ${layerOf(result)}`);
+        console.log("result after synchronizing:");
+        for (const data of result ?? []) console.log("  " + data);
+    }
     process.exitCode = 1;
 }
