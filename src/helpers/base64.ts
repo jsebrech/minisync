@@ -9,6 +9,14 @@ import type { Version } from "../types.ts";
 const base64chars: string =
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_abcdefghijklmnopqrstuvwxyz";
 
+/** The alphabet as a character class in a pattern, with its special characters escaped */
+const base64Class = base64chars.replace(/[\\\]^-]/g, "\\$&");
+
+/** A pattern for a string of `length` characters of the alphabet, such as the ids that uid.ts makes */
+export function patternOfLength(length: number): RegExp {
+    return new RegExp(`^[${base64Class}]{${length}}$`);
+}
+
 /**
  * Convert the integer portion of a Number to a base64 string
  * @param num

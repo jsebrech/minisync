@@ -87,6 +87,27 @@ export class IndexedDBStore implements Store {
         }));
     }
 
+    public async listFolders(path: string[]): Promise<FileHandle[]> {
+        const db = await this.openDB();
+        const pathStr = path.join("/");
+        // the files below the folder: their paths start with its path and a slash (every file, at the root)
+        const range = pathStr ? IDBKeyRange.bound(pathStr + "/", pathStr + "/\uffff") : undefined;
+        const keys = await request2promise(db.transaction(objectStore1)
+            .objectStore(objectStore1)
+            .index("path")
+            .getAllKeys(range)
+        );
+        // a subfolder's name is what comes after the path, up to the next slash; a file directly in the
+        // folder has no slash there (at the root its key starts with one)
+        const names = new Set<string>();
+        for (const key of keys as string[]) {
+            const rest = key.slice(pathStr ? pathStr.length + 1 : 0);
+            const slash = rest.indexOf("/");
+            if (slash > 0) names.add(rest.slice(0, slash));
+        }
+        return [...names].map((fileName) => ({ path, fileName }));
+    }
+
     public async deleteFile(file: FileHandle): Promise<void> {
         const db = await this.openDB();
         const tr = db.transaction(objectStore1, "readwrite");

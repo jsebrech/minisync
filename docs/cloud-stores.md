@@ -6,10 +6,11 @@ This guide is for a web app without a server of its own, whose users keep their 
 1. [Connecting to Dropbox](#connecting-to-dropbox)
 2. [Connecting to Nextcloud](#connecting-to-nextcloud)
 3. [Syncing](#syncing)
-4. [Sharing with people](#sharing-with-people)
-5. [Groups of documents](#groups-of-documents)
-6. [Several accounts](#several-accounts)
-7. [Writing a store of your own](#writing-a-store-of-your-own)
+4. [Finding the documents in a drive](#finding-the-documents-in-a-drive)
+5. [Sharing with people](#sharing-with-people)
+6. [Groups of documents](#groups-of-documents)
+7. [Several accounts](#several-accounts)
+8. [Writing a store of your own](#writing-a-store-of-your-own)
 
 In the recipes, `local` is a `LocalSync` and `remote` a `RemoteSync`. Functions that aren't defined here, such as `showMessage`, are the app's own.
 
@@ -277,6 +278,29 @@ What to show for each error, whether it is thrown or in `problems`:
 | a network error (at Dropbox a `TypeError`, or the SDK's error with a `status` of 500 or higher) | "Offline". Nothing is lost, so just sync again later |
 | `IncompatibleVersionError`, `RetiredError`, `ConflictError` | see the readme ([versions](../readme.md#incompatible-versions), [retiring](../readme.md#retiring-clients), [one writer per client id](../readme.md#in-a-cloud-drive)) |
 
+## Finding the documents in a drive
+
+A new device can show what is in the user's drive without opening any document: `remote.listDocuments()` gives the ids in one request, and each document's name is in its master index, one request each. Save the name with the document, as the app's own `metadata`:
+
+```js
+await remote.saveRemote(doc, { clientName, label, metadata: { type: "notebook", title: doc.get("/title") } });
+```
+
+```js
+for (const id of await remote.listDocuments()) {
+    if (documents.has(id)) continue;                      // on this device: it knows the name
+    const masterIndex = await remote.getMasterIndex(id);  // some at the same time, such as 8
+    if (masterIndex?.metadata?.type === "notebook") show(id, masterIndex.metadata.title);
+}
+```
+
+- **`metadata` is the app's own.** minisync only keeps it, in the document's master index: a save without it keeps the previous one, and the last save with it wins, replacing the whole object (so always give all of it — an app that saves only `{ title }` after a rename loses `type`). Keep it small, as every sync reads it. Whoever has the document's link can read it, as they can the document itself.
+- **The document stays the truth.** Make the metadata from the document at every save; right after a rename it can be behind, until the devices have synced.
+- **Keep the names on the device,** also of documents that the user didn't open there. The list then shows at once, and the names are read again in the background.
+- **A document that is no longer in the list was deleted.** Look before saving, as a save makes its folder again.
+- **With a folder for each kind of document,** such as `notebooks/` (the sync's `folder` option), the list only has those, and `type` isn't needed.
+- **A document inside another one** (a page in a notebook, see [Groups of documents](#groups-of-documents)) is listed by the `inside` sync: `remote.inside(id, { folder: "pages", documentPrefix: "page-" }).listDocuments()`. Someone who only has a page has a folder with the notebook's id, with the page in it but without the notebook, so there is no master index to read for the notebook.
+
 ## Sharing with people
 
 Nobody writes in someone else's drive. Each person saves to their own, and reads the others' through their links. So **two people who edit together need two links:** Alice's for Bob, and Bob's for Alice. minisync makes and reads the links, and the app gets them to the other person, in a message or a QR code for example.
@@ -501,7 +525,7 @@ A store for `RemoteSync` implements the `RemoteStore` interface (in [src/storage
 
 **Files:**
 - `putFile` saves a file, and makes the folders it needs. `getFile` gives `null` for a missing file, also when its folder is missing.
-- `deleteFile` succeeds for a missing file. `listFiles` lists the files directly in a folder, and gives `[]` for a missing one.
+- `deleteFile` succeeds for a missing file. `listFiles` lists the files directly in a folder, and `listFolders` the folders directly in it; both give `[]` for a missing one.
 - A file that was just written has to be read back as it was written, not from a cache.
 
 **Conditional writes** protect devices that save at the same moment from overwriting each other:

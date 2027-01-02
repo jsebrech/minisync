@@ -36,6 +36,20 @@ export class LocalStorageStore implements Store {
             .map((key) => ({ path, fileName: key.slice(internalPath.length) }));
     }
 
+    public async listFolders(path: string[]): Promise<FileHandle[]> {
+        // the folders are implicit in the keys: a file in a subfolder has its name up to the next slash.
+        // (at the root the keys start at the prefix itself, as a root file's key has an extra slash)
+        const internalPath = this.prefix + "//" + path.join("/") + (path.length ? "/" : "");
+        const names = new Set<string>();
+        for (const key of this.allKeys()) {
+            if (!key.startsWith(internalPath)) continue;
+            const rest = key.slice(internalPath.length);
+            const slash = rest.indexOf("/");
+            if (slash > 0) names.add(rest.slice(0, slash));
+        }
+        return [...names].map((fileName) => ({ path, fileName }));
+    }
+
     public async deleteFile(file: FileHandle): Promise<void> {
         this.storage.removeItem(this.prefix + "//" + this.encode(file));
     }

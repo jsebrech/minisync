@@ -55,6 +55,8 @@ export interface Store {
     deleteFile(file: FileHandle): Promise<void>;
     /** List the files directly in a folder (not those in its subfolders); a missing folder gives [] */
     listFiles(path: string[]): Promise<FileHandle[]>;
+    /** List the folders directly in a folder (not those in its subfolders); a missing folder gives [] */
+    listFolders(path: string[]): Promise<FileHandle[]>;
 }
 
 /** Reads files in folders that others shared */
@@ -120,6 +122,12 @@ export interface MasterIndex {
     latestUpdate: LatestUpdate|null;
     /** the document this is the index of */
     documentID: ObjectID;
+    /**
+     * The app's own metadata about the document, such as its type and title (set by `saveRemote`'s `metadata`,
+     * kept by a save without it, and replaced as a whole by the last save with it). minisync only keeps it; it is
+     * up to the app what is in it
+     */
+    metadata?: Record<string, unknown>;
     /** List of all the clients of this peer, the retired ones included */
     clients: RemoteClients;
     /** List of all the other peers' clients this peer knows */

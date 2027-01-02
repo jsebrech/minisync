@@ -29,6 +29,13 @@ export interface SaveRemoteOptions {
      * save with it wins, from any of the user's clients)
      */
     label ?: string;
+    /**
+     * The app's own metadata about the document, such as its type and title, kept in its master index (a save
+     * without it keeps the previous one, and the last save with it wins). It replaces the whole object, so give
+     * all of it at every save. minisync only keeps it: it is up to the app what is in it, and it should be small,
+     * as every sync reads it
+     */
+    metadata ?: Record<string, unknown>;
     /** soft limit for the maximum size in bytes of a part saved to a remote store */
     partSizeLimit ?: number;
     /**
@@ -204,7 +211,8 @@ function rememberRevision(document: Document, folder: OwnFolder, revision: strin
  * because writing it failed then
  */
 async function updateMasterIndex(
-    folder: OwnFolder, document: Document, clientIndex: ClientIndex, { clientName, label }: SaveRemoteOptions,
+    folder: OwnFolder, document: Document, clientIndex: ClientIndex,
+    { clientName, label, metadata }: SaveRemoteOptions,
     written: boolean, onFirstRead?: () => void
 ): Promise<boolean> {
     const { clientID, latest, updated } = clientIndex;
@@ -226,6 +234,7 @@ async function updateMasterIndex(
             client.label = clientName;
         }
         if (label !== undefined) masterIndex.label = label;
+        if (metadata !== undefined) masterIndex.metadata = metadata;
         masterIndex.peers = peersToSave(document, file && masterIndex);
     }, onFirstRead);
     const entry = stored?.clients[clientID];

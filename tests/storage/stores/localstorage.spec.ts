@@ -80,6 +80,21 @@ describe("storage - LocalStorage", () => {
         assert.deepEqual(await store.listFiles(["no-such-path"]), []);
     });
 
+    it("should list only the folders directly in a folder, and nothing for a missing folder", async () => {
+        window.localStorage.setItem("test//path/file1", "foo");
+        window.localStorage.setItem("test//path/sub1/file2", "bar");
+        window.localStorage.setItem("test//path/sub2/file3", "baz");
+        window.localStorage.setItem("test//path/sub1/deeper/file4", "qux");
+        window.localStorage.setItem("test//pathx/file5", "quux");
+        const folders = await store.listFolders(["path"]);
+        assert.deepEqual(folders.map((f) => f.fileName).sort(), ["sub1", "sub2"]);
+        assert.deepEqual(folders[0].path, ["path"]);
+        assert.deepEqual(await store.listFolders(["no-such-path"]), []);
+        // at the root, the top-level folders, and not the root's own files
+        await store.putFile({ path: [], fileName: "rootfile", contents: "x" });
+        assert.deepEqual((await store.listFolders([])).map((f) => f.fileName).sort(), ["path", "pathx"]);
+    });
+
     it("should delete a file, and succeed for a missing one", async () => {
         window.localStorage.setItem("test//path/file1", "foo");
         await store.deleteFile({ path: ["path"], fileName: "file1" });

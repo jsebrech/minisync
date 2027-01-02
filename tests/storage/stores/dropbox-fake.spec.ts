@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import { Dropbox } from "dropbox";
 
+import * as minisync from "../../../src/minisync.ts";
 import {
-    type Access, AuthorizationRequiredError, DropboxStore, isDropboxLink, LinkAccessError, UnsupportedAccessError
+    type Access, AuthorizationRequiredError, DropboxStore, isDropboxLink, LinkAccessError, RemoteSync,
+    UnsupportedAccessError
 } from "../../../src/storage/index.ts";
 import { dropboxError, FakeDropbox } from "../../support/fake-dropbox.ts";
 import { describeStoreContract } from "../../support/store-contract.ts";
@@ -20,7 +22,9 @@ describeStoreContract("DropboxStore on a fake", {
         "https://www.dropbox.com/", "https://www.dropbox.com/scl/fi/abc/file.json?rlkey=x",
         "https://www.dropbox.com.example.com/scl/fo/abc/def?rlkey=x", "http://www.dropbox.com/scl/fo/abc/def?rlkey=x"
     ],
-    requests: () => shared.requests
+    requests: () => shared.requests,
+    // listing must follow the pages of a reply, so the fake answers them two entries at a time
+    smallPages: () => { shared.pageSize = 2; }
 });
 
 describe("storage - Dropbox", () => {
@@ -136,6 +140,42 @@ describe("storage - Dropbox", () => {
             const client = dropbox.client("bob");
             client.sharingGetSharedLinkMetadata = async () => { throw new TypeError("fetch failed"); };
             await assert.rejects(new DropboxStore(client).getLinkedFile(url, { ...file, fileName: "missing" }), TypeError);
+        });
+
+    });
+
+    describe("listFolders", () => {
+
+        it("gives the folder names with the case they were written with", async () => {
+            await store.putFile({ path: [...path, "PyPfEJPr"], fileName: "file.json", contents: "1" });
+            assert.deepEqual((await store.listFolders(path)).map((f) => f.fileName), ["PyPfEJPr"]);
+        });
+
+        it("lists an entry once, also when entries change while the list is read in several replies", async () => {
+            dropbox.pageSize = 2;
+            await store.putFile({ path: [...path, "A"], fileName: "file.json", contents: "1" });
+            await store.putFile({ path: [...path, "B"], fileName: "file.json", contents: "1" });
+            const client = dropbox.client("alice");
+            const continueList = client.filesListFolderContinue.bind(client);
+            client.filesListFolderContinue = async (arg) => {
+                const page = await continueList(arg);
+                // while the list was read: C appeared, A was written again, and B was deleted.
+                // A continue gives those too, and a later entry replaces an earlier one
+                page.result.entries.push(
+                    { ".tag": "folder", name: "C" },
+                    { ".tag": "folder", name: "A" },
+                    { ".tag": "deleted", name: "B" });
+                return page;
+            };
+            const folders = await new DropboxStore(client).listFolders(path);
+            assert.deepEqual(folders.map((f) => f.fileName).sort(), ["A", "C"]);
+        });
+
+        it("listDocuments gives the ids of the documents, with their own case", async () => {
+            const remote = new RemoteSync(new DropboxStore(dropbox.client("alice")));
+            const doc = minisync.create({ foo: ["A"] });
+            await remote.saveRemote(doc);
+            assert.deepEqual(await remote.listDocuments(), [doc.getID()]);
         });
 
     });

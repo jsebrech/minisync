@@ -84,6 +84,21 @@ describe("storage - IndexedDB", () => {
         assert.deepEqual(await store.listFiles(["no-such-path"]), []);
     });
 
+    it("should list only the folders directly in a folder, and nothing for a missing folder", async () => {
+        await putFile("path1", "file1", "foo");
+        await putFile("path1/sub1", "file2", "bar");
+        await putFile("path1/sub2", "file3", "baz");
+        await putFile("path1/sub1/deeper", "file4", "qux");
+        await putFile("path2", "file5", "quux");
+        const folders = await store.listFolders(["path1"]);
+        assert.deepEqual(folders.map((f) => f.fileName).sort(), ["sub1", "sub2"]);
+        assert.deepEqual(folders[0].path, ["path1"]);
+        assert.deepEqual(await store.listFolders(["no-such-path"]), []);
+        // at the root, the top-level folders, and not the root's own files
+        await store.putFile({ path: [], fileName: "rootfile", contents: "x" });
+        assert.deepEqual((await store.listFolders([])).map((f) => f.fileName).sort(), ["path1", "path2"]);
+    });
+
     it("should delete a file, and succeed for a missing one", async () => {
         await putFile("path1", "file1", "foo");
         await putFile("path1", "file2", "bar");

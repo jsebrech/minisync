@@ -1,6 +1,7 @@
 import type { Document } from "../document.ts";
 import { log, type LogDetails, logIDs, since } from "../helpers/logging.ts";
 import { progressOfAll } from "../helpers/progress.ts";
+import { idPattern } from "../helpers/uid.ts";
 import type { ClientID, DocumentPeer, ObjectID, Peer } from "../types.ts";
 import {
     AccessRequiredError, AuthorizationRequiredError, InvalidPeerError, LinkAccessError, MissingFileError,
@@ -135,6 +136,23 @@ export class RemoteSync {
             document: typeof document === "string" ? undefined : document
         };
         return sync;
+    }
+
+    // =================================================================================================================
+    // Listing the documents in the drive
+    // =================================================================================================================
+
+    /**
+     * List the ids of the documents in the drive, in one request: the folders in this sync's folder whose name is
+     * the documentPrefix and an id (folders with another name are left out). For a sync made by `inside`, the
+     * documents inside that document's folder.
+     */
+    public async listDocuments(): Promise<ObjectID[]> {
+        const folders = await this.store.listFolders(this.documentsPath());
+        return folders.map((folder) => folder.fileName)
+            .filter((name) => name.startsWith(this.documentPrefix))
+            .map((name) => name.slice(this.documentPrefix.length))
+            .filter((id) => idPattern.test(id));
     }
 
     // =================================================================================================================
@@ -493,23 +511,30 @@ export class RemoteSync {
     // The indexes, as they are stored
     // =================================================================================================================
 
-    public async getMasterIndex(documentID: ObjectID): Promise<MasterIndex> {
-        return (await this.ownFolder(documentID).getMasterIndex())!;
+    /** The master index of a document in the user's own store, null if it was never saved there */
+    public async getMasterIndex(documentID: ObjectID): Promise<MasterIndex|null> {
+        return this.ownFolder(documentID).getMasterIndex();
     }
 
-    public async getClientIndex(documentID: ObjectID, clientID: ClientID): Promise<ClientIndex> {
-        return (await this.ownFolder(documentID).getClientIndex(clientID))!;
+    /** The index of one of the user's clients of a document in their own store, null if it never saved there */
+    public async getClientIndex(documentID: ObjectID, clientID: ClientID): Promise<ClientIndex|null> {
+        return this.ownFolder(documentID).getClientIndex(clientID);
     }
 
     // =================================================================================================================
     // Where documents are: in the user's own store, and behind the links of peers
     // =================================================================================================================
 
+    /** The path of the folder that this sync's documents are in */
+    private documentsPath(): string[] {
+        const base = this.parent ? this.parent.sync.ownFolder(this.parent.documentID).path : [];
+        return [...base, this.folderName];
+    }
+
     /** The folder of a document in the user's own store: the one place that decides where documents are */
     private ownFolder(documentID: ObjectID): OwnFolder {
-        const base = this.parent ? this.parent.sync.ownFolder(this.parent.documentID).path : [];
         return new OwnFolder(
-            this.store, [...base, this.folderName, this.documentPrefix + documentID], this.clientPrefix, documentID);
+            this.store, [...this.documentsPath(), this.documentPrefix + documentID], this.clientPrefix, documentID);
     }
 
     /** The folder of a document that someone shared */

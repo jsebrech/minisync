@@ -22,6 +22,8 @@ export interface StoreContractOptions {
     sharing?: boolean;
     /** false for a store whose links can be read without a login (default true) */
     linksNeedLogin?: boolean;
+    /** called once before the specs, to make the provider answer lists in small pages (only a fake can) */
+    smallPages?: () => void;
     /** the time limit per spec in ms, for a real provider */
     timeout?: number;
     /** the reason to skip the suite */
@@ -41,6 +43,7 @@ export function describeStoreContract(name: string, options: StoreContractOption
         let folders = 0;
 
         before(async () => {
+            options.smallPages?.();
             store = await options.createStore();
             reader = options.createReader?.(store) ?? store;
         }, { timeout: 30000 });
@@ -92,6 +95,33 @@ export function describeStoreContract(name: string, options: StoreContractOption
                 await store.deleteFile({ path, fileName: "file.json" });
                 assert.equal(await contentsOf(path, "file.json"), null);
                 await store.deleteFile({ path, fileName: "file.json" });
+            });
+
+        });
+
+        describe("folders", { timeout }, () => {
+
+            it("lists the folders directly in a folder, and nothing for a missing folder", async () => {
+                const path = newFolder();
+                assert.deepEqual(await store.listFolders(path), []);
+                await put(path, "file.json", "{}");
+                await put([...path, "Sub1"], "file.json", "{}");
+                await put([...path, "Sub2"], "file.json", "{}");
+                await put([...path, "Sub1", "Deeper"], "file.json", "{}");
+                const folders = await store.listFolders(path);
+                // (with capitals: a provider that ignores case in paths still gives the names with their own case)
+                assert.deepEqual(folders.map((folder) => folder.fileName).sort(), ["Sub1", "Sub2"]);
+                for (const folder of folders) assert.deepEqual(folder.path, path);
+                // and the folders stay out of the files
+                assert.deepEqual((await store.listFiles(path)).map((file) => file.fileName), ["file.json"]);
+            });
+
+            it("lists every folder, also when they don't fit in one reply", async () => {
+                const path = newFolder();
+                for (let i = 0; i < 5; i++) await put([...path, `Sub${i}`], "file.json", "{}");
+                const folders = await store.listFolders(path);
+                assert.deepEqual(folders.map((folder) => folder.fileName).sort(),
+                    ["Sub0", "Sub1", "Sub2", "Sub3", "Sub4"]);
             });
 
         });
@@ -270,7 +300,7 @@ export function describeStoreContract(name: string, options: StoreContractOption
             const readLink = () => ended.getLinkedFile(link, { path: [], fileName: "file.json" });
             for (const call of [
                 () => ended.getFile(file), () => ended.putFile({ ...file, contents: "2" }), () => ended.deleteFile(file),
-                () => ended.listFiles(path),
+                () => ended.listFiles(path), () => ended.listFolders(path),
                 ...(sharing ? [
                     () => ended.shareFolder(path, byLink), () => ended.unshareFolder(path),
                     ...(linksNeedLogin ? [readLink] : [])

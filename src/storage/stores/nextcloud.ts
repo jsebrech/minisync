@@ -172,6 +172,11 @@ export class NextcloudStore implements RemoteStore {
         return response ? parseFileNames(await response.text()).map((fileName) => ({ path, fileName })) : [];
     }
 
+    public async listFolders(path: string[]): Promise<FileHandle[]> {
+        const response = await this.describeFolder(path, "1");
+        return response ? parseFolderNames(await response.text()).map((fileName) => ({ path, fileName })) : [];
+    }
+
     public async shareFolder(path: string[], access: Access): Promise<string> {
         if (access.mode !== "link") throw new UnsupportedAccessError("Nextcloud folders can only be shared by link");
         if (!await this.lookUp(path)) throw new NextcloudError(404, "the folder to share doesn't exist");
@@ -471,6 +476,23 @@ function parseFileNames(xml: string): string[] {
         names.push(decodeURIComponent(decodeEntities(href.slice(href.lastIndexOf("/") + 1))));
     }
     return names;
+}
+
+/**
+ * The names of the folders (not the files) in the reply to a PROPFIND, without the folder itself. Its href is the
+ * shortest, as every other one starts with it (comparing with the address of the request doesn't work: a proxy can
+ * serve the server under another path that it doesn't know about)
+ */
+function parseFolderNames(xml: string): string[] {
+    const hrefs: string[] = [];
+    for (const [, response] of xml.matchAll(/<(?:[\w-]+:)?response\b[^>]*>(.*?)<\/(?:[\w-]+:)?response>/gs)) {
+        if (!/<(?:[\w-]+:)?collection\b/.test(response)) continue;
+        const href = /<(?:[\w-]+:)?href\b[^>]*>([^<]*)</.exec(response)?.[1].trim();
+        if (href) hrefs.push(decodeURIComponent(decodeEntities(href)).replace(/\/+$/, ""));
+    }
+    const shortest = Math.min(...hrefs.map((href) => href.length));
+    return hrefs.filter((href) => href.length > shortest)
+        .map((href) => href.slice(href.lastIndexOf("/") + 1));
 }
 
 function decodeEntities(text: string): string {

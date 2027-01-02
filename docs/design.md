@@ -139,7 +139,7 @@ Changes objects and index files say what they are in `_minisync`: a `dataType` a
 ### Files
 
 Types of files (here with the default names; `folder`, `documentPrefix` and `clientPrefix` are options of `RemoteSync`, and a document made by `inside` adds a folder inside another document's folder, with the same files in it):
-- `documents/` folder: what the documents are in
+- `documents/` folder: what the documents are in (`RemoteSync.listDocuments` lists the document folders in it, in one request)
   - `document-XXX/` folder: the folder in the store that a document is kept in
     - `client-YYY/` folder: the folder that a specific client's version of that document is kept in
       - `client-index.json` file: for a client of a specific Document, keeps track of the version as well as where to find the parts files containing the Document's data.
@@ -165,6 +165,7 @@ Types of files (here with the default names; `folder`, `documentPrefix` and `cli
 
 `master-index.json` file:
 - `label`: the user-visible string to label this peer to other peers (set by `saveRemote`'s `label`, kept by saves without it)
+- `metadata`: the app's own metadata about the document, such as its type and title (set by `saveRemote`'s `metadata`, kept by saves without it, and replaced as a whole by the last save with it; minisync only keeps it, and it should be small, as every sync reads it)
 - `documentID`: the id of the document
 - `url`: the link to the document's folder while it is shared, otherwise null
 - `clients[client id]`: information about this user's clients

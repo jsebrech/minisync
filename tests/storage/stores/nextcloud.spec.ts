@@ -116,7 +116,7 @@ describe("storage - Nextcloud, live", { skip, timeout: 180000 }, () => {
         const saves = await Promise.allSettled(devices.map(({ remote, doc }) => remote.saveRemote(doc)));
         for (const save of saves) if (save.status === "rejected") assert.ok(save.reason instanceof ConflictError, String(save.reason));
         for (const { remote, doc } of devices) await remote.saveRemote(doc);
-        const { clients } = await owner.getMasterIndex(original.getID());
+        const { clients } = (await owner.getMasterIndex(original.getID()))!;
         for (const { doc } of devices) assert.equal(clients[doc.getClientID()]?.lastReceived, doc.getDocVersion());
         await owner.mergeFromRemoteClients(original);
         assert.equal(texts(original).length, 11);

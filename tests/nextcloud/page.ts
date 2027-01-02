@@ -74,6 +74,12 @@ for (const [i, { connection, unshareRule }] of config.servers.entries()) {
         assert((await store.getFile(file))?.contents === "2", "not what was written");
         await store.putFile({ path, fileName: "other.json", contents: "1" });
         assert((await store.listFiles(path)).length === 2, "not all files are listed");
+        await store.putFile({ path: [...path, "Sub Folder"], fileName: "inner.json", contents: "1" });
+        assert((await store.listFolders(path)).map((f) => f.fileName).join() === "Sub Folder", "not all folders are listed");
+        assert((await store.listFiles([...path, "Sub Folder"])).map((f) => f.fileName).join() === "inner.json", "not listed inside");
+        assert((await store.listFolders([...path, "Sub Folder"])).length === 0, "a file listed as a folder");
+        assert((await store.listFolders(["missing"])).length === 0, "not a missing folder");
+        await store.deleteFile({ path: [...path, "Sub Folder"], fileName: "inner.json" });
         await store.deleteFile({ path, fileName: "other.json" });
         assert((await store.listFiles(path)).map((f) => f.fileName).join() === file.fileName, "not deleted");
         assert(await store.getFile({ path, fileName: "other.json" }) === null, "not missing");

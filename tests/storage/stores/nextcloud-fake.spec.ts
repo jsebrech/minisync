@@ -93,6 +93,33 @@ describe("storage - Nextcloud", () => {
         assert.equal((await store.getLinkedFile(link, { path: [], fileName: "a & b.json" }))?.contents, "a & b.json");
     });
 
+    describe("folders", () => {
+
+        it("lists the folders directly in a folder, without the folder itself", async () => {
+            await store.putFile({ path: [...path, "sub"], fileName: "file.json", contents: "1" });
+            await store.putFile({ path: [...path, "sub", "deeper"], fileName: "file.json", contents: "1" });
+            assert.deepEqual((await store.listFolders(path)).map((f) => f.fileName), ["sub"]);
+            assert.deepEqual(await store.listFolders(["missing"]), []);
+        });
+
+        it("leaves out the folder itself, also when the webdavUrl has no slash at the end", async () => {
+            const connection = cloud.connection("alice");
+            const slashless = new NextcloudStore(
+                { ...connection, webdavUrl: connection.webdavUrl.replace(/\/$/, "") },
+                "minisync", { fetch: cloud.fetch, storage });
+            await slashless.putFile({ path: [...path, "sub"], fileName: "file.json", contents: "1" });
+            assert.deepEqual((await slashless.listFolders(path)).map((f) => f.fileName), ["sub"]);
+        });
+
+        it("leaves out the folder itself, also when the server writes its own paths in the reply", async () => {
+            // a proxy serves Nextcloud under another path that the server doesn't know about
+            cloud.rewriteHrefs = (href) => href.replace("/remote.php/dav/files/alice/", "/srv/dav/alice/");
+            await store.putFile({ path: [...path, "sub"], fileName: "file.json", contents: "1" });
+            assert.deepEqual((await store.listFolders(path)).map((f) => f.fileName), ["sub"]);
+        });
+
+    });
+
     describe("files", () => {
 
         it("notices an outdated revision for writes in the same second, in any order", async () => {
@@ -461,7 +488,7 @@ describe("storage - Nextcloud", () => {
         await Promise.all(docs.map((doc, i) => remotes[i].saveRemote(doc)));
         cloud.missesConflicts = false;
         const upToDate = async () => {
-            const { clients } = await remotes[0].getMasterIndex(first.getID());
+            const { clients } = (await remotes[0].getMasterIndex(first.getID()))!;
             return docs.filter((doc) => clients[doc.getClientID()].lastReceived === doc.getDocVersion()).length;
         };
         assert.equal(await upToDate(), 1, "one update is lost");

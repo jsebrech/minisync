@@ -4,10 +4,13 @@ interface Link { url: string, owner: string, path: string, audience: string, lev
 interface Account {
     /** contents and revision by path, in lower case as Dropbox ignores case */
     files: Map<string, { name: string, contents: string, rev: string }>;
+    /** the name of a folder with the case it was written with, by its lower-case path (Dropbox keeps the case) */
+    folderNames: Map<string, string>;
     emailVerified: boolean;
     /** what a team's policy makes of a public link */
     audience: string;
 }
+interface ListPage { entries: Array<{ ".tag": string, name: string }>, cursor: string, has_more: boolean }
 
 /** The error that the SDK throws for a refused request */
 export function dropboxError(status: number, body: unknown): Error {
@@ -23,15 +26,21 @@ const refused = (summary: string) => dropboxError(409, { error_summary: summary 
 export class FakeDropbox {
     /** how many requests were made */
     requests = 0;
+    /** answer list requests in pages of at most this many entries (0: everything in one reply) */
+    pageSize = 0;
     /** errors to give to the next requests, instead of an answer */
     readonly failures: Error[] = [];
     readonly links: Link[] = [];
     private readonly accounts = new Map<string, Account>();
+    /** what a list cursor continues: the account, the folder's prefix, and the offset reached */
+    private readonly listCursors = new Map<string, { account: Account, prefix: string, offset: number }>();
     private counter = 0;
 
     account(name: string): Account {
         let account = this.accounts.get(name);
-        if (!account) this.accounts.set(name, account = { files: new Map(), emailVerified: true, audience: "public" });
+        if (!account) {
+            this.accounts.set(name, account = { files: new Map(), folderNames: new Map(), emailVerified: true, audience: "public" });
+        }
         return account;
     }
 
@@ -78,6 +87,12 @@ export class FakeDropbox {
                 await request();
                 checkPath(path);
                 if (isFolder(path)) throw refused("path/conflict/folder");
+                // remember the case of the folders in the path: Dropbox keeps it, and the keys are lower-case
+                const segments = path.split("/").filter((segment) => segment);
+                for (let i = 1; i < segments.length; i++) {
+                    const folder = ("/" + segments.slice(0, i).join("/")).toLowerCase();
+                    if (!account.folderNames.has(folder)) account.folderNames.set(folder, segments[i - 1]);
+                }
                 const key = path.toLowerCase();
                 const current = files.get(key)?.rev;
                 if ((mode[".tag"] === "add" && current) || (mode[".tag"] === "update" && mode.update !== current)) {
@@ -104,15 +119,15 @@ export class FakeDropbox {
                 checkPath(path);
                 const prefix = path.toLowerCase() + "/";
                 if (!isFolder(path)) throw refused("path/not_found");
-                const entries = new Map<string, { ".tag": string, name: string }>();
-                for (const [key, file] of files) {
-                    if (!key.startsWith(prefix)) continue;
-                    const [name, ...rest] = key.slice(prefix.length).split("/");
-                    entries.set(name, rest.length ? { ".tag": "folder", name } : { ".tag": "file", name: file.name });
-                }
-                return { result: { entries: [...entries.values()], cursor: "", has_more: false } };
+                return { result: this.listPage(account, prefix, 0) };
             },
-            filesListFolderContinue: async () => { throw refused("path/not_found"); },
+            filesListFolderContinue: async ({ cursor }) => {
+                await request();
+                const found = this.listCursors.get(cursor);
+                if (!found) throw refused("path/not_found");
+                this.listCursors.delete(cursor);
+                return { result: this.listPage(found.account, found.prefix, found.offset) };
+            },
             sharingCreateSharedLinkWithSettings: async ({ path, settings }) => {
                 await request();
                 checkPath(path);
@@ -147,5 +162,27 @@ export class FakeDropbox {
                 return { result: { rev: file.rev, fileBinary: new TextEncoder().encode(file.contents) } };
             }
         };
+    }
+
+    /** One page of the entries directly in a folder, and a cursor for the next page if there is one */
+    private listPage(account: Account, prefix: string, offset: number): ListPage {
+        const entries = new Map<string, { ".tag": string, name: string }>();
+        for (const [key, file] of account.files) {
+            if (!key.startsWith(prefix)) continue;
+            const [name, ...rest] = key.slice(prefix.length).split("/");
+            if (rest.length) {
+                // a folder: its name with the case it was written with (the keys are lower-case)
+                entries.set(name, { ".tag": "folder", name: account.folderNames.get(prefix + name) ?? name });
+            } else {
+                entries.set(name, { ".tag": "file", name: file.name });
+            }
+        }
+        const all = [...entries.values()];
+        const size = this.pageSize || all.length || 1;
+        const page = all.slice(offset, offset + size);
+        const hasMore = offset + page.length < all.length;
+        const cursor = hasMore ? `cursor-${++this.counter}` : "";
+        if (hasMore) this.listCursors.set(cursor, { account, prefix, offset: offset + page.length });
+        return { entries: page, cursor, has_more: hasMore };
     }
 }

@@ -75,6 +75,14 @@ export class MemoryStore implements RemoteStore {
             .map((fileName) => ({ path, fileName }));
     }
 
+    public async listFolders(path: string[]): Promise<FileHandle[]> {
+        const folder = this.valueAtPath(path);
+        if (typeof folder !== "object") return [];
+        return Object.keys(folder)
+            .filter((key) => typeof folder[key] === "object")
+            .map((fileName) => ({ path, fileName }));
+    }
+
     public async deleteFile(file: FileHandle): Promise<void> {
         const folder = this.valueAtPath(file.path);
         if (typeof folder === "object" && typeof folder[file.fileName] === "string") delete folder[file.fileName];

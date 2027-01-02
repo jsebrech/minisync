@@ -36,6 +36,8 @@ export class FakeNextcloud {
     policy: "allowed"|"refused"|"end-date" = "allowed";
     /** what a proxy that compresses makes of an ETag */
     changeETag = (etag: string) => etag;
+    /** rewrite the hrefs in PROPFIND replies, as a server behind a proxy writes its own paths, not the proxy's */
+    rewriteHrefs?: (href: string) => string;
     /** answers every conditional write as if nobody wrote in between: what happens to writes at the same moment */
     missesConflicts = false;
 
@@ -168,10 +170,12 @@ export class FakeNextcloud {
         const types = this.links.filter((link) => `${link.owner}/${link.path}` === key)
             .map((link) => `<oc:share-type>${link.share_type}</oc:share-type>`);
         const own = `<oc:fileid>${this.folders.get(key)}</oc:fileid><oc:share-types>${types.join("")}</oc:share-types>`;
-        const describe = (href: string, folder: boolean, more = "") =>
-            `<d:response><d:href>${href.replaceAll("&", "&amp;").replaceAll("'", "&#039;")}</d:href><d:propstat><d:prop>` +
+        const describe = (href: string, folder: boolean, more = "") => {
+            const shown = this.rewriteHrefs?.(href) ?? href;
+            return `<d:response><d:href>${shown.replaceAll("&", "&amp;").replaceAll("'", "&#039;")}</d:href><d:propstat><d:prop>` +
             (folder ? "<d:resourcetype><d:collection/></d:resourcetype>" : "<d:resourcetype/>") + more +
             "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+        };
         const inside = (map: Map<string, unknown>) => [...map.keys()]
             .filter((k) => k.startsWith(key + "/") && !k.slice(key.length + 1).includes("/"))
             .map((k) => path.replace(/\/?$/, "/") + encodeURIComponent(k.slice(key.length + 1)));

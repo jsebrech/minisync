@@ -66,3 +66,6 @@ function randomBits(bits: 16 | 32): number {
 
 export {create as next};
 export {createLong as nextLong};
+
+/** What an id made by `next` looks like: 8 characters of the base64 alphabet (see base64.ts) */
+export const idPattern = base64.patternOfLength(8);

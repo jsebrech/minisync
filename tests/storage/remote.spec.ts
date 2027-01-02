@@ -55,12 +55,63 @@ describe("storage - remote sync", () => {
         assert.equal(typeOf(index), "object");
     });
 
+    describe("listing the documents", () => {
+
+        it("lists the ids of the saved documents, and leaves out other folders and files", async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+            const one = minisync.create({ foo: ["A"] });
+            const two = minisync.create({ foo: ["B"] });
+            await sync.saveRemote(one);
+            await sync.saveRemote(two);
+            // a folder that isn't a document's, one with only the prefix, a copy of a document's folder
+            // (as the drive makes when a sync conflicts), and a file next to the folders
+            await store.putFile({ path: ["documents", "client-XYZ"], fileName: "file.json", contents: "{}" });
+            await store.putFile({ path: ["documents", "document-"], fileName: "file.json", contents: "{}" });
+            await store.putFile({
+                path: ["documents", "document-" + one.getID() + " (conflicted copy)"], fileName: "master-index.json", contents: "{}"
+            });
+            await store.putFile({ path: ["documents"], fileName: "notes.json", contents: "{}" });
+            assert.deepEqual((await sync.listDocuments()).sort(), [one.getID(), two.getID()].sort());
+        });
+
+        it("gives an empty list when nothing was saved", async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+            assert.deepEqual(await sync.listDocuments(), []);
+        });
+
+        it("uses the folder and prefix the sync was made with", async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store, [], { folder: "notebooks", documentPrefix: "nb-" });
+            const doc = minisync.create({ foo: ["A"] });
+            await sync.saveRemote(doc);
+            assert.deepEqual(await sync.listDocuments(), [doc.getID()]);
+            // the default names find nothing there
+            assert.deepEqual(await new RemoteSync(store).listDocuments(), []);
+        });
+
+        it("lists the documents inside another document's folder, also by its id only", async () => {
+            store = new MemoryStore();
+            sync = new RemoteSync(store);
+            const notebook = minisync.create({ title: "Recipes" });
+            await sync.saveRemote(notebook);
+            const pages = sync.inside(notebook.getID(), { folder: "pages", documentPrefix: "page-" });
+            const page = minisync.create({ text: "A" });
+            await pages.saveRemote(page);
+            assert.deepEqual(await pages.listDocuments(), [page.getID()]);
+            // the drive's own folder has the notebook, not the page
+            assert.deepEqual(await sync.listDocuments(), [notebook.getID()]);
+        });
+
+    });
+
     it("saves to a blank remote store", async () => {
         store = new MemoryStore();
         sync = new RemoteSync(store);
         const document = minisync.create({foo: ["A"]});
         await sync.saveRemote(document, { clientName: "Bob" });
-        const masterIndex = await sync.getMasterIndex(document.getID());
+        const masterIndex = (await sync.getMasterIndex(document.getID()))!;
         assert.equal(typeOf(masterIndex.clients), "object");
         assert.equal(typeOf(masterIndex.latestUpdate), "object");
         const clientID = masterIndex.latestUpdate!.clientID;
@@ -73,7 +124,7 @@ describe("storage - remote sync", () => {
         assert.equal(masterIndex.documentID, document.getID());
         assert.equal(masterIndex.url, null, "a document starts private");
 
-        const clientIndex = await sync.getClientIndex(document.getID(), document.getClientID());
+        const clientIndex = (await sync.getClientIndex(document.getID(), document.getClientID()))!;
         assert.equal(typeOf(clientIndex), "object");
         assert.equal(clientIndex.clientID, clientID);
         assert.equal(clientIndex.clientName, "Bob");
@@ -107,7 +158,7 @@ describe("storage - remote sync", () => {
         document.set("/foo/1", "B");
         await sync.saveRemote(document);
 
-        const clientIndex = await sync.getClientIndex(document.getID(), document.getClientID());
+        const clientIndex = (await sync.getClientIndex(document.getID(), document.getClientID()))!;
         assert.equal(typeOf(clientIndex), "object");
         assert.equal(typeOf(clientIndex.parts), "array");
         assert.equal(clientIndex.parts.length, 1);
@@ -137,7 +188,7 @@ describe("storage - remote sync", () => {
         const secondVersion = document.getDocVersion();
         await sync.saveRemote(document, { partSizeLimit: 1 });
 
-        const clientIndex = await sync.getClientIndex(document.getID(), document.getClientID());
+        const clientIndex = (await sync.getClientIndex(document.getID(), document.getClientID()))!;
         assert.equal(typeOf(clientIndex), "object");
         assert.equal(typeOf(clientIndex.parts), "array");
         assert.equal(clientIndex.parts.length, 2);
@@ -204,7 +255,7 @@ describe("storage - remote sync", () => {
                 assert.deepEqual(await written(async () => {
                     assert.ok(await sync.saveRemote(document, { partSizeLimit }));
                 }), ["client-index.json", "master-index.json"]);
-                const { clients, latestUpdate } = await sync.getMasterIndex(document.getID());
+                const { clients, latestUpdate } = (await sync.getMasterIndex(document.getID()))!;
                 assert.equal(clients[document.getClientID()].lastReceived, document.getDocVersion());
                 assert.equal(latestUpdate!.version, document.getDocVersion());
                 const restored = await sync.createFromRemote(document.getID());
@@ -219,7 +270,7 @@ describe("storage - remote sync", () => {
             follow(deviceA, peer);
             assert.deepEqual(await written(() => sync.saveRemote(deviceA)), ["master-index.json"]);
             assert.deepEqual((await sync.listPeers(deviceA)).map((p) => p.url), [peer.url]);
-            assert.equal((await sync.getMasterIndex(deviceA.getID())).latestUpdate!.clientID, deviceB.getClientID());
+            assert.equal((await sync.getMasterIndex(deviceA.getID()))!.latestUpdate!.clientID, deviceB.getClientID());
             assert.deepEqual(await written(() => sync.saveRemote(deviceA)), []);
         });
 
@@ -362,7 +413,7 @@ describe("storage - remote sync", () => {
                 putFile.mock.restore();
             }
             // the save didn't have it, and the next one does
-            const { latest } = await sync.getClientIndex(document.getID(), document.getClientID());
+            const { latest } = (await sync.getClientIndex(document.getID(), document.getClientID()))!;
             assert.ok(latest < document.getDocVersion());
             assert.equal(document.getClientState(document.getClientID()).lastReceived, latest);
             await sync.saveRemote(document);
@@ -425,7 +476,7 @@ describe("storage - remote sync", () => {
         it("gets them back after a second restart too, with edits saved only on the device in between", async () => {
             const { device, other } = await restarted(2, 3, {});
             // it was at an older version than the store, and now it is at a newer one
-            const { latest } = await sync.getClientIndex(device.getID(), device.getClientID());
+            const { latest } = (await sync.getClientIndex(device.getID(), device.getClientID()))!;
             assert.ok(device.getDocVersion() > latest);
             const again = restart(localCopy(device));
             again.set("/b/again", true);
@@ -575,7 +626,7 @@ describe("storage - remote sync", () => {
                     if (how === "merges") await sync.mergeFromRemoteClients(other);
                     else other = await sync.createFromRemote(document.getID());
                     // only what the index says counts as received
-                    const { latest } = await sync.getClientIndex(document.getID(), document.getClientID());
+                    const { latest } = (await sync.getClientIndex(document.getID(), document.getClientID()))!;
                     assert.equal(other.getClientState(document.getClientID()).lastReceived, latest);
 
                     const device = restart(local);
@@ -738,7 +789,7 @@ describe("storage - remote sync", () => {
             await sync.saveRemote(client1);
             client2.applyChanges(client1.getChangesForClient(client2.getClientID()));
             await sync.saveRemote(client2);
-            const master = await sync.getMasterIndex(client1.getID());
+            const master = (await sync.getMasterIndex(client1.getID()))!;
             master.latestUpdate = { ...master.latestUpdate!, clientID: client1.getClientID() };
             folderOf(client1)["master-index.json"] = JSON.stringify(master);
             // client1 is deleted while it is being read: the master index points to client2, and its parts are gone
@@ -778,7 +829,7 @@ describe("storage - remote sync", () => {
         assert.deepEqual(newClient.getPeers(), [peer1, peer2]);
         // saving the restored document doesn't drop the peers from the master index
         await sync.saveRemote(newClient);
-        assert.deepEqual((await sync.getMasterIndex(client1.getID())).peers, [peer1, peer2]);
+        assert.deepEqual((await sync.getMasterIndex(client1.getID()))!.peers, [peer1, peer2]);
     });
 
     it("does not take over the peers of another user when restoring from a url", async () => {
@@ -814,7 +865,7 @@ describe("storage - remote sync", () => {
         const client2 = await sync2.createFromUrl(link1);
         assert.deepEqual(client2.get("/foo").getData(), ["A"]);
         const link2 = await sync2.share(client2);
-        const peer2Index = await sync2.getMasterIndex(client2.getID());
+        const peer2Index = (await sync2.getMasterIndex(client2.getID()))!;
 
         // make client1 aware of the other peer
         follow(client1, {
@@ -941,7 +992,7 @@ describe("storage - remote sync", () => {
         });
 
         async function masterIndex(document: Document) {
-            return sync.getMasterIndex(document.getID());
+            return (await sync.getMasterIndex(document.getID()))!;
         }
 
         it("lists both clients when two new clients save at once (cases 1 and 4)", async () => {
@@ -1168,7 +1219,7 @@ describe("storage - remote sync", () => {
             bob = new RemoteSync(bobStore);
         });
 
-        const labelOf = async (sync: RemoteSync, document: Document) => (await sync.getMasterIndex(document.getID())).label;
+        const labelOf = async (sync: RemoteSync, document: Document) => (await sync.getMasterIndex(document.getID()))!.label;
 
         /** Alice shares a document with Bob, who saved it */
         async function shared(label = "Alice") {
@@ -1210,15 +1261,15 @@ describe("storage - remote sync", () => {
             } finally {
                 putFile.mock.restore();
             }
-            const index = await alice.getMasterIndex(deviceA.getID());
+            const index = (await alice.getMasterIndex(deviceA.getID()))!;
             assert.equal(index.label, "Alice");
             assert.equal(index.clients[deviceA.getClientID()].label, "Laptop 2");
             assert.equal(index.latestUpdate!.clientID, deviceB.getClientID());
-            assert.equal((await alice.getClientIndex(deviceA.getID(), deviceA.getClientID())).parts.length, 2);
+            assert.equal((await alice.getClientIndex(deviceA.getID(), deviceA.getClientID()))!.parts.length, 2);
             // and the client still saves (keeping its name) and restores
             deviceA.get("/foo").push("C");
             await alice.saveRemote(deviceA);
-            assert.equal((await alice.getMasterIndex(deviceA.getID())).clients[deviceA.getClientID()].label, "Laptop 2");
+            assert.equal((await alice.getMasterIndex(deviceA.getID()))!.clients[deviceA.getClientID()].label, "Laptop 2");
             const restored = await alice.createFromRemote(deviceA.getID());
             assert.deepEqual(restored.getData(), { foo: ["A", "B", "C"] });
         });
@@ -1254,14 +1305,14 @@ describe("storage - remote sync", () => {
             // Bob already has Alice's content
             bobDoc.applyChanges(aliceDoc.getChangesForClient(bobDoc.getClientID()));
             await bob.mergeFromRemotePeers(bobDoc);
-            assert.deepEqual((await bob.getMasterIndex(bobDoc.getID())).peers.map((p) => p.label), ["Alice S."]);
+            assert.deepEqual((await bob.getMasterIndex(bobDoc.getID()))!.peers.map((p) => p.label), ["Alice S."]);
             // the other device lists it without merging from peers
             assert.deepEqual(await bob.listPeers(bobDoc2), [{ url: aliceUrl, label: "Alice S." }]);
             // and saving with its document's older copy doesn't write the old label back
             assert.deepEqual(bobDoc2.getPeers().map((p) => p.label), ["Alice"]);
             bobDoc2.get("/foo").push("D");
             await bob.saveRemote(bobDoc2);
-            assert.deepEqual((await bob.getMasterIndex(bobDoc.getID())).peers.map((p) => p.label), ["Alice S."]);
+            assert.deepEqual((await bob.getMasterIndex(bobDoc.getID()))!.peers.map((p) => p.label), ["Alice S."]);
             assert.deepEqual(bobDoc2.getPeers().map((p) => p.label), ["Alice S."]);
         });
 
@@ -1303,6 +1354,67 @@ describe("storage - remote sync", () => {
         });
     });
 
+    describe("the app's metadata", () => {
+
+        let alice: RemoteSync;
+
+        beforeEach(() => {
+            alice = new RemoteSync(new MemoryStore());
+        });
+
+        const metadataOf = async (id: string) => (await alice.getMasterIndex(id))?.metadata;
+
+        it("keeps what a save gave, until a save with another one", async () => {
+            const { deviceA, deviceB } = await twoDevices();
+            await alice.saveRemote(deviceA);
+            assert.equal(await metadataOf(deviceA.getID()), undefined);
+            deviceA.get("/foo").push("B");
+            await alice.saveRemote(deviceA, { metadata: { type: "notebook", title: "Recipes" } });
+            assert.deepEqual(await metadataOf(deviceA.getID()), { type: "notebook", title: "Recipes" });
+            // a save without changes and without it keeps it too
+            await alice.saveRemote(deviceA);
+            assert.deepEqual(await metadataOf(deviceA.getID()), { type: "notebook", title: "Recipes" });
+            // a save without it, from another device, keeps it
+            await alice.saveRemote(deviceB);
+            assert.deepEqual(await metadataOf(deviceA.getID()), { type: "notebook", title: "Recipes" });
+            // the last save with it wins, and replaces the whole object: a key left out is gone
+            deviceA.get("/foo").push("C");
+            await alice.saveRemote(deviceA, { metadata: { title: "Desserts" } });
+            assert.deepEqual(await metadataOf(deviceA.getID()), { title: "Desserts" });
+        });
+
+        it("follows a rename on two devices", async () => {
+            const deviceA = minisync.create({ title: "Recipes" });
+            const deviceB = minisync.create(deviceA.getChanges());
+            const metadataOfDoc = (doc: Document) => ({ type: "notebook", title: doc.get("/title") });
+            await alice.saveRemote(deviceA, { metadata: metadataOfDoc(deviceA) });
+            await alice.saveRemote(deviceB, { metadata: metadataOfDoc(deviceB) });
+            // device A renames the notebook, and saves with the new title
+            deviceA.set("/title", "Desserts");
+            await alice.saveRemote(deviceA, { metadata: metadataOfDoc(deviceA) });
+            // device B syncs the rename, and saves with the title it then has
+            await alice.mergeFromRemoteClients(deviceB);
+            assert.equal(deviceB.get("/title"), "Desserts");
+            await alice.saveRemote(deviceB, { metadata: metadataOfDoc(deviceB) });
+            assert.deepEqual(await metadataOf(deviceA.getID()), { type: "notebook", title: "Desserts" });
+        });
+
+        it("reads it for a private document, and gives nothing for a missing one", async () => {
+            const doc = minisync.create({ title: "Recipes" });
+            // a missing document has no master index, so no metadata
+            assert.equal(await alice.getMasterIndex(doc.getID()), null);
+            assert.equal(await metadataOf(doc.getID()), undefined);
+            // a private document (never shared): the metadata is in its master index, without opening it
+            await alice.saveRemote(doc, { metadata: { type: "notebook", title: "Recipes" } });
+            assert.equal(await alice.getSharedLink(doc.getID()), null);
+            assert.deepEqual(await metadataOf(doc.getID()), { type: "notebook", title: "Recipes" });
+            // sharing saves it too
+            await alice.share(doc, { metadata: { type: "notebook", title: "Desserts" } });
+            assert.deepEqual(await metadataOf(doc.getID()), { type: "notebook", title: "Desserts" });
+        });
+
+    });
+
     describe("updated in the master index", () => {
 
         it("writes the time of each save into the client's entry", async () => {
@@ -1310,8 +1422,8 @@ describe("storage - remote sync", () => {
             sync = new RemoteSync(store);
             const { deviceA } = await twoDevices();
             await sync.saveRemote(deviceA);
-            const clientIndex = await sync.getClientIndex(deviceA.getID(), deviceA.getClientID());
-            const entry = (await sync.getMasterIndex(deviceA.getID())).clients[deviceA.getClientID()];
+            const clientIndex = (await sync.getClientIndex(deviceA.getID(), deviceA.getClientID()))!;
+            const entry = (await sync.getMasterIndex(deviceA.getID()))!.clients[deviceA.getClientID()];
             assert.match(entry.updated, ISO);
             assert.equal(clientIndex.updated, new Date(clientIndex.updated).toISOString());
             assert.equal(entry.updated, clientIndex.updated);
@@ -1493,7 +1605,7 @@ describe("storage - remote sync", () => {
 
             await setVersion(folder(document), "master-index.json", 2);
             await sync.saveRemote(document);
-            const masterIndex = await sync.getMasterIndex(document.getID());
+            const masterIndex = (await sync.getMasterIndex(document.getID()))!;
             assert.equal(masterIndex.latestUpdate!.version, document.getDocVersion());
             assert.deepEqual((await sync.createFromRemote(document.getID())).getData(), { base: true, edit: 1 });
         });
@@ -1808,7 +1920,7 @@ describe("storage - remote sync", () => {
                 // private, while the master index still has the other device's link and peers
                 assert.equal(await other.getSharedLink(a.getID()), link);
                 assert.equal((await other.listPeers(a)).length, 1);
-                assert.deepEqual(a.getPeers(), (await other.getMasterIndex(a.getID())).peers);
+                assert.deepEqual(a.getPeers(), (await other.getMasterIndex(a.getID()))!.peers);
                 await assert.rejects(bob.createFromUrl(link), refused(link));
                 const again = await other.share(a2);
                 assert.deepEqual((await bob.createFromUrl(again)).getData(), { foo: ["A"] });
@@ -2085,7 +2197,7 @@ describe("storage - remote sync", () => {
                 const link = await alice.share(a);
                 const phone = await bob.createFromUrl(link);
                 await bob.saveRemote(phone);
-                assert.deepEqual(Object.keys((await bob.getMasterIndex(a.getID())).peers[0]).sort(),
+                assert.deepEqual(Object.keys((await bob.getMasterIndex(a.getID()))!.peers[0]).sort(),
                     ["label", "latestUpdate", "url"]);
                 const laptop = await bob.createFromRemote(a.getID());
                 await bob.saveRemote(laptop);
@@ -2210,7 +2322,7 @@ describe("storage - remote sync", () => {
             syncB = new RemoteSync(pausing);
         });
 
-        const masterIndex = (document: Document) => syncA.getMasterIndex(document.getID());
+        const masterIndex = async (document: Document) => (await syncA.getMasterIndex(document.getID()))!;
         const folderOf = (document: Document, clientID: string) =>
             ((pausing.files.documents as MemoryFolder)["document-" + document.getID()] as MemoryFolder)["client-" + clientID] as MemoryFolder;
         const filesIn = async (document: Document, clientID: string) =>

@@ -131,6 +131,19 @@ export class DropboxStore implements RemoteStore {
     }
 
     public async listFiles(path: string[]): Promise<FileHandle[]> {
+        return (await this.listEntries(path))
+            .filter((f) => f[".tag"] === "file")
+            .map((f) => ({ path, fileName: f.name }));
+    }
+
+    public async listFolders(path: string[]): Promise<FileHandle[]> {
+        return (await this.listEntries(path))
+            .filter((f) => f[".tag"] === "folder")
+            .map((f) => ({ path, fileName: f.name }));
+    }
+
+    /** The entries directly in a folder, following the pages of the reply; [] for a missing folder */
+    private async listEntries(path: string[]): Promise<Array<{ ".tag": string, name: string }>> {
         let result: DropboxListFolderResult;
         try {
             ({ result } = await request(() => this.dropbox.filesListFolder({ path: this.folderToString(path) })));
@@ -139,15 +152,23 @@ export class DropboxStore implements RemoteStore {
             if (errorSummaryOf(err).startsWith("path/not_found")) return [];
             throw err;
         }
-        const entries = [...result.entries];
+        // a continue also gives what changed while the list was read: process the entries in order, a later one
+        // replacing an earlier one, and a deleted one removing it (Dropbox ignores case in names)
+        const entries = new Map<string, { ".tag": string, name: string }>();
+        const collect = (page: Array<{ ".tag": string, name: string }>) => {
+            for (const entry of page) {
+                const key = entry.name.toLowerCase();
+                if (entry[".tag"] === "deleted") entries.delete(key);
+                else entries.set(key, entry);
+            }
+        };
+        collect(result.entries);
         while (result.has_more) {
             const { cursor } = result;
             ({ result } = await request(() => this.dropbox.filesListFolderContinue({ cursor })));
-            entries.push(...result.entries);
+            collect(result.entries);
         }
-        return entries
-            .filter((f) => f[".tag"] === "file")
-            .map((f) => ({ path, fileName: f.name }));
+        return [...entries.values()];
     }
 
     public async shareFolder(path: string[], access: Access): Promise<string> {
